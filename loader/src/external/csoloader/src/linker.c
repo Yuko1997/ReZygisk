@@ -26,6 +26,7 @@
 #include "logging.h"
 #include "sleb128.h"
 #include "backtrace-support.h"
+#include "atexit_isolate.h"
 
 #include "linker.h"
 
@@ -439,6 +440,7 @@ static void _linker_run_dependency_destructors(struct loaded_dep *dep) {
   if (!dep->img || !dep->is_manual_load) return;
 
   _linker_call_destructors(dep->img);
+  rz_atexit_drop_range(dep->img->base, dep->map_size);
   unregister_eh_frame_for_library(dep->img);
   unregister_custom_library_for_backtrace(dep->img);
 }
@@ -476,6 +478,7 @@ void linker_destroy(struct linker *linker) {
 
   if (linker->is_linked) {
     _linker_call_destructors(linker->img);
+    rz_atexit_drop_range(main_base, main_map_size);
     unregister_eh_frame_for_library(linker->img);
     unregister_custom_library_for_backtrace(linker->img);
   }
@@ -1206,6 +1209,24 @@ static bool _linker_process_unified_relocation(struct linker *linker, struct loa
     {
       ElfW(Sym) *sym_ent = &dynsym[r->sym_idx];
       const char *sym_name = dynstr + sym_ent->st_name;
+      if (sym_name[0] == '_' && sym_name[1] == '_' && sym_name[2] == 'c') {
+        if (strcmp(sym_name, "__cxa_atexit") == 0) {
+          LOGD("Special case for __cxa_atexit: using isolated atexit registry");
+
+          *target_addr = (ElfW(Addr))rz_cxa_atexit;
+
+          return true;
+        }
+
+        if (strcmp(sym_name, "__cxa_finalize") == 0) {
+          LOGD("Special case for __cxa_finalize: using isolated atexit registry");
+
+          *target_addr = (ElfW(Addr))rz_cxa_finalize;
+
+          return true;
+        }
+      }
+
       uint8_t sym_bind = ELF_ST_BIND(sym_ent->st_info);
       struct linker_symbol_info sym = _linker_find_symbol_in_linker_scope(linker, dep->img, sym_name);
       if (!sym.addr) {

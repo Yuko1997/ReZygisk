@@ -5,6 +5,7 @@
 extern "C" {
 #endif
 
+#include "atexit_isolate.h"
 #include "elf_util.h"
 #include "linker.h"
 

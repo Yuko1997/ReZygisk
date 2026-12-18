@@ -108,6 +108,7 @@ void *csoloader_get_symbol(struct csoloader *lib, const char *symbol_name) {
 
 void csoloader_deinit(void) {
   linker_deinit();
+  csoloader_atexit_deinit();
 }
 
 #ifdef STANDALONE_TEST

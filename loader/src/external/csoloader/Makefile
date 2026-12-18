@@ -34,7 +34,7 @@ BUILD_TYPE ?= debug
 out ?= build/$(BUILD_TYPE)/$(ARCH)
 
 CFLAGS = $(CFLAGS_$(BUILD_TYPE))
-SRCS = src/backtrace-support.c src/carray.c src/csoloader.c \
+SRCS = src/atexit_isolate.c src/backtrace-support.c src/carray.c src/csoloader.c \
 	   src/elf_util.c src/linker.c src/sleb128.c
 OBJS = $(patsubst src/%.c,$(out)/%.o,$(SRCS))
 LIB = $(out)/libcsoloader.a

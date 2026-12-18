@@ -1,0 +1,26 @@
+#ifndef CSOLOADER_ATEXIT_ISOLATE_H
+#define CSOLOADER_ATEXIT_ISOLATE_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#define RZ_ATEXIT_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define RZ_ATEXIT_HIDDEN
+#endif
+
+RZ_ATEXIT_HIDDEN int rz_cxa_atexit(void (*fn)(void *), void *arg, void *dso);
+RZ_ATEXIT_HIDDEN void rz_cxa_finalize(void *dso);
+RZ_ATEXIT_HIDDEN void rz_atexit_drop_range(void *base, size_t size);
+RZ_ATEXIT_HIDDEN void csoloader_atexit_rehome(void);
+RZ_ATEXIT_HIDDEN void csoloader_atexit_deinit(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CSOLOADER_ATEXIT_ISOLATE_H */
