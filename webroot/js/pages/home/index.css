@@ -6,3 +6,61 @@
 .lock {
   color: var(--lock);
 }
+
+#kernel_submodules {
+  --enabled: #68dfa3;
+  --disabled: #bcbcc5;
+  --error: #ff9096;
+  --unavailable: #ffc46b;
+  --unknown: #90c4ff;
+  margin: 0;
+}
+
+:root[data-theme="light"] #kernel_submodules {
+  --enabled: #005632;
+  --disabled: #494950;
+  --error: #94192a;
+  --unavailable: #6c3c00;
+  --unknown: #154c85;
+}
+
+#kernel_submodules:not(:empty) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(42%);
+  gap: 6px 12px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--small-card);
+  font-size: 13px;
+  align-items: center;
+}
+
+#kernel_submodules > * {
+  margin: 0;
+  background: transparent;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+#kernel_submodules dd {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  text-align: end;
+  color: var(--unknown);
+}
+
+#kernel_submodules dd::before {
+  content: "";
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+#kernel_submodules [data-state="enabled"] { color: var(--enabled); }
+#kernel_submodules [data-state="disabled"] { color: var(--disabled); }
+#kernel_submodules [data-state="error"] { color: var(--error); }
+#kernel_submodules [data-state="unavailable"] { color: var(--unavailable); }

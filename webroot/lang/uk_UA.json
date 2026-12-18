@@ -14,6 +14,20 @@
       "info": {
         "version": "Версія",
         "root": "Root реалізація",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Моніторинг життєвого циклу",
+            "mnt_guard": "Захист точок монтування",
+            "fd_hide": "Приховування файлових дескрипторів",
+            "inject": "Впровадження за допомогою ядра"
+          },
+          "enabled": "Увімкнено",
+          "disabled": "Вимкнено",
+          "error": "Помилка",
+          "title": "Модуль ядра ReZygisk",
+          "active": "Активний",
+          "unavailable": "Недоступний"
+        },
         "zygote": {
           "injected": "Ін'єктовано",
           "notInjected": "Не ін'єктовано",

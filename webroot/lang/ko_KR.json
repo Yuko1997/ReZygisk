@@ -14,6 +14,20 @@
       "info": {
         "version": "버전",
         "root": "ROOT 구현",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "수명 주기 모니터링",
+            "mnt_guard": "마운트 보호",
+            "fd_hide": "파일 디스크립터 숨김",
+            "inject": "커널 지원 주입"
+          },
+          "enabled": "활성화됨",
+          "disabled": "비활성화됨",
+          "error": "오류",
+          "title": "ReZygisk 커널 모듈",
+          "active": "실행 중",
+          "unavailable": "사용할 수 없음"
+        },
         "zygote": {
           "injected": "주입됨",
           "notInjected": "주입되지 않음",

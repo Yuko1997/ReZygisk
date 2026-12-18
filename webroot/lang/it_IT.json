@@ -14,6 +14,20 @@
       "info": {
         "version": "Versione",
         "root": "Implementazione radice",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Monitoraggio del ciclo di vita",
+            "mnt_guard": "Protezione dei mount",
+            "fd_hide": "Occultamento dei descrittori di file",
+            "inject": "Iniezione assistita dal kernel"
+          },
+          "enabled": "Abilitato",
+          "disabled": "Disabilitato",
+          "error": "Errore",
+          "title": "Modulo kernel di ReZygisk",
+          "active": "Attivo",
+          "unavailable": "Non disponibile"
+        },
         "zygote": {
           "injected": "Iniezione",
           "notInjected": "Non iniettato",

@@ -30,9 +30,29 @@ const developmentResponse = {
     stdout: 'version=v1.0.0 (505-7e3db00-release)',
     stderr: ''
   },
+  '/data/adb/modules/rezygisk/bin/zygisk-ptrace64 kernel-status': {
+    errno: 0,
+    stdout: `The ReZygisk Tracer v1.0.0
+
+caps=0xf
+[lifecycle]
+state=loaded
+enabled=1
+[mnt_guard]
+state=loaded
+enabled=1
+[fd_hide]
+state=loaded
+enabled=0
+[inject]
+state=loaded
+enabled=1
+`,
+    stderr: ''
+  },
   '/system/bin/uname -r': {
     errno: 0,
-    stdout: '4.19.325-DeepMoonX-d8a7145-128',
+    stdout: '6.6.30-android15-8',
     stderr: ''
   },
   '/system/bin/getprop ro.build.version.release': {

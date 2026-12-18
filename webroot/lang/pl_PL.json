@@ -14,6 +14,20 @@
       "info": {
         "version": "Wersja",
         "root": "Implementacja Roota",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Monitorowanie cyklu życia",
+            "mnt_guard": "Ochrona montowań",
+            "fd_hide": "Ukrywanie deskryptorów plików",
+            "inject": "Wstrzykiwanie wspomagane przez jądro"
+          },
+          "enabled": "Włączony",
+          "disabled": "Wyłączony",
+          "error": "Błąd",
+          "title": "Moduł jądra ReZygisk",
+          "active": "Aktywny",
+          "unavailable": "Niedostępny"
+        },
         "zygote": {
           "injected": "Wstrzyknięta",
           "notInjected": "Nie wstrzyknięta",

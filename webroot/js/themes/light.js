@@ -4,6 +4,7 @@ const rootCss = document.querySelector(':root')
 
 
 export function setLight(chooseSet) {
+  rootCss.dataset.theme = 'light'
   rootCss.style.setProperty('--background', '#f2f2f2')
   rootCss.style.setProperty('--font', '#222222ff')
   rootCss.style.setProperty('--desc', '#535353ff')

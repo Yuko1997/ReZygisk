@@ -14,6 +14,20 @@
       "info": {
         "version": "Versi",
         "root": "Implementasi Root",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Pemantauan siklus hidup",
+            "mnt_guard": "Perlindungan mount",
+            "fd_hide": "Penyembunyian deskriptor berkas",
+            "inject": "Injeksi berbantuan kernel"
+          },
+          "enabled": "Diaktifkan",
+          "disabled": "Dinonaktifkan",
+          "error": "Kesalahan",
+          "title": "Modul Kernel ReZygisk",
+          "active": "Aktif",
+          "unavailable": "Tidak tersedia"
+        },
         "zygote": {
           "injected": "Terinjeksi",
           "notInjected": "Tidak Terinjeksi",

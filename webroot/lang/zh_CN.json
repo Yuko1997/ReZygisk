@@ -14,6 +14,20 @@
       "info": {
         "version": "版本",
         "root": "Root 实现",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "生命周期监控",
+            "mnt_guard": "挂载保护",
+            "fd_hide": "文件描述符隐藏",
+            "inject": "内核辅助注入"
+          },
+          "enabled": "已启用",
+          "disabled": "已停用",
+          "error": "错误",
+          "title": "ReZygisk 内核模块",
+          "active": "运行中",
+          "unavailable": "不可用"
+        },
         "zygote": {
           "injected": "已注入",
           "notInjected": "未注入",

@@ -14,6 +14,20 @@
       "info": {
         "version": "Версия",
         "root": "Root реализация",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Мониторинг жизненного цикла",
+            "mnt_guard": "Защита точек монтирования",
+            "fd_hide": "Скрытие файловых дескрипторов",
+            "inject": "Внедрение с помощью ядра"
+          },
+          "enabled": "Включён",
+          "disabled": "Отключён",
+          "error": "Ошибка",
+          "title": "Модуль ядра ReZygisk",
+          "active": "Активен",
+          "unavailable": "Недоступен"
+        },
         "zygote": {
           "injected": "Инъецировано",
           "notInjected": "Не инъецировано",

@@ -14,6 +14,20 @@
       "info": {
         "version": "Phiên bản",
         "root": "Hệ thống root",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Giám sát vòng đời",
+            "mnt_guard": "Bảo vệ điểm gắn kết",
+            "fd_hide": "Ẩn bộ mô tả tệp",
+            "inject": "Chèn mã với sự hỗ trợ của nhân"
+          },
+          "enabled": "Đã bật",
+          "disabled": "Đã tắt",
+          "error": "Lỗi",
+          "title": "Mô-đun nhân ReZygisk",
+          "active": "Đang hoạt động",
+          "unavailable": "Không khả dụng"
+        },
         "zygote": {
           "injected": "Đã can thiệp",
           "notInjected": "Chưa can thiệp",

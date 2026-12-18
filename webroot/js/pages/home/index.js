@@ -2,6 +2,9 @@ import { exec, toast } from '../../kernelsu.js'
 
 import { whichCurrentPage } from '../navbar.js'
 import { getStrings } from '../pageLoader.js'
+import { parseKernelStatus } from './kernelStatus.js'
+
+let kernelRequestId = 0
 
 let rzState = {
   actuallyWorking: 0,
@@ -54,6 +57,27 @@ async function _getKernelString() {
   }
 }
 
+async function _getKernelModuleStatus() {
+  const bin = '/data/adb/modules/rezygisk/bin'
+  let result = await exec(`${bin}/zygisk-ptrace64 kernel-status`)
+  if (result.errno === 127) result = await exec(`${bin}/zygisk-ptrace32 kernel-status`)
+  return parseKernelStatus(result)
+}
+
+function _renderKernelStatus(status, list, kernel, strings) {
+  const labels = strings.info.kernelModule
+  status.textContent = labels[kernel.state] ?? strings.unknown
+  list.replaceChildren()
+  for (const [name, state] of kernel.modules ?? []) {
+    const term = document.createElement('dt')
+    const value = document.createElement('dd')
+    term.textContent = labels.submodules?.[name] || name
+    value.dataset.state = state
+    value.textContent = labels[state] ?? strings.unknown
+    list.append(term, value)
+  }
+}
+
 async function _getAndroidVersion() {
   const androidVersionCmd = await exec('/system/bin/getprop ro.build.version.release')
   if (androidVersionCmd.errno !== 0) {
@@ -101,7 +125,7 @@ async function _updateDynamicElement(firstRun, ReZygiskState, strings) {
     rzState.expectedWorking = ReZygiskState.zygote === undefined ? 0 : (ReZygiskState.zygote['64'] !== undefined ? 1 : 0) + (ReZygiskState.zygote['32'] !== undefined ? 1 : 0)
   }
 
-  if (ReZygiskState.zygote['64'] && ReZygiskState.zygote !== undefined) {
+  if (ReZygiskState.zygote?.['64']) {
     const zygote64 = ReZygiskState.zygote['64']
 
     zygote_divs[0].style.display = 'block'
@@ -189,5 +213,13 @@ export async function onceViewAfterUpdate() {
 }
 
 export async function load() {
-
+  const requestId = ++kernelRequestId
+  const status = document.getElementById('kernel_module_status')
+  const list = document.getElementById('kernel_submodules')
+  const [strings, kernel] = await Promise.all([
+    getStrings('home'),
+    _getKernelModuleStatus().catch(() => ({ state: 'unknown' }))
+  ])
+  if (!strings || requestId !== kernelRequestId) return
+  _renderKernelStatus(status, list, kernel, strings)
 }

@@ -14,6 +14,20 @@
       "info": {
         "version": "Sürüm",
         "root": "Root Uygulama Metodu",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Yaşam döngüsü izleme",
+            "mnt_guard": "Bağlama noktası koruması",
+            "fd_hide": "Dosya tanımlayıcılarını gizleme",
+            "inject": "Çekirdek destekli enjeksiyon"
+          },
+          "enabled": "Etkin",
+          "disabled": "Devre dışı",
+          "error": "Hata",
+          "title": "ReZygisk Çekirdek Modülü",
+          "active": "Etkin",
+          "unavailable": "Kullanılamıyor"
+        },
         "zygote": {
           "injected": "Enjekte Edildi",
           "notInjected": "Enjekte Edilmedi",

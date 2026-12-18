@@ -3,6 +3,7 @@ import { setDarkNav } from './darkNavbar.js'
 const rootCss = document.querySelector(':root')
 
 export function setAmoled(chooseSet) {
+  rootCss.dataset.theme = 'amoled'
   rootCss.style.setProperty('--background', '#000000')
   rootCss.style.setProperty('--font', '#d9d9d9')
   rootCss.style.setProperty('--desc', '#a9a9a9')

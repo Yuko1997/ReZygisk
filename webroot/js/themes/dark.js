@@ -3,6 +3,7 @@ import { setDarkNav } from './darkNavbar.js'
 const rootCss = document.querySelector(':root')
 
 export function setDark(chooseSet) {
+  rootCss.dataset.theme = 'dark'
   rootCss.style.setProperty('--background', '#141414')
   rootCss.style.setProperty('--font', '#ffffff')
   rootCss.style.setProperty('--desc', '#c9c9c9')

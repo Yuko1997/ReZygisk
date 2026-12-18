@@ -14,6 +14,20 @@
       "info": {
         "version": "الإصدار",
         "root": "نوع الروت",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "مراقبة دورة الحياة",
+            "mnt_guard": "حماية نقاط الضم",
+            "fd_hide": "إخفاء واصفات الملفات",
+            "inject": "الحقن بمساعدة النواة"
+          },
+          "enabled": "مفعّل",
+          "disabled": "معطّل",
+          "error": "خطأ",
+          "title": "وحدة نواة ReZygisk",
+          "active": "نشطة",
+          "unavailable": "غير متاحة"
+        },
         "zygote": {
           "injected": "تم الحقن",
           "notInjected": "لم يتم الحقن",

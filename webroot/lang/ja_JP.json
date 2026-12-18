@@ -14,6 +14,20 @@
       "info": {
         "version": "バージョン",
         "root": "Root の実装",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "ライフサイクル監視",
+            "mnt_guard": "マウント保護",
+            "fd_hide": "ファイルディスクリプタの隠蔽",
+            "inject": "カーネル支援による注入"
+          },
+          "enabled": "有効",
+          "disabled": "無効",
+          "error": "エラー",
+          "title": "ReZygisk カーネルモジュール",
+          "active": "動作中",
+          "unavailable": "利用不可"
+        },
         "zygote": {
           "injected": "インジェクト済み",
           "notInjected": "未インジェクト",

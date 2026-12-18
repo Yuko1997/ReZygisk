@@ -14,6 +14,20 @@
       "info": {
         "version": "Version",
         "root": "Root Implementierung",
+        "kernelModule": {
+          "submodules": {
+            "lifecycle": "Lebenszyklus überwachen",
+            "mnt_guard": "Mount-Schutz",
+            "fd_hide": "Dateideskriptoren verbergen",
+            "inject": "Kernelgestützte Injektion"
+          },
+          "enabled": "Aktiviert",
+          "disabled": "Deaktiviert",
+          "error": "Fehler",
+          "title": "ReZygisk-Kernelmodul",
+          "active": "Aktiv",
+          "unavailable": "Nicht verfügbar"
+        },
         "zygote": {
           "injected": "Injiziert",
           "notInjected": "Nicht Injiziert",
