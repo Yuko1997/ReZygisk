@@ -2,10 +2,12 @@
 #define MONITOR_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 void init_monitor();
 
-bool trace_zygote(int pid, bool is_tango);
+bool trace_zygote(int pid, bool is_tango, uint64_t expected_boottime);
+bool trace_zygote_ex(int pid, bool is_tango, uint64_t expected_boottime, bool post_exec);
 
 enum rezygiskd_command {
   START = 1,

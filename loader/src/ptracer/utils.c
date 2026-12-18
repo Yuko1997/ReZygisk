@@ -140,15 +140,26 @@ void *find_module_return_addr(struct maps_info *map, const char *suffix) {
 }
 
 void *find_module_base(struct maps_info *map, const char *file) {
+  void *fallback = NULL;
+
   for (size_t i = 0; i < map->length; i++) {
-    const struct map_entry  *m = &map->maps[i];
+    const struct map_entry *m = &map->maps[i];
     if (!m->path || m->offset != 0) continue;
     if (strcmp(m->path, file) != 0) continue;
 
-    return (void *)m->start;
+    if (!fallback) fallback = (void *)m->start;
+
+    for (size_t j = i; j < map->length && j < i + 8; j++) {
+      const struct map_entry *mj = &map->maps[j];
+      if (!mj->path || strcmp(mj->path, file) != 0) continue;
+      if ((mj->perms & PROT_EXEC) && mj->start >= m->start &&
+          (mj->start - m->start) < 0x10000000ULL) {
+        return (void *)m->start;
+      }
+    }
   }
 
-  return NULL;
+  return fallback;
 }
 
 void *find_func_addr(struct maps_info *local_info, struct maps_info *remote_info, const char *module, const char *func) {
@@ -202,7 +213,7 @@ void align_stack(struct user_regs_struct *regs, long preserve) {
   regs->REG_SP = (uintptr_t)((intptr_t)(regs->REG_SP - preserve) & ~0xf);
 }
 
-uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_addr, uintptr_t return_addr, long *args, size_t args_size) {
+bool remote_call_ex(int pid, struct user_regs_struct *regs, uintptr_t func_addr, uintptr_t return_addr, long *args, size_t args_size, long *out_ret) {
   align_stack(regs, 0);
 
   LOGV("calling remote function %" PRIxPTR " args %zu", func_addr, args_size);
@@ -289,27 +300,37 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
   if (!set_regs(pid, regs)) {
     LOGE("failed to set regs");
 
-    return 0;
+    return false;
   }
 
-  ptrace(PTRACE_CONT, pid, 0, 0);
+  if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+    PLOGE("PTRACE_CONT for remote_call");
+    return false;
+  }
 
-  int status;
+  int status = 0;
   wait_for_trace(pid, &status, __WALL);
   if (!get_regs(pid, regs)) {
     LOGE("failed to get regs after call");
 
-    return 0;
+    return false;
   }
 
-  if (WSTOPSIG(status) == SIGSEGV) {
-    if ((uintptr_t)regs->REG_IP != return_addr) {
-      LOGE("wrong return addr %p", (void *) regs->REG_IP);
+  if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSEGV) {
+    uintptr_t observed_ip = (uintptr_t)regs->REG_IP;
+    uintptr_t expected_ip = return_addr;
+#if defined(__arm__)
+    observed_ip &= ~1u;
+    expected_ip &= ~1u;
+#endif
+    if (observed_ip != expected_ip) {
+      LOGE("wrong return addr %p (expected %p)", (void *)regs->REG_IP, (void *)return_addr);
 
-      return 0;
+      return false;
     }
 
-    return regs->REG_RET;
+    if (out_ret) *out_ret = (long)regs->REG_RET;
+    return true;
   } else {
     char status_str[64];
     parse_status(status, status_str, sizeof(status_str));
@@ -317,7 +338,14 @@ uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_add
     LOGE("stopped by other reason %s at addr %p", status_str, (void *)regs->REG_IP);
   }
 
-  return 0;
+  return false;
+}
+
+uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_addr, uintptr_t return_addr, long *args, size_t args_size) {
+  long ret = 0;
+  if (!remote_call_ex(pid, regs, func_addr, return_addr, args, args_size, &ret))
+    return 0;
+  return (uintptr_t)ret;
 }
 
 int fork_dont_care() {
@@ -1073,4 +1101,67 @@ int get_program(int pid, char *buf, size_t size) {
   buf[sz] = '\0';
 
   return 0;
+}
+
+bool get_pid_starttime_ticks(int pid, uint64_t *out_ticks) {
+  if (pid <= 0 || !out_ticks) return false;
+
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+
+  char buf[2048];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+
+  char *rparen = strrchr(buf, ')');
+  if (!rparen) return false;
+
+  char *p = rparen + 1;
+  while (*p == ' ') p++;
+
+  /* Field 3 is index 0 after ')'; field 22 (starttime) is index 19. */
+  int field = 0;
+  while (*p != '\0' && field < 19) {
+    while (*p != '\0' && *p != ' ') p++;
+    while (*p == ' ') p++;
+    field++;
+  }
+  if (field != 19 || *p == '\0') return false;
+
+  char *endptr = NULL;
+  errno = 0;
+  unsigned long long ticks = strtoull(p, &endptr, 10);
+  if (errno != 0 || endptr == p) return false;
+
+  *out_ticks = (uint64_t)ticks;
+  return true;
+}
+
+bool verify_pid_boottime(int pid, uint64_t expected_boottime_ns) {
+  uint64_t stat_ticks = 0;
+  if (!get_pid_starttime_ticks(pid, &stat_ticks)) return false;
+
+  if (expected_boottime_ns == 0) return true;
+
+  long clk_tck = sysconf(_SC_CLK_TCK);
+  if (clk_tck <= 0) clk_tck = 100;
+
+  uint64_t ns_per_tick = 1000000000ULL / (uint64_t)clk_tck;
+  if (ns_per_tick == 0) ns_per_tick = 10000000ULL;
+
+  uint64_t expected_ticks = expected_boottime_ns / ns_per_tick;
+  uint64_t diff = (stat_ticks >= expected_ticks)
+                      ? (stat_ticks - expected_ticks)
+                      : (expected_ticks - stat_ticks);
+  if (diff > 5) {
+    LOGW("pid %d starttime mismatch: stat_ticks=%llu expected_ticks=%llu (boottime=%llu)",
+         pid, (unsigned long long)stat_ticks, (unsigned long long)expected_ticks,
+         (unsigned long long)expected_boottime_ns);
+    return false;
+  }
+  return true;
 }

@@ -29,9 +29,9 @@ SRCS = src/root_impl/apatch.c src/root_impl/common.c        \
 	   src/root_impl/kernelsu.c src/root_impl/magisk.c      \
 	   src/companion.c src/main.c src/utils.c src/zygiskd.c
 
-OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS))
+OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS)) $(OBJ_DIR)/kernel_ctl.o
 BIN = $(OBJ_DIR)/zygiskd
-INCLUDES = -Isrc -Isrc/root_impl
+INCLUDES = -Isrc -Isrc/root_impl -I../loader/src/include -I../kernel/include
 
 .PHONY: all arch clean
 
@@ -49,6 +49,10 @@ clean:
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/zygiskd
 
 $(OBJ_DIR)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC_ARCH) $(ZYGISKD_CFLAGS) $(TYPE_CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(OBJ_DIR)/kernel_ctl.o: ../loader/src/common/kernel_ctl.c
 	@mkdir -p $(dir $@)
 	$(CC_ARCH) $(ZYGISKD_CFLAGS) $(TYPE_CFLAGS) $(INCLUDES) -c $< -o $@
 

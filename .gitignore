@@ -3,3 +3,8 @@
 .idea
 .vscode
 build
+AGENTS.md
+*.ko
+docs
+work
+

@@ -58,9 +58,17 @@ void align_stack(struct user_regs_struct *regs, long preserve);
 
 uintptr_t remote_call(int pid, struct user_regs_struct *regs, uintptr_t func_addr, uintptr_t return_addr, long *args, size_t args_size);
 
+bool remote_call_ex(int pid, struct user_regs_struct *regs, uintptr_t func_addr, uintptr_t return_addr, long *args, size_t args_size, long *out_ret);
+
+bool get_pid_starttime_ticks(int pid, uint64_t *out_ticks);
+
+bool verify_pid_boottime(int pid, uint64_t expected_boottime_ns);
+
 int fork_dont_care();
 
 uintptr_t find_syscall_gadget(int pid, struct maps_info *remote_map);
+
+bool find_jump_slot_got_offset(const char *elf_path, const char *symbol, uintptr_t *out_bias, uintptr_t *out_got_off);
 
 bool wait_linker_ready(int pid, uintptr_t *out_libc_init_resolved, uintptr_t *out_libc_init_got_slot);
 

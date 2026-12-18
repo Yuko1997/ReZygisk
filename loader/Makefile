@@ -31,11 +31,12 @@ COMMON_SRCS = src/common/daemon.c src/common/elf_util.c   \
 INJECTOR_SRCS = src/injector/alloc.c src/injector/cpp_strings.c src/injector/entry.c \
 				src/injector/hook.c src/injector/ptrace_clear.c
 PTRACER_SRCS = src/ptracer/main.c src/ptracer/monitor.c src/ptracer/ptracer.c \
-			   src/ptracer/remote_csoloader.c src/ptracer/utils.c
+			   src/ptracer/remote_csoloader.c src/ptracer/utils.c \
+			   src/common/kernel_ctl.c
 
 COMMON_OBJS = $(patsubst src/common/%.c,$(OBJ_DIR)/common/%.o,$(COMMON_SRCS))
 INJECTOR_OBJS = $(patsubst src/injector/%.c,$(OBJ_DIR)/injector/%.o,$(INJECTOR_SRCS))
-PTRACER_OBJS = $(patsubst src/ptracer/%.c,$(OBJ_DIR)/ptracer/%.o,$(PTRACER_SRCS))
+PTRACER_OBJS = $(patsubst src/common/%.c,$(OBJ_DIR)/common/%.o,$(patsubst src/ptracer/%.c,$(OBJ_DIR)/ptracer/%.o,$(PTRACER_SRCS)))
 
 PLTI_LIB = $(BUILD_DIR)/obj/$(BUILD_TYPE)/plti/$(ARCH)/libplti.a
 CSOLOADER_LIB = $(BUILD_DIR)/obj/$(BUILD_TYPE)/csoloader/$(ARCH)/libcsoloader.a
@@ -49,7 +50,7 @@ LIBPTRACE_STRIPPED = $(OBJ_DIR)/stripped/libzygisk_ptrace.so
 PLTI_DIR = src/external/plti
 CSOLOADER_DIR = src/external/csoloader
 
-COMMON_INCLUDES = -Isrc/include
+COMMON_INCLUDES = -Isrc/include -I../kernel/include
 INJECTOR_INCLUDES = -Isrc/include -I$(PLTI_DIR)/src -I$(CSOLOADER_DIR)/include
 
 .PHONY: all arch clean
@@ -92,6 +93,11 @@ $(OBJ_DIR)/injector/%.o: src/injector/%.c
 		$(INJECTOR_INCLUDES) -Dzygisk_EXPORTS -fPIC -c $< -o $@
 
 $(OBJ_DIR)/ptracer/%.o: src/ptracer/%.c
+	@mkdir -p $(dir $@)
+	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
+		$(COMMON_INCLUDES) -fPIE -c $< -o $@
+
+$(OBJ_DIR)/common/kernel_ctl.o: src/common/kernel_ctl.c
 	@mkdir -p $(dir $@)
 	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
 		$(COMMON_INCLUDES) -fPIE -c $< -o $@

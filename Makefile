@@ -33,9 +33,10 @@ ZYGISKD_INPUTS = common.mk zygiskd/Makefile \
 MODULE_INPUTS = scripts/sign.py \
         $(shell find module/src -type f | sort) \
         $(shell find webroot -type f | sort) \
+        $(wildcard kernel/prebuilt/arm64/*/*) \
         $(wildcard module/private_key module/public_key)
 
-.PHONY: debug release build clean                                         \
+.PHONY: debug release build clean kernel                                  \
         installKsu installMagisk installAPatch                            \
         installKsuAndReboot installMagiskAndReboot installAPatchAndReboot \
         analyzer
@@ -72,7 +73,13 @@ $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(MODULE_INPUTS)
 
 
 	@echo "Copying module files..."
-	@cp module/src/verify.sh module/src/sepolicy.rule module/src/rezygisk.sh $(MODULE_OUT)/
+	@cp module/src/verify.sh module/src/sepolicy.rule module/src/rezygisk.sh module/src/kernel-modules.conf $(MODULE_OUT)/
+
+	@if [ -d kernel/prebuilt/arm64 ]; then \
+		echo "Copying prebuilt kernel modules..."; \
+		mkdir -p $(MODULE_OUT)/kernel/arm64; \
+		cp -r kernel/prebuilt/arm64/* $(MODULE_OUT)/kernel/arm64/; \
+	fi
 
 	@echo "Customizing module.prop..."
 	@sed -e 's/$${moduleId}/$(MODULE_ID)/g'                                             \
@@ -149,3 +156,6 @@ clean:
 	rm -rf $(BUILD_DIR)
 	$(MAKE) -C loader clean BUILD_DIR=$(BUILD_DIR)
 	$(MAKE) -C zygiskd clean BUILD_DIR=$(BUILD_DIR)
+
+kernel:
+	$(MAKE) -C kernel RZ_STEALTH=$(if $(filter release,$(BUILD_TYPE)),1,0)

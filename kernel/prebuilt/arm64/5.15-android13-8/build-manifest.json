@@ -1,0 +1,42 @@
+{
+    "schema_version":  2,
+    "target":  "arm64",
+    "android_release":  "16",
+    "kernel_release":  "5.15.180-android13-8-o-01174-ga62350fe1af1",
+    "kernel_revision":  "a62350fe1af1",
+    "source_tree":  "linux-5.15",
+    "module_vermagic":  "5.15.180-android13-8-o-01174-ga62350fe1af1 SMP preempt mod_unload modversions aarch64",
+    "module_abi_version":  "5.15-android13-8",
+    "module_version":  "1.0",
+    "module_uapi_abi_version":  1,
+    "elf_arch":  "aarch64",
+    "elf_type":  "ET_REL",
+    "config_sha256":  "3B658834769B3751736313E5FDB6AD0394879DAFFBFE80B86AE027CCC8497DA0",
+    "symvers_sha256":  "1B24006AA7A91FA208F9E78DFE1567546CB61F51629B66A5BC32A005E66735DF",
+    "toolchain":  "Ubuntu clang version 18.1.8 (++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144)",
+    "ko_size":  349968,
+    "ko_sha256":  "70861EAB7C6D6495C398ED0946AC4CF4F12CFEAC67FFFF4A1285339C827D84B4",
+    "module_layout_crc":  "0x0222DD63",
+    "hook_forms":  [
+                       "b4",
+                       "ldr16"
+                   ],
+    "supported_events":  [
+                             "tracepoint:sched:sched_process_fork",
+                             "tracepoint:sched:sched_process_exec",
+                             "tracepoint:sched:sched_process_exit",
+                             "tracepoint:sched:sched_process_free",
+                             "kprobe:__arm64_sys_prctl (one-time handshake)",
+                             "inline:copy_mnt_ns",
+                             "inline:security_task_fix_setuid",
+                             "kretprobe:proc_fd_link (lazy)"
+                         ],
+    "notice":  "NOTICE",
+    "notice_sha256":  "013C5EC981A7E1952905DD9BA49885A61EFB92C2AFDBB45B4D7B9D06C285FF89",
+    "modules":  {
+                    "rezygisk_kernel.ko":  {
+                                               "size":  349968,
+                                               "sha256":  "70861EAB7C6D6495C398ED0946AC4CF4F12CFEAC67FFFF4A1285339C827D84B4"
+                                           }
+                }
+}

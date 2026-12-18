@@ -5,6 +5,8 @@
 
 extern void *start_addr;
 extern size_t block_size;
+extern void *dlopen_handle;
+extern void *dlclose_fn_ptr;
 
 extern dev_t self_dev;
 extern ino_t self_ino;

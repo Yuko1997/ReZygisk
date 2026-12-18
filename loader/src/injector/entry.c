@@ -8,7 +8,7 @@
 #include "ptrace_clear.h"
 
 __attribute__((visibility("default")))
-void entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
+int entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
   LOGD("ReZygisk%s library injected, version %s", tango_flag ? " [TANGO]" : "", ZKSU_VERSION);
 
   start_addr = addr;
@@ -18,7 +18,7 @@ void entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
   if (stat("/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
     PLOGE("Failed to stat self library");
 
-    return;
+    return -1;
   }
 
   self_dev = self_stat.st_dev;
@@ -36,8 +36,16 @@ void entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
   if (!rezygiskd_zygote_injected()) {
     LOGE("ReZygiskd is not running");
 
-    return;
+    return -1;
   }
 
   LOGD("Zygisk library execution done, addr: %p, size: %zu", addr, size);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int entry_dlopen(void *handle, void *dlclose_addr, int tango_flag) {
+  dlopen_handle = handle;
+  dlclose_fn_ptr = dlclose_addr;
+  return entry(NULL, 0, tango_flag, 0);
 }

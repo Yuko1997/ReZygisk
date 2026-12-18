@@ -98,6 +98,7 @@ extract "$ZIPFILE" 'post-fs-data.sh' "$MODPATH"
 extract "$ZIPFILE" 'service.sh'      "$MODPATH"
 extract "$ZIPFILE" 'uninstall.sh'    "$MODPATH"
 extract "$ZIPFILE" 'rezygisk.sh' "/data/adb/service.d/"
+extract "$ZIPFILE" 'kernel-modules.conf' "$MODPATH"
 
 cp "$MODPATH/module.prop" "$MODPATH/module.prop.bak"
 
@@ -188,6 +189,17 @@ else
     mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 
     extract "$ZIPFILE" 'machikado.arm64' "$MODPATH" true
+
+    KREL=$(uname -r)
+    KMI=$(echo "$KREL" | sed -nE 's/^([0-9]+\.[0-9]+)\.[0-9]+-(android[0-9]+-[0-9]+).*/\1-\2/p')
+    if [ -n "$KMI" ] && unzip -l "$ZIPFILE" | grep -q "kernel/arm64/$KMI/rezygisk_kernel\.ko"; then
+      ui_print "- Extracting kernel module for $KMI"
+      mkdir -p "$MODPATH/kernel/arm64/$KMI"
+      extract "$ZIPFILE" "kernel/arm64/$KMI/rezygisk_kernel.ko" "$MODPATH"
+      set_perm "$MODPATH/kernel/arm64/$KMI/rezygisk_kernel.ko" 0 0 0644
+    else
+      ui_print "- No prebuilt kernel module for $KREL, using pure userspace mode"
+    fi
   fi
 fi
 

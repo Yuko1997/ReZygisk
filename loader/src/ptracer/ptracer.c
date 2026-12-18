@@ -1,11 +1,14 @@
+#include <errno.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <link.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 
 #include <elf.h>
@@ -13,9 +16,12 @@
 
 #define LOG_TAG "zygisk-injector" LP_SELECT("32", "64")
 
+#include "daemon.h"
 #include "misc.h"
 #include "utils.h"
 
+#include "kernel_ctl.h"
+#include "monitor.h"
 #include "remote_csoloader.h"
 
 bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, uintptr_t libc_init_got_slot, bool is_tango) {
@@ -159,8 +165,13 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
     return false;                             \
   }
 
-bool trace_zygote(int pid, bool tango_flag) {
+bool trace_zygote(int pid, bool tango_flag, uint64_t expected_boottime) {
   LOGI("start tracing %d (tracer %d)", pid, getpid());
+
+  if (!verify_pid_boottime(pid, expected_boottime)) {
+    LOGW("Abort tracing pid %d: boottime verification failed", pid);
+    return false;
+  }
 
   /* INFO: Set value 0 to make compiler happy. */
   int status = 0;
@@ -173,11 +184,23 @@ bool trace_zygote(int pid, bool tango_flag) {
       return false;
     }
 
+    if (!verify_pid_boottime(pid, expected_boottime)) {
+      LOGW("Abort tracing pid %d after seize: boottime mismatch", pid);
+      ptrace(PTRACE_DETACH, pid, 0, 0);
+      return false;
+    }
+
     WAIT_OR_DIE;
   } else {
     if (ptrace(PTRACE_SEIZE, pid, 0, 0) == -1) {
       PLOGE("seize");
 
+      return false;
+    }
+
+    if (!verify_pid_boottime(pid, expected_boottime)) {
+      LOGW("Abort tracing pid %d after seize: boottime mismatch", pid);
+      ptrace(PTRACE_DETACH, pid, 0, 0);
       return false;
     }
 
@@ -260,4 +283,381 @@ bool trace_zygote(int pid, bool tango_flag) {
   }
 
   return true;
+}
+
+static const char *find_loaded_module_exec_range(struct maps_info *map, const char *soname,
+                                                 uintptr_t *out_rx_start, uintptr_t *out_rx_end) {
+  for (size_t i = 0; i < map->length; i++) {
+    const struct map_entry *m = &map->maps[i];
+    if (!m->path || m->offset != 0) continue;
+    const char *filename = position_after(m->path, '/');
+    if (strcmp(filename, soname) != 0) continue;
+
+    for (size_t j = i; j < map->length && j < i + 8; j++) {
+      const struct map_entry *mj = &map->maps[j];
+      if (!mj->path || strcmp(mj->path, m->path) != 0) continue;
+      if ((mj->perms & PROT_EXEC) && mj->start >= m->start &&
+          (mj->start - m->start) < 0x10000000ULL) {
+        if (out_rx_start) *out_rx_start = mj->start;
+        if (out_rx_end) *out_rx_end = mj->end;
+        return m->path;
+      }
+    }
+  }
+  return NULL;
+}
+
+static bool find_exe_libc_init_got_slot(struct maps_info *map, uintptr_t *out_slot) {
+  for (size_t i = 0; i < map->length; i++) {
+    const struct map_entry *m = &map->maps[i];
+    if (!m->path || m->offset != 0) continue;
+    if (!strstr(m->path, "app_process") && !strstr(m->path, "zygote")) continue;
+
+    uintptr_t bias = 0, got_off = 0;
+    if (find_jump_slot_got_offset(m->path, "__libc_init", &bias, &got_off)) {
+      *out_slot = (m->start - bias) + got_off;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+static struct maps_info *wait_for_target_linker_ready(int pid, struct maps_info *local_map) {
+  char pid_str[16];
+  snprintf(pid_str, sizeof(pid_str), "%d", pid);
+
+  uintptr_t libc_init_slot = 0;
+  bool got_slot_checked = false;
+
+  for (int wait_i = 0; wait_i < 1000; wait_i++) {
+    struct maps_info *map = parse_maps(pid_str);
+    if (map) {
+      uintptr_t libc_rx_start = 0, libc_rx_end = 0;
+      const char *libc_path = find_loaded_module_exec_range(map, "libc.so", &libc_rx_start, &libc_rx_end);
+      bool has_dl = find_loaded_module_exec_range(map, "libdl.so", NULL, NULL) != NULL;
+      bool has_log = find_loaded_module_exec_range(map, "liblog.so", NULL, NULL) != NULL;
+      bool has_rt = find_loaded_module_exec_range(map, "libandroid_runtime.so", NULL, NULL) != NULL;
+
+      if (libc_path && has_dl && has_log && has_rt) {
+        if (!got_slot_checked) {
+          find_exe_libc_init_got_slot(map, &libc_init_slot);
+          got_slot_checked = true;
+        }
+
+        bool got_ok = true;
+        if (libc_init_slot != 0) {
+          uintptr_t got_val = 0;
+          got_ok = read_proc(pid, libc_init_slot, &got_val, sizeof(got_val)) == (ssize_t)sizeof(got_val) &&
+                   got_val >= libc_rx_start && got_val < libc_rx_end;
+        }
+
+        if (got_ok) {
+          bool environ_ok = true;
+          void *environ_addr = find_func_addr(local_map, map, libc_path, "environ");
+          if (environ_addr) {
+            uintptr_t env_ptr = 0;
+            environ_ok = read_proc(pid, (uintptr_t)environ_addr, &env_ptr, sizeof(env_ptr)) == (ssize_t)sizeof(env_ptr) &&
+                         env_ptr != 0;
+          }
+          if (environ_ok) return map;
+        }
+      }
+
+      free_maps(map);
+    }
+    usleep(500);
+  }
+
+  return NULL;
+}
+
+enum kernel_inject_result {
+  KINJECT_OK = 0,
+  KINJECT_FALLBACK_SAFE = 1,
+  KINJECT_FATAL_NO_FALLBACK = 2,
+};
+
+static enum kernel_inject_result try_kernel_inject(int pid, uint64_t expected_boottime, bool tango_flag) {
+  if (!verify_pid_boottime(pid, expected_boottime)) {
+    LOGW("kernel_inject: boottime verification failed for pid %d", pid);
+    return KINJECT_FATAL_NO_FALLBACK;
+  }
+
+#if !defined(__aarch64__)
+  (void)pid;
+  (void)expected_boottime;
+  (void)tango_flag;
+  return KINJECT_FALLBACK_SAFE;
+#else
+  if (tango_flag) return KINJECT_FALLBACK_SAFE;
+
+  uint32_t caps = 0;
+  if (!rz_ctl_ping(&caps) || (caps & RZ_CTL_CAP_INJECT) == 0)
+    return KINJECT_FALLBACK_SAFE;
+
+  struct maps_info *local_map = parse_maps("self");
+  if (!local_map) return KINJECT_FALLBACK_SAFE;
+
+  struct maps_info *map = wait_for_target_linker_ready(pid, local_map);
+  if (!map) {
+    LOGW("kernel_inject: timed out waiting for linker/maps in pid %d", pid);
+    free_maps(local_map);
+    return verify_pid_boottime(pid, expected_boottime)
+               ? KINJECT_FALLBACK_SAFE
+               : KINJECT_FATAL_NO_FALLBACK;
+  }
+
+  const char *lib_path = "/data/adb/modules/rezygisk/lib64/libzygisk.so";
+  struct rz_inject_req ireq;
+  memset(&ireq, 0, sizeof(ireq));
+  ireq.pid = pid;
+  ireq.expected_start_boottime = expected_boottime;
+  snprintf(ireq.lib_path, sizeof(ireq.lib_path), "%s", lib_path);
+  snprintf(ireq.tmp_path, sizeof(ireq.tmp_path), "%s", TMP_PATH);
+
+  struct rz_inject_seg *segs = calloc(RZ_INJECT_MAX_SEGS, sizeof(*segs));
+  struct rz_inject_reloc *relocs = calloc(RZ_INJECT_MAX_RELOCS, sizeof(*relocs));
+  bool armed = false;
+  bool arm_fatal = false;
+
+  if (segs && relocs &&
+      remote_csoloader_prepare_kernel_inject(map, local_map, lib_path, &ireq,
+                                             segs, RZ_INJECT_MAX_SEGS,
+                                             relocs, RZ_INJECT_MAX_RELOCS)) {
+    ireq.mode = RZ_INJECT_MODE_CSOLOADER;
+    if (rz_ctl_inject_arm(&ireq) == 0 && ireq.state_va != 0) {
+      armed = true;
+    } else {
+      int arm_errno = errno;
+      LOGW("kernel_inject: csoloader arm failed for pid %d (errno=%d)", pid, arm_errno);
+      if (arm_errno == ESRCH) arm_fatal = true;
+    }
+  }
+
+  if (!armed && !arm_fatal) {
+    /* Phase 4.1 fallback: dlopen/dlsym/dlclose via kernel trampoline */
+    const char *dl_path = NULL;
+    for (size_t i = 0; i < map->length; i++) {
+      const struct map_entry *m = &map->maps[i];
+      if (!m->path || m->offset != 0) continue;
+      const char *fn = position_after(m->path, '/');
+      if (strcmp(fn, "libdl.so") == 0) {
+        dl_path = m->path;
+        break;
+      }
+    }
+    void *dlopen_addr = dl_path ? find_func_addr(local_map, map, dl_path, "dlopen") : NULL;
+    void *dlsym_addr = dl_path ? find_func_addr(local_map, map, dl_path, "dlsym") : NULL;
+    void *dlclose_addr = dl_path ? find_func_addr(local_map, map, dl_path, "dlclose") : NULL;
+    if (dlopen_addr && dlsym_addr && dlclose_addr) {
+      memset(&ireq, 0, sizeof(ireq));
+      ireq.pid = pid;
+      ireq.mode = RZ_INJECT_MODE_DLOPEN;
+      ireq.expected_start_boottime = expected_boottime;
+      ireq.dlopen_addr = (uint64_t)(uintptr_t)dlopen_addr;
+      ireq.dlsym_addr = (uint64_t)(uintptr_t)dlsym_addr;
+      ireq.dlclose_addr = (uint64_t)(uintptr_t)dlclose_addr;
+      snprintf(ireq.lib_path, sizeof(ireq.lib_path), "%s", lib_path);
+      snprintf(ireq.tmp_path, sizeof(ireq.tmp_path), "%s", TMP_PATH);
+      if (rz_ctl_inject_arm(&ireq) == 0 && ireq.state_va != 0) {
+        armed = true;
+      } else {
+        int arm_errno = errno;
+        LOGW("kernel_inject: dlopen arm failed for pid %d (errno=%d)", pid, arm_errno);
+        if (arm_errno == ESRCH) arm_fatal = true;
+      }
+    } else {
+      LOGW("kernel_inject: libdl dlopen/dlsym/dlclose incomplete for pid %d", pid);
+    }
+  }
+
+  free(segs);
+  free(relocs);
+  free_maps(local_map);
+  free_maps(map);
+
+  if (arm_fatal) return KINJECT_FATAL_NO_FALLBACK;
+  if (!armed) {
+    return verify_pid_boottime(pid, expected_boottime)
+               ? KINJECT_FALLBACK_SAFE
+               : KINJECT_FATAL_NO_FALLBACK;
+  }
+
+  struct rz_inject_state state;
+  memset(&state, 0, sizeof(state));
+  for (int i = 0; i < 200; i++) {
+    if (rz_ctl_p2_read(pid, expected_boottime, ireq.state_va, &state, sizeof(state)) == 0 &&
+        state.done != 0) {
+      break;
+    }
+    usleep(5000);
+  }
+
+  if (state.done != 0) {
+    long page_size_long = sysconf(_SC_PAGESIZE);
+    uint64_t page_sz = (page_size_long > 0) ? (uint64_t)page_size_long : 4096ULL;
+    uint64_t tramp_va = ireq.state_va & ~(page_sz - 1ULL);
+    int unmap_rc = -1;
+
+    for (int retry = 0; retry < 50; retry++) {
+      unmap_rc = rz_ctl_inject_unmap(pid, expected_boottime, tramp_va, (uint32_t)(2ULL * page_sz));
+      if (unmap_rc == 0 || errno != EAGAIN) break;
+      usleep(1000);
+    }
+    if (unmap_rc != 0) {
+      LOGW("kernel_inject: trampoline unmap failed for pid %d va=0x%llx (errno=%d)",
+           pid, (unsigned long long)tramp_va, errno);
+    }
+  }
+
+  if (state.done == 0 || state.entry_fn == 0 || state.hooked == 0) {
+    LOGW("kernel_inject: pid %d incomplete after arm (done=%llu entry=0x%llx hooked=%lld)",
+         pid, (unsigned long long)state.done,
+         (unsigned long long)state.entry_fn, (long long)state.hooked);
+    return KINJECT_FATAL_NO_FALLBACK;
+  }
+
+  LOGI("injected pid %d without ptrace via kernel inject (base=0x%llx mode=%d)",
+       pid, (unsigned long long)state.remote_base, ireq.mode);
+  return KINJECT_OK;
+#endif
+}
+
+static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_boottime) {
+  if (!verify_pid_boottime(pid, expected_boottime)) {
+    LOGW("post-exec: boottime verification failed for pid %d", pid);
+    return false;
+  }
+
+  struct maps_info *local_map = parse_maps("self");
+  if (!local_map) return false;
+
+  struct maps_info *ready_map = wait_for_target_linker_ready(pid, local_map);
+  if (!ready_map) {
+    LOGW("post-exec: timed out waiting for linker in pid %d", pid);
+    free_maps(local_map);
+    return false;
+  }
+  free_maps(ready_map);
+
+  if (!verify_pid_boottime(pid, expected_boottime)) {
+    LOGW("post-exec: boottime changed before seize for pid %d", pid);
+    free_maps(local_map);
+    return false;
+  }
+
+  int status = 0;
+  if (ptrace(PTRACE_SEIZE, pid, 0, PTRACE_O_EXITKILL) == -1) {
+    PLOGE("post-exec seize %d", pid);
+    free_maps(local_map);
+    return false;
+  }
+  if (!verify_pid_boottime(pid, expected_boottime)) {
+    LOGW("post-exec: boottime mismatch after seize for pid %d", pid);
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    free_maps(local_map);
+    return false;
+  }
+  if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == -1) {
+    PLOGE("post-exec interrupt %d", pid);
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    free_maps(local_map);
+    return false;
+  }
+  wait_for_trace(pid, &status, __WALL);
+  if (!WIFSTOPPED(status) ||
+      (WPTEVENT(status) != PTRACE_EVENT_STOP && WSTOPSIG(status) != SIGSTOP)) {
+    char status_str[64];
+    parse_status(status, status_str, sizeof(status_str));
+    LOGE("post-exec unexpected stop for pid %d: %s", pid, status_str);
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    free_maps(local_map);
+    return false;
+  }
+
+  struct user_regs_struct regs;
+  memset(&regs, 0, sizeof(regs));
+  if (!get_regs(pid, &regs)) {
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    free_maps(local_map);
+    return false;
+  }
+  struct user_regs_struct backup = regs;
+
+  char pid_str[16];
+  snprintf(pid_str, sizeof(pid_str), "%d", pid);
+  struct maps_info *map = parse_maps(pid_str);
+  if (!map) {
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    free_maps(local_map);
+    return false;
+  }
+
+  const char *lib_path = "/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so";
+  void *libc_return_addr = find_module_return_addr(map, "libc.so");
+  if (!libc_return_addr) {
+    LOGE("post-exec: failed to find libc return address in pid %d", pid);
+    free_maps(local_map);
+    free_maps(map);
+    set_regs(pid, &backup);
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    return false;
+  }
+
+  uintptr_t syscall_gadget = find_syscall_gadget(pid, map);
+  uintptr_t remote_base = 0, injector_entry = 0;
+  size_t remote_size = 0;
+  bool ok = remote_csoloader_load_and_resolve_entry(
+      pid, &regs, map, local_map, lib_path, &remote_base, &remote_size, &injector_entry);
+  free_maps(local_map);
+  free_maps(map);
+
+  if (!ok) {
+    set_regs(pid, &backup);
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    return false;
+  }
+
+  long args[4] = {
+    (long)remote_base,
+    (long)remote_size,
+    tango_flag ? 1 : 0,
+    0
+  };
+  long entry_ret = -1;
+  bool call_ok = remote_call_ex(pid, &regs, injector_entry, (uintptr_t)libc_return_addr,
+                                args, 4, &entry_ret);
+  if (!call_ok || (int)entry_ret != 0) {
+    LOGE("post-exec: entry call failed for pid %d (call_ok=%d ret=%ld)",
+         pid, call_ok ? 1 : 0, entry_ret);
+    if (syscall_gadget && remote_base && remote_size) {
+      struct user_regs_struct unmap_regs = backup;
+      long uargs[2] = { (long)remote_base, (long)remote_size };
+      remote_syscall(pid, &unmap_regs, syscall_gadget, SYS_munmap, uargs, 2);
+    }
+    set_regs(pid, &backup);
+    ptrace(PTRACE_DETACH, pid, 0, 0);
+    return false;
+  }
+
+  set_regs(pid, &backup);
+  ptrace(PTRACE_DETACH, pid, 0, 0);
+  return true;
+}
+
+bool trace_zygote_ex(int pid, bool tango_flag, uint64_t expected_boottime, bool post_exec) {
+  if (!verify_pid_boottime(pid, expected_boottime)) {
+    LOGW("trace_zygote_ex: boottime verification failed for pid %d", pid);
+    return false;
+  }
+
+  enum kernel_inject_result kret = try_kernel_inject(pid, expected_boottime, tango_flag);
+  if (kret == KINJECT_OK) return true;
+  if (kret == KINJECT_FATAL_NO_FALLBACK) return false;
+
+  if (post_exec) {
+    return trace_zygote_post_exec(pid, tango_flag, expected_boottime);
+  }
+  return trace_zygote(pid, tango_flag, expected_boottime);
 }

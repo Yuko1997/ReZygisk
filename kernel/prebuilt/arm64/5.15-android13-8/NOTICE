@@ -1,0 +1,18 @@
+ReZygisk kernel module NOTICE
+===============================
+
+Copyright (C) 2026 ReZygisk contributors
+
+The kernel module sources in this directory (rz_kernel_main.c, rz_compat.c,
+rz_ctl.c, rz_module_hide.c, rz_lifecycle.c, rz_mnt_guard.c, rz_inject.c,
+rz_fd_hide.c, their headers, and the Kbuild Makefile) are licensed under
+GPL-2.0-only.  Each source file carries SPDX-License-Identifier: GPL-2.0,
+and the runtime module declares MODULE_LICENSE("GPL") so that it can use
+GPL-only kernel exports.
+
+A copy of the GPL-2.0 license text is available at:
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+Each prebuilt module is compiled against its target Linux headers and
+Android KMI baseline.  Build inputs, hashes, toolchain versions, and
+supported events are recorded in prebuilt/arm64/<kmi>/build-manifest.json.

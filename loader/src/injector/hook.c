@@ -31,6 +31,8 @@
 
 void *start_addr = NULL;
 size_t block_size = 0;
+void *dlopen_handle = NULL;
+void *dlclose_fn_ptr = NULL;
 
 dev_t self_dev;
 ino_t self_ino;
@@ -338,6 +340,11 @@ DCL_HOOK_FUNC(int, pthread_attr_setstacksize, void *target, size_t size) {
     plti_deinit(&plti_ctx);
 
     LOGD("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
+
+    if (dlopen_handle && dlclose_fn_ptr) {
+      int (*close_fn)(void *) = (int (*)(void *))dlclose_fn_ptr;
+      return close_fn(dlopen_handle);
+    }
 
     [[clang::musttail]] return munmap(start_addr, block_size);
   }
@@ -1332,6 +1339,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
   }
 
   ctx->info_flags = rezygiskd_get_process_flags(uid, ctx->process);
+  bool kernel_mnt_takeover = (ctx->info_flags & PROCESS_KERNEL_MNT_GUARD_TAKEOVER) != 0;
   /* INFO: To ensure we are really using a clean mount namespace, we use
               the first process it as reference for clean mount namespace,
               before it even does something, so that it will be clean yet
@@ -1341,7 +1349,8 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
              are going to execute it later, as the app will be in the
              denylist.
   */
-  if ((ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED &&
+  if (!kernel_mnt_takeover &&
+      (ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED &&
       (ctx->info_flags & PROCESS_ON_DENYLIST) == 0 &&
       (ctx->info_flags & PROCESS_IS_MANAGER) == 0
   ) {
@@ -1380,7 +1389,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
   bool in_denylist = (ctx->info_flags & PROCESS_ON_DENYLIST) == PROCESS_ON_DENYLIST;
   if (in_denylist) {
     FLAG_SET(ctx, DO_REVERT_UNMOUNT);
-    update_mnt_ns(Clean, false);
+    if (!kernel_mnt_takeover) update_mnt_ns(Clean, false);
   }
 
   /* INFO: Executed after setns to ensure a module can update the mounts of an
@@ -1396,7 +1405,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
               modules are loaded and executed, so that the modules can have
               the chance to request it.
   */
-  if (!in_denylist && FLAG_GET(ctx, DO_REVERT_UNMOUNT))
+  if (!in_denylist && FLAG_GET(ctx, DO_REVERT_UNMOUNT) && !kernel_mnt_takeover)
     update_mnt_ns(Clean, false);
 }
 

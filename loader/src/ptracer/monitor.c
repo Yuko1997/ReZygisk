@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -7,10 +8,13 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 
 #include "daemon.h"
+#include "kernel_ctl.h"
+#include "rezygisk_lifecycle_uapi.h"
 #include "socket_utils.h"
 #include "utils.h"
 
@@ -72,6 +76,63 @@ int monitor_epoll_fd;
 bool monitor_events_running = true;
 typedef void (*monitor_event_callback_t)();
 
+static bool kernel_init_skipped = false;
+static uint32_t kernel_caps = 0;
+static int kernel_lifecycle_fd = -1;
+static int kernel_ctl_sock_fd = -1;
+
+pid_t *sigchld_process = NULL;
+size_t sigchld_process_count = 0;
+
+static void monitor_fd_hide_cmd(const char *verb, int fd) {
+  if (!(kernel_caps & RZ_CTL_CAP_FD_HIDE) || fd < 0) return;
+
+  char cmd[64];
+  snprintf(cmd, sizeof(cmd), "%s %d %d", verb, (int)getpid(), fd);
+  rz_ctl_write_cmd(RZ_CTL_TARGET_FD_HIDE, cmd);
+}
+
+static void monitor_fd_hide_clear_self(void) {
+  if (!(kernel_caps & RZ_CTL_CAP_FD_HIDE)) return;
+
+  char cmd[48];
+  snprintf(cmd, sizeof(cmd), "clear_pid %d", (int)getpid());
+  rz_ctl_write_cmd(RZ_CTL_TARGET_FD_HIDE, cmd);
+}
+
+struct handled_exec_rec {
+  pid_t pid;
+  uint64_t boottime;
+};
+static struct handled_exec_rec recent_handled[16];
+static size_t recent_handled_next = 0;
+
+static void record_exec_handled(pid_t pid, uint64_t boottime) {
+  recent_handled[recent_handled_next].pid = pid;
+  recent_handled[recent_handled_next].boottime = boottime;
+  recent_handled_next = (recent_handled_next + 1) % (sizeof(recent_handled) / sizeof(recent_handled[0]));
+}
+
+static bool was_exec_handled(pid_t pid, uint64_t boottime) {
+  for (size_t i = 0; i < sizeof(recent_handled) / sizeof(recent_handled[0]); i++) {
+    if (recent_handled[i].pid != pid) continue;
+    if (boottime && recent_handled[i].boottime && recent_handled[i].boottime != boottime)
+      continue;
+    return true;
+  }
+  return false;
+}
+
+static void stop_tracing_state(const char *reason) {
+  monitor_stop_reason = reason;
+  if (kernel_init_skipped) {
+    tracing_state = STOPPED;
+  } else {
+    tracing_state = STOPPING;
+    ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+  }
+}
+
 bool monitor_events_init() {
   monitor_epoll_fd = epoll_create(1);
   if (monitor_epoll_fd == -1) {
@@ -103,9 +164,9 @@ void monitor_events_stop() {
 }
 
 void monitor_events_loop() {
-  struct epoll_event events[2];
+  struct epoll_event events[4];
   while (monitor_events_running) {
-    int nfds = epoll_wait(monitor_epoll_fd, events, 2, -1);
+    int nfds = epoll_wait(monitor_epoll_fd, events, 4, -1);
     if (nfds == -1 && errno != EINTR) {
       PLOGE("epoll_wait");
 
@@ -237,7 +298,8 @@ void rezygiskd_listener_callback() {
         } else if (tracing_state == STOPPED) {
           LOGI("Start tracing init");
 
-          ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
+          if (!kernel_init_skipped)
+            ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
 
           tracing_state = TRACING;
         }
@@ -250,10 +312,7 @@ void rezygiskd_listener_callback() {
         if (tracing_state == TRACING) {
           LOGI("Stop tracing requested");
 
-          tracing_state = STOPPING;
-          monitor_stop_reason = "user requested";
-
-          ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+          stop_tracing_state("user requested");
           update_status(NULL);
         }
 
@@ -459,6 +518,7 @@ static bool ensure_daemon_created(bool is_64bit) {
   }
 
   if (pid == 0) {
+    rz_ctl_publish_env();
     char daemon_name[PATH_MAX] = "./bin/zygiskd";
     strcat(daemon_name, is_64bit ? "64" : "32");
 
@@ -500,6 +560,270 @@ static bool ensure_daemon_created(bool is_64bit) {
 #define APP_PROCESS_64 APP_PROCESS "64"
 #define APP_PROCESS_32 APP_PROCESS "32"
 
+static void spawn_zygote_tracer(pid_t pid, const char *program, bool is_64,
+                                bool is_tango, uint64_t boottime, bool post_exec) {
+  const char *tracer = is_64 ? "./bin/zygisk-ptrace64" : "./bin/zygisk-ptrace32";
+  bool do_restart = (is_64 && count_zygote64 > 1) || (!is_64 && count_zygote32 > 1);
+
+  int p = fork_dont_care();
+  if (p == 0) {
+    rz_ctl_publish_env();
+
+    char pid_str[32];
+    char boot_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%d", pid);
+    snprintf(boot_str, sizeof(boot_str), "%" PRIu64, boottime);
+
+    const char *argv[10];
+    int argc = 0;
+    argv[argc++] = basename(tracer);
+    argv[argc++] = "trace";
+    argv[argc++] = pid_str;
+    if (do_restart) argv[argc++] = "--restart";
+    if (is_tango) argv[argc++] = "--tango";
+    if (post_exec) argv[argc++] = "--post-exec";
+    if (boottime != 0) {
+      argv[argc++] = "--boottime";
+      argv[argc++] = boot_str;
+    }
+    argv[argc] = NULL;
+
+    LOGI("exec tracer command: %s trace %s%s%s%s", tracer, pid_str,
+         do_restart ? " --restart" : "", is_tango ? " --tango" : "",
+         post_exec ? " --post-exec" : "");
+
+    execv(tracer, (char *const *)argv);
+    PLOGE("exec %s", program);
+    kill(pid, SIGKILL);
+    exit(1);
+  } else if (p == -1) {
+    PLOGE("fork");
+    kill(pid, SIGKILL);
+  }
+}
+
+static bool rz_ctl_sock_init(void) {
+  char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+  snprintf(path, sizeof(path), "%s/%s", rezygiskd_get_path(), RZ_CTL_SOCK_NAME);
+  unlink(path);
+
+  kernel_ctl_sock_fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (kernel_ctl_sock_fd == -1) {
+    PLOGE("rz_ctl_sock socket");
+    return false;
+  }
+
+  struct sockaddr_un addr = {
+    .sun_family = AF_UNIX,
+    .sun_path = { 0 }
+  };
+  size_t len = (size_t)snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+  socklen_t socklen = (socklen_t)(sizeof(sa_family_t) + len);
+
+  if (bind(kernel_ctl_sock_fd, (struct sockaddr *)&addr, socklen) == -1) {
+    PLOGE("rz_ctl_sock bind");
+    close(kernel_ctl_sock_fd);
+    kernel_ctl_sock_fd = -1;
+    return false;
+  }
+
+  chmod(path, 0600);
+  if (listen(kernel_ctl_sock_fd, 8) == -1) {
+    PLOGE("rz_ctl_sock listen");
+    close(kernel_ctl_sock_fd);
+    kernel_ctl_sock_fd = -1;
+    return false;
+  }
+
+  return true;
+}
+
+static void rz_ctl_sock_callback(void) {
+  while (1) {
+    int client = accept4(kernel_ctl_sock_fd, NULL, NULL, SOCK_CLOEXEC);
+    if (client == -1) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      PLOGE("rz_ctl_sock accept4");
+      break;
+    }
+
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0 &&
+        cred.uid == 0 && rz_ctl_get_fd() >= 0) {
+      write_fd(client, rz_ctl_get_fd());
+    }
+    close(client);
+  }
+}
+
+static void rz_ctl_sock_stop(void) {
+  if (kernel_ctl_sock_fd >= 0) {
+    close(kernel_ctl_sock_fd);
+    kernel_ctl_sock_fd = -1;
+  }
+}
+
+static bool classify_zygote_program(const char *program, bool *out_64, bool *out_tango) {
+  if (strcmp(program, APP_PROCESS_64) == 0 || strcmp(program, "/system/bin/zygote64") == 0) {
+    *out_64 = true;
+    *out_tango = false;
+    return true;
+  }
+  if (strcmp(program, APP_PROCESS_32) == 0 || strcmp(program, "/system/bin/zygote") == 0) {
+    *out_64 = false;
+    *out_tango = false;
+    return true;
+  }
+  if (strcmp(program, "/system_ext/bin/tango_translator") == 0) {
+    *out_64 = false;
+    *out_tango = true;
+    return true;
+  }
+  return false;
+}
+
+static void track_sigchld_pid(pid_t pid) {
+  for (size_t i = 0; i < sigchld_process_count; i++) {
+    if (sigchld_process[i] == 0) {
+      sigchld_process[i] = pid;
+      return;
+    }
+  }
+  pid_t *new_arr = (pid_t *)realloc(sigchld_process, sizeof(pid_t) * (sigchld_process_count + 1));
+  if (!new_arr) {
+    PLOGE("realloc sigchld_process");
+    return;
+  }
+  sigchld_process = new_arr;
+  sigchld_process[sigchld_process_count++] = pid;
+}
+
+static void lifecycle_listener_callback(void) {
+  while (1) {
+    struct rz_lifecycle_event ev;
+    ssize_t n = read(kernel_lifecycle_fd, &ev, sizeof(ev));
+    if (n == -1) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      PLOGE("read lifecycle_fd");
+      break;
+    }
+    if (n == 0) break;
+    if (n != (ssize_t)sizeof(ev)) {
+      LOGW("short lifecycle read: %zd", n);
+      continue;
+    }
+    if (ev.magic != RZ_LIFECYCLE_ABI_MAGIC || ev.version != RZ_LIFECYCLE_ABI_VERSION)
+      continue;
+
+    if (ev.type == RZ_LIFECYCLE_EVENT_FORK) {
+      /* If kernel zero-ptrace injection is unavailable, seize init children on
+         fork so PTRACE_EVENT_EXEC stops before linker relocates __libc_init. */
+      if (tracing_state == TRACING && !(kernel_caps & RZ_CTL_CAP_INJECT) && ev.pid > 1) {
+        if (ptrace(PTRACE_SEIZE, ev.pid, 0, PTRACE_O_TRACEEXEC) == 0) {
+          char program[PATH_MAX];
+          bool is_64 = false, is_tango = false;
+
+          if (!verify_pid_boottime(ev.pid, ev.start_boottime)) {
+            ptrace(PTRACE_DETACH, ev.pid, 0, 0);
+            continue;
+          }
+
+          /* If child already exec'd before PTRACE_SEIZE took effect,
+             PTRACE_EVENT_EXEC will never fire; detach and run post-exec. */
+          if (get_program(ev.pid, program, sizeof(program)) == 0 &&
+              classify_zygote_program(program, &is_64, &is_tango)) {
+            LOGW("fork-seize race: pid %d already exec'd %s; detaching for post-exec",
+                 ev.pid, program);
+            ptrace(PTRACE_DETACH, ev.pid, 0, 0);
+            if (!(is_64 ? should_stop_inject64() : should_stop_inject32()) &&
+                ensure_daemon_created(is_64)) {
+              record_exec_handled(ev.pid, ev.start_boottime);
+              spawn_zygote_tracer(ev.pid, program, is_64, is_tango,
+                                  ev.start_boottime, true);
+            }
+          } else {
+            track_sigchld_pid(ev.pid);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (ev.type == RZ_LIFECYCLE_EVENT_EXEC) {
+      bool is_64 = false;
+      bool is_tango = false;
+      if (!classify_zygote_program(ev.filename, &is_64, &is_tango))
+        continue;
+      if (was_exec_handled(ev.pid, ev.start_boottime))
+        continue;
+
+      bool run_post_exec = true;
+      size_t seized_slot = (size_t)-1;
+      for (size_t i = 0; i < sigchld_process_count; i++) {
+        if (sigchld_process[i] == ev.pid) {
+          seized_slot = i;
+          break;
+        }
+      }
+
+      if (seized_slot != (size_t)-1) {
+        int st = 0;
+        int wr = waitpid(ev.pid, &st, __WALL | WNOHANG);
+        if (wr == ev.pid && WIFSTOPPED(st) && (st >> 8) == (SIGTRAP | (PTRACE_EVENT_EXEC << 8))) {
+          /* Stopped cleanly at PTRACE_EVENT_EXEC: hand off via SIGSTOP + DETACH. */
+          kill(ev.pid, SIGSTOP);
+          ptrace(PTRACE_CONT, ev.pid, 0, 0);
+          waitpid(ev.pid, &st, __WALL);
+          if (WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP) {
+            ptrace(PTRACE_DETACH, ev.pid, 0, SIGSTOP);
+            sigchld_process[seized_slot] = 0;
+            run_post_exec = false;
+          } else {
+            ptrace(PTRACE_DETACH, ev.pid, 0, 0);
+            sigchld_process[seized_slot] = 0;
+            run_post_exec = true;
+          }
+        } else {
+          /* Seized after exec point or event missed: detach and recover via post-exec. */
+          LOGW("pid %d was seized on fork but missed PTRACE_EVENT_EXEC (wr=%d); falling back to post-exec",
+               ev.pid, wr);
+          ptrace(PTRACE_DETACH, ev.pid, 0, 0);
+          sigchld_process[seized_slot] = 0;
+          run_post_exec = true;
+        }
+      }
+
+      if (tracing_state != TRACING) continue;
+      if (!verify_pid_boottime(ev.pid, ev.start_boottime)) continue;
+
+      if (is_64 ? should_stop_inject64() : should_stop_inject32()) {
+        LOGW("Zygote%s restarted too many times, stop injecting", is_64 ? "64" : "32");
+        stop_tracing_state("Zygote crashed");
+        continue;
+      }
+      if (!ensure_daemon_created(is_64)) {
+        LOGW("ReZygiskd %s-bit not running, stop injecting", is_64 ? "64" : "32");
+        stop_tracing_state("ReZygiskd not running");
+        continue;
+      }
+
+      record_exec_handled(ev.pid, ev.start_boottime);
+      spawn_zygote_tracer(ev.pid, ev.filename, is_64, is_tango,
+                          ev.start_boottime, run_post_exec);
+    }
+  }
+}
+
+static void lifecycle_listener_stop(void) {
+  if (kernel_lifecycle_fd >= 0) {
+    close(kernel_lifecycle_fd);
+    kernel_lifecycle_fd = -1;
+  }
+}
+
 #define PRE_INJECT(abi, is_64)                                        \
   if (strcmp(program, APP_PROCESS_ ## abi) == 0) {                    \
     tracer = "./bin/zygisk-ptrace" # abi;                             \
@@ -508,9 +832,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (should_stop_inject ## abi()) {                                \
       LOGW("Zygote" # abi " restart too much times, stop injecting"); \
                                                                       \
-      tracing_state = STOPPING;                                       \
-      monitor_stop_reason = "Zygote crashed";                         \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
+      stop_tracing_state("Zygote crashed");                           \
                                                                       \
       break;                                                          \
     }                                                                 \
@@ -518,9 +840,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (!ensure_daemon_created(is_64)) {                              \
       LOGW("ReZygiskd " #abi "-bit not running, stop injecting");     \
                                                                       \
-      tracing_state = STOPPING;                                       \
-      monitor_stop_reason = "ReZygiskd not running";                  \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
+      stop_tracing_state("ReZygiskd not running");                    \
                                                                       \
       break;                                                          \
     }                                                                 \
@@ -534,9 +854,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (should_stop_inject32()) {                                  \
       LOGW("Tango restart too many times, stop injecting");        \
                                                                    \
-      tracing_state = STOPPING;                                    \
-      monitor_stop_reason = "Zygote crashed";                      \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
+      stop_tracing_state("Zygote crashed");                        \
                                                                    \
       break;                                                       \
     }                                                              \
@@ -544,9 +862,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (!ensure_daemon_created(false)) {                           \
       LOGW("ReZygiskd 32-bit not running, stop injecting");        \
                                                                    \
-      tracing_state = STOPPING;                                    \
-      monitor_stop_reason = "ReZygiskd not running";               \
-      ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
+      stop_tracing_state("ReZygiskd not running");                 \
                                                                    \
       break;                                                       \
     }                                                              \
@@ -555,9 +871,6 @@ static bool ensure_daemon_created(bool is_64bit) {
 int sigchld_signal_fd;
 struct signalfd_siginfo sigchld_fdsi;
 int sigchld_status;
-
-pid_t *sigchld_process;
-size_t sigchld_process_count = 0;
 
 static bool claim_init_tracer() {
   if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == -1) {
@@ -628,8 +941,10 @@ void sigchld_listener_callback() {
     int pid;
     while ((pid = waitpid(-1, &sigchld_status, __WALL | WNOHANG)) != 0) {
       if (pid == -1) {
-        if (tracing_state == STOPPED && errno == ECHILD) break;
+        if (errno == ECHILD) break;
+        if (errno == EINTR) continue;
         PLOGE("waitpid");
+        break;
       }
 
       if (pid == 1) {
@@ -748,12 +1063,14 @@ void sigchld_listener_callback() {
 
               LOGD("Detaching %d", pid);
               ptrace(PTRACE_DETACH, pid, 0, SIGSTOP);
+              record_exec_handled(pid, 0);
 
               {
                 sigchld_status = 0;
                 int p = fork_dont_care();
 
                 if (p == 0) {
+                  rz_ctl_publish_env();
                   char pid_str[32];
                   sprintf(pid_str, "%d", pid);
 
@@ -1002,13 +1319,32 @@ void init_monitor() {
 
   if (!prepare_environment()) exit(1);
 
-  if (!claim_init_tracer()) exit(1);
+  if (rz_ctl_acquire_fd() >= 0 && rz_ctl_ping(&kernel_caps)) {
+    LOGI("Kernel module active (caps=0x%x)", kernel_caps);
+    if (rz_ctl_lockdown()) {
+      LOGI("Kernel prctl handshake kprobe locked down");
+    }
+    rz_ctl_sock_init();
+    if (kernel_caps & RZ_CTL_CAP_LIFECYCLE) {
+      kernel_lifecycle_fd = rz_ctl_open_lifecycle();
+      if (kernel_lifecycle_fd >= 0) {
+        kernel_init_skipped = true;
+        LOGI("Using kernel lifecycle tracepoints (skipping PID 1 ptrace)");
+      }
+    }
+  }
+
+  if (!kernel_init_skipped) {
+    if (!claim_init_tracer()) exit(1);
+  }
 
   monitor_events_init();
 
   if (!rezygiskd_listener_init()) {
     LOGE("failed to create socket");
 
+    lifecycle_listener_stop();
+    rz_ctl_sock_stop();
     close(monitor_epoll_fd);
 
     exit(1);
@@ -1016,10 +1352,20 @@ void init_monitor() {
 
   monitor_events_register_event(rezygiskd_listener_callback, monitor_sock_fd, EPOLLIN | EPOLLET);
 
+  if (kernel_ctl_sock_fd >= 0) {
+    monitor_events_register_event(rz_ctl_sock_callback, kernel_ctl_sock_fd, EPOLLIN);
+  }
+
+  if (kernel_lifecycle_fd >= 0) {
+    monitor_events_register_event(lifecycle_listener_callback, kernel_lifecycle_fd, EPOLLIN);
+  }
+
   if (sigchld_listener_init() == false) {
     LOGE("failed to create signalfd");
 
     rezygiskd_listener_stop();
+    lifecycle_listener_stop();
+    rz_ctl_sock_stop();
     close(monitor_epoll_fd);
 
     exit(1);
@@ -1027,11 +1373,23 @@ void init_monitor() {
 
   monitor_events_register_event(sigchld_listener_callback, sigchld_signal_fd, EPOLLIN | EPOLLET);
 
+  monitor_fd_hide_cmd("add", rz_ctl_get_fd());
+  monitor_fd_hide_cmd("add", kernel_ctl_sock_fd);
+  monitor_fd_hide_cmd("add", kernel_lifecycle_fd);
+  monitor_fd_hide_cmd("add", monitor_sock_fd);
+  monitor_fd_hide_cmd("add", sigchld_signal_fd);
+  monitor_fd_hide_cmd("add", monitor_epoll_fd);
+
   monitor_events_loop();
+
+  monitor_fd_hide_clear_self();
 
   /* INFO: Once it stops the loop, we cannot access the epool data, so we
              either manually call the stops or save to a structure. */
   rezygiskd_listener_stop();
+  lifecycle_listener_stop();
+  rz_ctl_sock_stop();
+  rz_ctl_close_fd();
   sigchld_listener_stop();
 
   if (status64.daemon_info) free(status64.daemon_info);

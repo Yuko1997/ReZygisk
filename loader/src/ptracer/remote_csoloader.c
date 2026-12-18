@@ -21,6 +21,42 @@
 
 #include "socket_utils.h"
 
+#ifndef R_AARCH64_IRELATIVE
+#define R_AARCH64_IRELATIVE 1032
+#endif
+
+#ifndef DT_RELRSZ
+#define DT_RELRSZ 35
+#endif
+#ifndef DT_RELR
+#define DT_RELR 36
+#endif
+#ifndef DT_RELRENT
+#define DT_RELRENT 37
+#endif
+
+#ifndef DT_ANDROID_REL
+#define DT_ANDROID_REL 0x6000000f
+#endif
+#ifndef DT_ANDROID_RELSZ
+#define DT_ANDROID_RELSZ 0x60000010
+#endif
+#ifndef DT_ANDROID_RELA
+#define DT_ANDROID_RELA 0x60000011
+#endif
+#ifndef DT_ANDROID_RELASZ
+#define DT_ANDROID_RELASZ 0x60000012
+#endif
+#ifndef DT_ANDROID_RELR
+#define DT_ANDROID_RELR 0x6fffe000
+#endif
+#ifndef DT_ANDROID_RELRSZ
+#define DT_ANDROID_RELRSZ 0x6fffe001
+#endif
+#ifndef DT_ANDROID_RELRENT
+#define DT_ANDROID_RELRENT 0x6fffe003
+#endif
+
 #ifndef ALIGN_DOWN
   #define ALIGN_DOWN(x, a) ((x) & ~((a)-1))
 #endif
@@ -110,8 +146,7 @@ static bool compute_load_layout(int fd, size_t page_size, ElfW(Ehdr) *eh,
   return true;
 }
 
-/* INFO: Convert a virtual address to file offset using PT_LOAD segment mapping. */
-static bool vaddr_to_offset(const ElfW(Phdr) *phdr, int phnum, ElfW(Addr) vaddr, off_t *out_off) {
+static bool try_vaddr_to_offset(const ElfW(Phdr) *phdr, int phnum, ElfW(Addr) vaddr, off_t *out_off) {
   for (int i = 0; i < phnum; i++) {
     if (phdr[i].p_type != PT_LOAD) continue;
 
@@ -121,9 +156,15 @@ static bool vaddr_to_offset(const ElfW(Phdr) *phdr, int phnum, ElfW(Addr) vaddr,
     if (vaddr < seg_start || vaddr >= seg_end) continue;
 
     *out_off = (off_t)phdr[i].p_offset + (off_t)(vaddr - seg_start);
-
     return true;
   }
+  return false;
+}
+
+/* INFO: Convert a virtual address to file offset using PT_LOAD segment mapping. */
+static bool vaddr_to_offset(const ElfW(Phdr) *phdr, int phnum, ElfW(Addr) vaddr, off_t *out_off) {
+  if (try_vaddr_to_offset(phdr, phnum, vaddr, out_off))
+    return true;
 
   LOGE("Failed to find vaddr to offset mapping for vaddr: 0x%" PRIxPTR, (uintptr_t)vaddr);
 
@@ -157,6 +198,11 @@ struct elf_dyn_info {
   size_t rel_sz;
   off_t rela_off;
   size_t rela_sz;
+  off_t relr_off;
+  size_t relr_sz;
+  off_t android_reloc_off;
+  size_t android_reloc_sz;
+  bool android_is_rela;
   off_t jmprel_off;
   size_t jmprel_sz;
   int pltrel_type;
@@ -226,9 +272,14 @@ static bool elf_load_dyn_info(int fd, const ElfW(Ehdr) *eh, const ElfW(Phdr) *ph
   ElfW(Addr) gnu_hash_vaddr = 0;
   ElfW(Addr) rel_vaddr = 0;
   ElfW(Addr) rela_vaddr = 0;
+  ElfW(Addr) relr_vaddr = 0;
+  ElfW(Addr) android_reloc_vaddr = 0;
   ElfW(Addr) jmprel_vaddr = 0;
   size_t rel_sz = 0;
   size_t rela_sz = 0;
+  size_t relr_sz = 0;
+  size_t android_reloc_sz = 0;
+  bool android_is_rela = false;
   size_t jmprel_sz = 0;
   size_t strsz = 0;
   size_t syment = 0;
@@ -260,6 +311,35 @@ static bool elf_load_dyn_info(int fd, const ElfW(Ehdr) *eh, const ElfW(Phdr) *ph
       case DT_RELSZ:     rel_sz = (size_t)dyn[i].d_un.d_val; break;
       case DT_RELA:      rela_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr; break;
       case DT_RELASZ:    rela_sz = (size_t)dyn[i].d_un.d_val; break;
+      case DT_RELR:
+      case DT_ANDROID_RELR:
+        relr_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr;
+        break;
+      case DT_RELRSZ:
+      case DT_ANDROID_RELRSZ:
+        relr_sz = (size_t)dyn[i].d_un.d_val;
+        break;
+      case DT_RELRENT:
+      case DT_ANDROID_RELRENT:
+        if ((size_t)dyn[i].d_un.d_val != sizeof(ElfW(Addr))) {
+          LOGE("Unsupported RELRENT size %zu", (size_t)dyn[i].d_un.d_val);
+          goto cleanup;
+        }
+        break;
+      case DT_ANDROID_RELA:
+        android_reloc_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr;
+        android_is_rela = true;
+        break;
+      case DT_ANDROID_RELASZ:
+        android_reloc_sz = (size_t)dyn[i].d_un.d_val;
+        break;
+      case DT_ANDROID_REL:
+        android_reloc_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr;
+        android_is_rela = false;
+        break;
+      case DT_ANDROID_RELSZ:
+        android_reloc_sz = (size_t)dyn[i].d_un.d_val;
+        break;
       case DT_JMPREL:    jmprel_vaddr = (ElfW(Addr))dyn[i].d_un.d_ptr; break;
       case DT_PLTRELSZ:  jmprel_sz = (size_t)dyn[i].d_un.d_val; break;
       case DT_PLTREL:    out->pltrel_type = (int)dyn[i].d_un.d_val; break;
@@ -317,6 +397,26 @@ static bool elf_load_dyn_info(int fd, const ElfW(Ehdr) *eh, const ElfW(Phdr) *ph
       goto cleanup;
     }
     out->jmprel_sz = jmprel_sz;
+  }
+
+  if (relr_vaddr && relr_sz) {
+    if (!vaddr_to_offset(phdr, eh->e_phnum, relr_vaddr, &out->relr_off)) {
+      LOGE("Failed vaddr_to_offset for DT_RELR");
+
+      goto cleanup;
+    }
+    out->relr_sz = relr_sz;
+  }
+
+  if (android_reloc_vaddr && android_reloc_sz) {
+    if (!vaddr_to_offset(phdr, eh->e_phnum, android_reloc_vaddr,
+                         &out->android_reloc_off)) {
+      LOGE("Failed vaddr_to_offset for DT_ANDROID_REL/RELA");
+
+      goto cleanup;
+    }
+    out->android_reloc_sz = android_reloc_sz;
+    out->android_is_rela = android_is_rela;
   }
 
   /* INFO: Read string table into memory */
@@ -436,18 +536,24 @@ static bool find_dynsym_value(int fd, const struct elf_dyn_info *info, const cha
 #endif
 
 /* INFO: Resolve a symbol address - either local or from DT_NEEDED libraries. */
-static bool resolve_symbol_addr(int fd, const struct elf_dyn_info *info,
-                                struct maps_info *local_map, struct maps_info *remote_map,
-                                const char *const *needed_paths, uintptr_t load_bias,
-                                size_t sym_idx, uintptr_t *out_addr) {
+static bool resolve_symbol_addr_ex(int fd, const struct elf_dyn_info *info,
+                                   struct maps_info *local_map, struct maps_info *remote_map,
+                                   const char *const *needed_paths, uintptr_t load_bias,
+                                   size_t sym_idx, uintptr_t *out_addr, bool *out_is_local) {
   ElfW(Sym) sym;
+  if (out_is_local) *out_is_local = false;
 
   if (!read_loop_offset(fd, &sym, sizeof(sym), info->symtab_off + (off_t)(sym_idx * info->syment)))
     return false;
 
   /* INFO: Defined symbol - use load_bias + value */
   if (sym.st_shndx != SHN_UNDEF) {
-    *out_addr = (uintptr_t)load_bias + (uintptr_t)sym.st_value;
+    if (out_is_local) {
+      *out_addr = (uintptr_t)sym.st_value;
+      *out_is_local = true;
+    } else {
+      *out_addr = (uintptr_t)load_bias + (uintptr_t)sym.st_value;
+    }
 
     return true;
   }
@@ -503,12 +609,321 @@ static bool resolve_symbol_addr(int fd, const struct elf_dyn_info *info,
   return false;
 }
 
+static bool resolve_symbol_addr(int fd, const struct elf_dyn_info *info,
+                                struct maps_info *local_map, struct maps_info *remote_map,
+                                const char *const *needed_paths, uintptr_t load_bias,
+                                size_t sym_idx, uintptr_t *out_addr) {
+  return resolve_symbol_addr_ex(fd, info, local_map, remote_map, needed_paths,
+                                load_bias, sym_idx, out_addr, NULL);
+}
+
 static bool write_remote_addr(int pid, uintptr_t addr, ElfW(Addr) value) {
   return write_proc(pid, addr, &value, sizeof(value)) == (ssize_t)sizeof(value);
 }
 
 static bool read_remote_addr(int pid, uintptr_t addr, ElfW(Addr) *out) {
   return read_proc(pid, addr, out, sizeof(*out)) == (ssize_t)sizeof(*out);
+}
+
+static bool decode_sleb128(const uint8_t **cur, const uint8_t *end, int64_t *out) {
+  uint64_t val = 0;
+  unsigned shift = 0;
+  uint8_t byte;
+
+  do {
+    if (*cur >= end || shift >= 64) {
+      LOGE("Truncated or overflowing SLEB128 stream");
+      return false;
+    }
+    byte = *(*cur)++;
+    val |= (uint64_t)(byte & 0x7fu) << shift;
+    shift += 7;
+  } while (byte & 0x80u);
+
+  if (shift < 64 && (byte & 0x40u))
+    val |= ~(uint64_t)0 << shift;
+
+  *out = (int64_t)val;
+  return true;
+}
+
+typedef bool (*relr_emit_fn)(ElfW(Addr) r_offset, void *ctx);
+
+static bool decode_relr_table(int fd, off_t relr_off, size_t relr_sz,
+                              relr_emit_fn emit, void *ctx) {
+  size_t count = relr_sz / sizeof(ElfW(Addr));
+  const size_t bits_per_entry = sizeof(ElfW(Addr)) * 8;
+  ElfW(Addr) base_offset = 0;
+
+  for (size_t i = 0; i < count; i++) {
+    ElfW(Addr) entry = 0;
+    if (!read_loop_offset(fd, &entry, sizeof(entry),
+                          relr_off + (off_t)(i * sizeof(entry))))
+      return false;
+
+    if ((entry & 1u) == 0) {
+      if (!emit(entry, ctx)) return false;
+      base_offset = entry + sizeof(ElfW(Addr));
+      continue;
+    }
+
+    ElfW(Addr) bitmap = entry >> 1;
+    for (size_t bit = 0; bitmap != 0 && bit < bits_per_entry - 1; bit++, bitmap >>= 1) {
+      if ((bitmap & 1u) == 0) continue;
+      if (!emit(base_offset + (ElfW(Addr))(bit * sizeof(ElfW(Addr))), ctx))
+        return false;
+    }
+    base_offset += (ElfW(Addr))(sizeof(ElfW(Addr)) * (bits_per_entry - 1));
+  }
+
+  return true;
+}
+
+typedef bool (*aps2_emit_fn)(unsigned type, unsigned sym, ElfW(Addr) r_offset,
+                             int64_t r_addend, bool is_rela, void *ctx);
+
+static bool decode_aps2_table(int fd, off_t off, size_t sz, bool is_rela,
+                              aps2_emit_fn emit, void *ctx) {
+  if (sz < 4) {
+    LOGE("Invalid Android packed reloc size %zu", sz);
+    return false;
+  }
+
+  uint8_t *buf = (uint8_t *)malloc(sz);
+  if (!buf) return false;
+  if (!read_loop_offset(fd, buf, sz, off)) {
+    free(buf);
+    return false;
+  }
+  if (memcmp(buf, "APS2", 4) != 0) {
+    LOGE("Invalid Android packed reloc magic");
+    free(buf);
+    return false;
+  }
+
+  const uint8_t *cur = buf + 4;
+  const uint8_t *end = buf + sz;
+  int64_t num_relocs_s = 0;
+  int64_t r_offset_s = 0;
+  if (!decode_sleb128(&cur, end, &num_relocs_s) ||
+      !decode_sleb128(&cur, end, &r_offset_s) ||
+      num_relocs_s < 0) {
+    free(buf);
+    return false;
+  }
+
+  uint64_t num_relocs = (uint64_t)num_relocs_s;
+  ElfW(Addr) r_offset = (ElfW(Addr))r_offset_s;
+  unsigned sym_idx = 0;
+  unsigned type = 0;
+  int64_t r_addend = 0;
+
+  const uint64_t RELOC_GROUPED_BY_INFO = 1;
+  const uint64_t RELOC_GROUPED_BY_OFFSET_DELTA = 2;
+  const uint64_t RELOC_GROUPED_BY_ADDEND = 4;
+  const uint64_t RELOC_GROUP_HAS_ADDEND = 8;
+
+  for (uint64_t i = 0; i < num_relocs; ) {
+    int64_t group_size_s = 0;
+    int64_t group_flags_s = 0;
+    if (!decode_sleb128(&cur, end, &group_size_s) ||
+        !decode_sleb128(&cur, end, &group_flags_s) ||
+        group_size_s <= 0) {
+      free(buf);
+      return false;
+    }
+
+    uint64_t group_size = (uint64_t)group_size_s;
+    uint64_t group_flags = (uint64_t)group_flags_s;
+    int64_t offset_delta = 0;
+
+    if (group_flags & RELOC_GROUPED_BY_OFFSET_DELTA) {
+      if (!decode_sleb128(&cur, end, &offset_delta)) {
+        free(buf);
+        return false;
+      }
+    }
+
+    if (group_flags & RELOC_GROUPED_BY_INFO) {
+      int64_t r_info_s = 0;
+      if (!decode_sleb128(&cur, end, &r_info_s)) {
+        free(buf);
+        return false;
+      }
+      ElfW(Addr) r_info = (ElfW(Addr))r_info_s;
+      sym_idx = (unsigned)ELF_R_SYM(r_info);
+      type = (unsigned)ELF_R_TYPE(r_info);
+    }
+
+    uint64_t addend_flags = 0;
+    if (is_rela) {
+      addend_flags = group_flags & (RELOC_GROUP_HAS_ADDEND | RELOC_GROUPED_BY_ADDEND);
+      if (addend_flags == (RELOC_GROUP_HAS_ADDEND | RELOC_GROUPED_BY_ADDEND)) {
+        int64_t addend_delta = 0;
+        if (!decode_sleb128(&cur, end, &addend_delta)) {
+          free(buf);
+          return false;
+        }
+        r_addend += addend_delta;
+      } else if (addend_flags != RELOC_GROUP_HAS_ADDEND) {
+        r_addend = 0;
+      }
+    } else if (group_flags & RELOC_GROUP_HAS_ADDEND) {
+      LOGE("APS2 REL group unexpectedly has addend");
+      free(buf);
+      return false;
+    }
+
+    for (uint64_t j = 0; j < group_size; j++) {
+      if (group_flags & RELOC_GROUPED_BY_OFFSET_DELTA) {
+        r_offset = (ElfW(Addr))((int64_t)r_offset + offset_delta);
+      } else {
+        int64_t d = 0;
+        if (!decode_sleb128(&cur, end, &d)) {
+          free(buf);
+          return false;
+        }
+        r_offset = (ElfW(Addr))((int64_t)r_offset + d);
+      }
+
+      if ((group_flags & RELOC_GROUPED_BY_INFO) == 0) {
+        int64_t r_info_s = 0;
+        if (!decode_sleb128(&cur, end, &r_info_s)) {
+          free(buf);
+          return false;
+        }
+        ElfW(Addr) r_info = (ElfW(Addr))r_info_s;
+        sym_idx = (unsigned)ELF_R_SYM(r_info);
+        type = (unsigned)ELF_R_TYPE(r_info);
+      }
+
+      if (is_rela && addend_flags == RELOC_GROUP_HAS_ADDEND) {
+        int64_t addend_delta = 0;
+        if (!decode_sleb128(&cur, end, &addend_delta)) {
+          free(buf);
+          return false;
+        }
+        r_addend += addend_delta;
+      }
+
+      if (!emit(type, sym_idx, r_offset, r_addend, is_rela, ctx)) {
+        free(buf);
+        return false;
+      }
+    }
+
+    i += group_size;
+  }
+
+  free(buf);
+  return true;
+}
+
+static bool apply_single_reloc(int pid, int fd, const struct elf_dyn_info *info,
+                               struct maps_info *local_map, struct maps_info *remote_map,
+                               const char *const *needed_paths, uintptr_t load_bias,
+                               unsigned type, unsigned sym, ElfW(Addr) r_offset,
+                               int64_t r_addend, bool is_rela) {
+  uintptr_t target = (uintptr_t)load_bias + (uintptr_t)r_offset;
+  ElfW(Addr) value = 0;
+
+  if (is_rela) {
+#if defined(__aarch64__)
+    if (type == R_AARCH64_RELATIVE) {
+      value = (ElfW(Addr))load_bias + (ElfW(Addr))r_addend;
+    } else if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_JUMP_SLOT ||
+               type == R_AARCH64_ABS64) {
+      uintptr_t sym_addr = 0;
+      if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths,
+                               load_bias, sym, &sym_addr))
+        return false;
+
+      value = sym_addr ? (ElfW(Addr))sym_addr + (ElfW(Addr))r_addend : 0;
+    } else {
+      LOGE("Unsupported AArch64 RELA type %u", type);
+      return false;
+    }
+#elif defined(__x86_64__)
+    if (type == R_X86_64_RELATIVE) {
+      value = (ElfW(Addr))load_bias + (ElfW(Addr))r_addend;
+    } else if (type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT ||
+               type == R_X86_64_64) {
+      uintptr_t sym_addr = 0;
+      if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths,
+                               load_bias, sym, &sym_addr))
+        return false;
+
+      value = sym_addr ? (ElfW(Addr))sym_addr + (ElfW(Addr))r_addend : 0;
+    } else {
+      LOGE("Unsupported x86_64 RELA type %u", type);
+      return false;
+    }
+#else
+    (void)info; (void)local_map; (void)remote_map; (void)sym; (void)needed_paths;
+    if (type == 0) {
+      value = (ElfW(Addr))load_bias + (ElfW(Addr))r_addend;
+    } else {
+      LOGE("Unsupported RELA type %u", type);
+      return false;
+    }
+#endif
+    return write_remote_addr(pid, target, value);
+  }
+
+  ElfW(Addr) addend = 0;
+#if defined(__arm__)
+  if (type == R_ARM_RELATIVE) {
+    if (!read_remote_addr(pid, target, &addend)) return false;
+    value = (ElfW(Addr))load_bias + addend;
+  } else if (type == R_ARM_GLOB_DAT || type == R_ARM_JUMP_SLOT ||
+             type == R_ARM_ABS32) {
+    uintptr_t sym_addr = 0;
+    if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths,
+                             load_bias, sym, &sym_addr))
+      return false;
+
+    if (sym_addr == 0) {
+      value = 0;
+    } else if (type == R_ARM_ABS32) {
+      if (!read_remote_addr(pid, target, &addend)) return false;
+      value = (ElfW(Addr))sym_addr + addend;
+    } else {
+      value = (ElfW(Addr))sym_addr;
+    }
+  } else {
+    LOGE("Unsupported ARM REL type %u", type);
+    return false;
+  }
+#elif defined(__i386__)
+  if (type == R_386_RELATIVE) {
+    if (!read_remote_addr(pid, target, &addend)) return false;
+    value = (ElfW(Addr))load_bias + addend;
+  } else if (type == R_386_GLOB_DAT || type == R_386_JMP_SLOT ||
+             type == R_386_32) {
+    uintptr_t sym_addr = 0;
+    if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths,
+                             load_bias, sym, &sym_addr))
+      return false;
+
+    if (sym_addr == 0) {
+      value = 0;
+    } else if (type == R_386_32) {
+      if (!read_remote_addr(pid, target, &addend)) return false;
+      value = (ElfW(Addr))sym_addr + addend;
+    } else {
+      value = (ElfW(Addr))sym_addr;
+    }
+  } else {
+    LOGE("Unsupported i386 REL type %u", type);
+    return false;
+  }
+#else
+  (void)info; (void)local_map; (void)remote_map; (void)sym;
+  (void)needed_paths; (void)addend; (void)type;
+  LOGE("Unsupported REL relocation on this arch");
+  return false;
+#endif
+  return write_remote_addr(pid, target, value);
 }
 
 /* INFO: Process RELA-format relocations from a given offset/size. */
@@ -522,50 +937,11 @@ static bool apply_rela_section(int pid, int fd, const struct elf_dyn_info *info,
     ElfW(Rela) r;
     if (!read_loop_offset(fd, &r, sizeof(r), rela_off + (off_t)(i * sizeof(r)))) return false;
 
-    unsigned type = (unsigned)ELF_R_TYPE(r.r_info);
-    unsigned sym = (unsigned)ELF_R_SYM(r.r_info);
-    uintptr_t target = (uintptr_t)load_bias + (uintptr_t)r.r_offset;
-    ElfW(Addr) value = 0;
-
-    #if defined(__aarch64__)
-      if (type == R_AARCH64_RELATIVE) {
-        value = (ElfW(Addr))load_bias + (ElfW(Addr))r.r_addend;
-      } else if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_JUMP_SLOT || type == R_AARCH64_ABS64) {
-        uintptr_t sym_addr = 0;
-        if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths, load_bias, sym, &sym_addr))
-          return false;
-
-        value = sym_addr ? (ElfW(Addr))sym_addr + (ElfW(Addr))r.r_addend : 0;
-      } else {
-        LOGE("Unsupported AArch64 RELA type %u", type);
-
-        return false;
-      }
-    #elif defined(__x86_64__)
-      if (type == R_X86_64_RELATIVE) {
-        value = (ElfW(Addr))load_bias + (ElfW(Addr))r.r_addend;
-      } else if (type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT || type == R_X86_64_64) {
-        uintptr_t sym_addr = 0;
-        if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths, load_bias, sym, &sym_addr))
-          return false;
-
-        value = sym_addr ? (ElfW(Addr))sym_addr + (ElfW(Addr))r.r_addend : 0;
-      } else {
-        LOGE("Unsupported x86_64 RELA type %u", type);
-        return false;
-      }
-    #else
-      (void) info; (void) local_map; (void) remote_map; (void) sym; (void) type; (void) needed_paths;
-
-      if (type == 0) value = (ElfW(Addr))load_bias + (ElfW(Addr))r.r_addend;
-      else {
-        LOGE("Unsupported RELA type %u", type);
-
-        return false;
-      }
-    #endif
-
-    if (!write_remote_addr(pid, target, value)) return false;
+    if (!apply_single_reloc(pid, fd, info, local_map, remote_map, needed_paths,
+                            load_bias, (unsigned)ELF_R_TYPE(r.r_info),
+                            (unsigned)ELF_R_SYM(r.r_info), r.r_offset,
+                            (int64_t)r.r_addend, true))
+      return false;
   }
 
   return true;
@@ -582,75 +958,63 @@ static bool apply_rel_section(int pid, int fd, const struct elf_dyn_info *info,
     ElfW(Rel) r;
     if (!read_loop_offset(fd, &r, sizeof(r), rel_off + (off_t)(i * sizeof(r)))) return false;
 
-    unsigned type = (unsigned)ELF_R_TYPE(r.r_info);
-    unsigned sym = (unsigned)ELF_R_SYM(r.r_info);
-    uintptr_t target = (uintptr_t)load_bias + (uintptr_t)r.r_offset;
-    ElfW(Addr) addend = 0;
-    ElfW(Addr) value = 0;
-
-    #if defined(__arm__)
-      if (type == R_ARM_RELATIVE) {
-        if (!read_remote_addr(pid, target, &addend)) return false;
-
-        value = (ElfW(Addr))load_bias + addend;
-      } else if (type == R_ARM_GLOB_DAT || type == R_ARM_JUMP_SLOT || type == R_ARM_ABS32) {
-        uintptr_t sym_addr = 0;
-        if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths, load_bias, sym, &sym_addr))
-          return false;
-
-        if (sym_addr == 0) value = 0;
-        else if (type == R_ARM_ABS32) {
-          if (!read_remote_addr(pid, target, &addend)) return false;
-
-          value = (ElfW(Addr))sym_addr + addend;
-        } else {
-          value = (ElfW(Addr))sym_addr;
-        }
-      } else {
-        LOGE("Unsupported ARM REL type %u", type);
-
-        return false;
-      }
-    #elif defined(__i386__)
-      if (type == R_386_RELATIVE) {
-        if (!read_remote_addr(pid, target, &addend)) return false;
-
-        value = (ElfW(Addr))load_bias + addend;
-      } else if (type == R_386_GLOB_DAT || type == R_386_JMP_SLOT || type == R_386_32) {
-        uintptr_t sym_addr = 0;
-        if (!resolve_symbol_addr(fd, info, local_map, remote_map, needed_paths, load_bias, sym, &sym_addr))
-          return false;
-
-        if (sym_addr == 0) value = 0;
-        else if (type == R_386_32) {
-          if (!read_remote_addr(pid, target, &addend)) return false;
-
-          value = (ElfW(Addr))sym_addr + addend;
-        } else {
-          value = (ElfW(Addr))sym_addr;
-        }
-      } else {
-        LOGE("Unsupported i386 REL type %u", type);
-
-        return false;
-      }
-    #else
-      (void) info; (void) local_map; (void) remote_map; (void) sym; (void) type; (void) needed_paths; (void) addend; (void) read_remote_addr; (void) target;
-
-      LOGE("Unsupported REL relocation on this arch");
-
+    if (!apply_single_reloc(pid, fd, info, local_map, remote_map, needed_paths,
+                            load_bias, (unsigned)ELF_R_TYPE(r.r_info),
+                            (unsigned)ELF_R_SYM(r.r_info), r.r_offset, 0,
+                            false))
       return false;
-    #endif
-
-    if (!write_remote_addr(pid, target, value)) return false;
   }
 
   return true;
 }
 
+struct ptrace_reloc_ctx {
+  int pid;
+  int fd;
+  const struct elf_dyn_info *info;
+  struct maps_info *local_map;
+  struct maps_info *remote_map;
+  const char *const *needed_paths;
+  uintptr_t load_bias;
+};
+
+static bool ptrace_emit_relr(ElfW(Addr) r_offset, void *ctx_ptr) {
+  struct ptrace_reloc_ctx *ctx = (struct ptrace_reloc_ctx *)ctx_ptr;
+  uintptr_t target = (uintptr_t)ctx->load_bias + (uintptr_t)r_offset;
+  ElfW(Addr) val = 0;
+
+  if (!read_remote_addr(ctx->pid, target, &val)) return false;
+  val += (ElfW(Addr))ctx->load_bias;
+  return write_remote_addr(ctx->pid, target, val);
+}
+
+static bool ptrace_emit_aps2(unsigned type, unsigned sym, ElfW(Addr) r_offset,
+                             int64_t r_addend, bool is_rela, void *ctx_ptr) {
+  struct ptrace_reloc_ctx *ctx = (struct ptrace_reloc_ctx *)ctx_ptr;
+  return apply_single_reloc(ctx->pid, ctx->fd, ctx->info, ctx->local_map,
+                            ctx->remote_map, ctx->needed_paths, ctx->load_bias,
+                            type, sym, r_offset, r_addend, is_rela);
+}
+
 static bool apply_relocations(int pid, int fd, const struct elf_dyn_info *info,
                               struct maps_info *local_map, struct maps_info *remote_map,
                               const char *const *needed_paths, uintptr_t load_bias) {
+  struct ptrace_reloc_ctx rctx = {
+    .pid = pid,
+    .fd = fd,
+    .info = info,
+    .local_map = local_map,
+    .remote_map = remote_map,
+    .needed_paths = needed_paths,
+    .load_bias = load_bias,
+  };
+
+  /* INFO: Process RELR section */
+  if (info->relr_sz && info->relr_off) {
+    if (!decode_relr_table(fd, info->relr_off, info->relr_sz, ptrace_emit_relr, &rctx))
+      return false;
+  }
+
   /* INFO: Process RELA section */
   if (info->rela_sz && info->rela_off) {
     if (!apply_rela_section(pid, fd, info, local_map, remote_map, needed_paths, load_bias, info->rela_off, info->rela_sz))
@@ -660,6 +1024,13 @@ static bool apply_relocations(int pid, int fd, const struct elf_dyn_info *info,
   /* INFO: Process REL section */
   if (info->rel_sz && info->rel_off) {
     if (!apply_rel_section(pid, fd, info, local_map, remote_map, needed_paths, load_bias, info->rel_off, info->rel_sz))
+      return false;
+  }
+
+  /* INFO: Process Android packed REL/RELA (APS2) section */
+  if (info->android_reloc_sz && info->android_reloc_off) {
+    if (!decode_aps2_table(fd, info->android_reloc_off, info->android_reloc_sz,
+                           info->android_is_rela, ptrace_emit_aps2, &rctx))
       return false;
   }
 
@@ -1102,5 +1473,275 @@ bool remote_csoloader_load_and_resolve_entry(int pid, struct user_regs_struct *r
 
   LOGI("remote mapped %s at %p (size %zu), entry %p", lib_path, (void *)remote_base, map_size, (void *)remote_entry);
 
+  return true;
+}
+
+struct kernel_reloc_ctx {
+  int fd;
+  const ElfW(Phdr) *phdr;
+  int phnum;
+  const struct elf_dyn_info *info;
+  struct maps_info *local_map;
+  struct maps_info *remote_map;
+  const char *const *needed_paths;
+  struct rz_inject_reloc *relocs;
+  size_t max_relocs;
+  uint32_t *reloc_count;
+};
+
+static bool read_file_addr_at_vaddr(int fd, const ElfW(Phdr) *phdr, int phnum,
+                                    ElfW(Addr) vaddr, ElfW(Addr) *out) {
+  off_t file_off = 0;
+  *out = 0;
+  if (!try_vaddr_to_offset(phdr, phnum, vaddr, &file_off))
+    return true; /* Zero-filled BSS or unbacked file range defaults to 0. */
+  return read_loop_offset(fd, out, sizeof(*out), file_off);
+}
+
+static bool collect_single_kernel_reloc(unsigned type, unsigned sym,
+                                        ElfW(Addr) r_offset, int64_t r_addend,
+                                        bool is_rela, void *ctx_ptr) {
+  struct kernel_reloc_ctx *ctx = (struct kernel_reloc_ctx *)ctx_ptr;
+
+  if (*ctx->reloc_count >= ctx->max_relocs) {
+    LOGE("Too many relocations (> %zu)", ctx->max_relocs);
+    return false;
+  }
+
+  struct rz_inject_reloc *out = &ctx->relocs[*ctx->reloc_count];
+  memset(out, 0, sizeof(*out));
+  out->r_offset = (uint64_t)r_offset;
+
+#if defined(__aarch64__)
+  int64_t eff_addend = r_addend;
+  if (!is_rela &&
+      (type == R_AARCH64_RELATIVE || type == R_AARCH64_ABS64 ||
+       type == R_AARCH64_IRELATIVE)) {
+    ElfW(Addr) implicit_val = 0;
+    if (!read_file_addr_at_vaddr(ctx->fd, ctx->phdr, ctx->phnum, r_offset,
+                                 &implicit_val))
+      return false;
+    eff_addend = (int64_t)implicit_val;
+  }
+
+  if (type == R_AARCH64_RELATIVE) {
+    out->kind = RZ_RELOC_RELATIVE;
+    out->value = (uint64_t)eff_addend;
+  } else if (type == R_AARCH64_IRELATIVE) {
+    out->kind = RZ_RELOC_IRELATIVE;
+    out->value = (uint64_t)eff_addend;
+  } else if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_JUMP_SLOT ||
+             type == R_AARCH64_ABS64) {
+    uintptr_t sym_addr = 0;
+    bool is_local = false;
+    if (!resolve_symbol_addr_ex(ctx->fd, ctx->info, ctx->local_map,
+                                ctx->remote_map, ctx->needed_paths, 0, sym,
+                                &sym_addr, &is_local))
+      return false;
+    if (is_local) {
+      out->kind = RZ_RELOC_RELATIVE;
+      out->value = (uint64_t)(sym_addr + (uintptr_t)eff_addend);
+    } else {
+      out->kind = RZ_RELOC_ABS64;
+      out->value = sym_addr ? (uint64_t)(sym_addr + (uintptr_t)eff_addend) : 0;
+    }
+  } else {
+    LOGE("Unsupported AArch64 kernel reloc type %u", type);
+    return false;
+  }
+  (*ctx->reloc_count)++;
+  return true;
+#else
+  (void)type; (void)sym; (void)r_addend; (void)is_rela; (void)out;
+  return false;
+#endif
+}
+
+static bool collect_kernel_relr(ElfW(Addr) r_offset, void *ctx_ptr) {
+  struct kernel_reloc_ctx *ctx = (struct kernel_reloc_ctx *)ctx_ptr;
+
+  if (*ctx->reloc_count >= ctx->max_relocs) {
+    LOGE("Too many relocations (> %zu)", ctx->max_relocs);
+    return false;
+  }
+
+  ElfW(Addr) implicit_val = 0;
+  if (!read_file_addr_at_vaddr(ctx->fd, ctx->phdr, ctx->phnum, r_offset,
+                               &implicit_val))
+    return false;
+
+  struct rz_inject_reloc *out = &ctx->relocs[*ctx->reloc_count];
+  memset(out, 0, sizeof(*out));
+  out->r_offset = (uint64_t)r_offset;
+  out->kind = RZ_RELOC_RELATIVE;
+  out->value = (uint64_t)implicit_val;
+  (*ctx->reloc_count)++;
+  return true;
+}
+
+static bool collect_rela_relocs(struct kernel_reloc_ctx *kctx, off_t rela_off,
+                                size_t rela_sz) {
+  size_t count = rela_sz / sizeof(ElfW(Rela));
+
+  for (size_t i = 0; i < count; i++) {
+    ElfW(Rela) r;
+    if (!read_loop_offset(kctx->fd, &r, sizeof(r),
+                          rela_off + (off_t)(i * sizeof(r))))
+      return false;
+
+    if (!collect_single_kernel_reloc((unsigned)ELF_R_TYPE(r.r_info),
+                                     (unsigned)ELF_R_SYM(r.r_info), r.r_offset,
+                                     (int64_t)r.r_addend, true, kctx))
+      return false;
+  }
+
+  return true;
+}
+
+static bool collect_rel_relocs(struct kernel_reloc_ctx *kctx, off_t rel_off,
+                               size_t rel_sz) {
+  size_t count = rel_sz / sizeof(ElfW(Rel));
+
+  for (size_t i = 0; i < count; i++) {
+    ElfW(Rel) r;
+    if (!read_loop_offset(kctx->fd, &r, sizeof(r),
+                          rel_off + (off_t)(i * sizeof(r))))
+      return false;
+
+    if (!collect_single_kernel_reloc((unsigned)ELF_R_TYPE(r.r_info),
+                                     (unsigned)ELF_R_SYM(r.r_info), r.r_offset,
+                                     0, false, kctx))
+      return false;
+  }
+
+  return true;
+}
+
+bool remote_csoloader_prepare_kernel_inject(struct maps_info *remote_map, struct maps_info *local_map,
+                                            const char *lib_path, struct rz_inject_req *req,
+                                            struct rz_inject_seg *segs, size_t max_segs,
+                                            struct rz_inject_reloc *relocs, size_t max_relocs) {
+  long page_size_long = sysconf(_SC_PAGESIZE);
+  if (page_size_long <= 0) return false;
+  size_t page_size = (size_t)page_size_long;
+
+  int fd = open(lib_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    PLOGE("open %s", lib_path);
+    return false;
+  }
+
+  ElfW(Ehdr) eh;
+  ElfW(Phdr) *phdr = NULL;
+  ElfW(Addr) min_vaddr = 0;
+  size_t map_size = 0;
+  if (!compute_load_layout(fd, page_size, &eh, &phdr, &min_vaddr, &map_size)) {
+    close(fd);
+    return false;
+  }
+
+  uint32_t segs_count = 0;
+  for (int i = 0; i < eh.e_phnum; i++) {
+    if (phdr[i].p_type != PT_LOAD) continue;
+    if (segs_count >= max_segs) {
+      free(phdr);
+      close(fd);
+      return false;
+    }
+    int prot = 0;
+    if (phdr[i].p_flags & PF_R) prot |= PROT_READ;
+    if (phdr[i].p_flags & PF_W) prot |= PROT_WRITE;
+    if (phdr[i].p_flags & PF_X) prot |= PROT_EXEC;
+
+    segs[segs_count].vaddr = (uint64_t)phdr[i].p_vaddr;
+    segs[segs_count].offset = (uint64_t)phdr[i].p_offset;
+    segs[segs_count].filesz = (uint64_t)phdr[i].p_filesz;
+    segs[segs_count].memsz = (uint64_t)phdr[i].p_memsz;
+    segs[segs_count].prot = (uint32_t)prot;
+    segs[segs_count].reserved = 0;
+    segs_count++;
+  }
+
+  struct elf_dyn_info dinfo;
+  if (!elf_load_dyn_info(fd, &eh, phdr, &dinfo)) {
+    free(phdr);
+    close(fd);
+    return false;
+  }
+
+  const char **needed_paths = NULL;
+  if (dinfo.needed_count) {
+    needed_paths = (const char **)calloc(dinfo.needed_count, sizeof(char *));
+    if (!needed_paths) {
+      elf_dyn_info_destroy(&dinfo);
+      free(phdr);
+      close(fd);
+      return false;
+    }
+    for (size_t i = 0; i < dinfo.needed_count; i++) {
+      size_t off = dinfo.needed_str_offsets[i];
+      if (off < dinfo.strsz)
+        needed_paths[i] = find_remote_module_path(remote_map, &dinfo.strtab[off]);
+    }
+  }
+
+  uint32_t reloc_count = 0;
+  bool ok = true;
+  struct kernel_reloc_ctx kctx = {
+    .fd = fd,
+    .phdr = phdr,
+    .phnum = eh.e_phnum,
+    .info = &dinfo,
+    .local_map = local_map,
+    .remote_map = remote_map,
+    .needed_paths = needed_paths,
+    .relocs = relocs,
+    .max_relocs = max_relocs,
+    .reloc_count = &reloc_count,
+  };
+
+  if (dinfo.relr_sz && dinfo.relr_off) {
+    ok = decode_relr_table(fd, dinfo.relr_off, dinfo.relr_sz,
+                           collect_kernel_relr, &kctx);
+  }
+  if (ok && dinfo.rela_sz && dinfo.rela_off) {
+    ok = collect_rela_relocs(&kctx, dinfo.rela_off, dinfo.rela_sz);
+  }
+  if (ok && dinfo.rel_sz && dinfo.rel_off) {
+    ok = collect_rel_relocs(&kctx, dinfo.rel_off, dinfo.rel_sz);
+  }
+  if (ok && dinfo.android_reloc_sz && dinfo.android_reloc_off) {
+    ok = decode_aps2_table(fd, dinfo.android_reloc_off, dinfo.android_reloc_sz,
+                           dinfo.android_is_rela, collect_single_kernel_reloc,
+                           &kctx);
+  }
+  if (ok && dinfo.jmprel_sz && dinfo.jmprel_off) {
+    if (dinfo.pltrel_type == DT_RELA) {
+      ok = collect_rela_relocs(&kctx, dinfo.jmprel_off, dinfo.jmprel_sz);
+    } else if (dinfo.pltrel_type == DT_REL) {
+      ok = collect_rel_relocs(&kctx, dinfo.jmprel_off, dinfo.jmprel_sz);
+    } else {
+      ok = false;
+    }
+  }
+
+  ElfW(Addr) entry_value = 0;
+  if (ok && !find_dynsym_value(fd, &dinfo, "entry", &entry_value))
+    ok = false;
+
+  free((void *)needed_paths);
+  elf_dyn_info_destroy(&dinfo);
+  free(phdr);
+  close(fd);
+
+  if (!ok) return false;
+
+  req->min_vaddr = (uint64_t)min_vaddr;
+  req->map_size = (uint64_t)map_size;
+  req->entry_offset = (uint64_t)entry_value;
+  req->segs_ptr = (uint64_t)(uintptr_t)segs;
+  req->segs_count = segs_count;
+  req->relocs_ptr = (uint64_t)(uintptr_t)relocs;
+  req->relocs_count = reloc_count;
   return true;
 }
