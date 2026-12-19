@@ -1,6 +1,9 @@
 import { loadPage } from '../pageLoader.js'
 import utils from '../utils.js'
-import { fullScreen } from '../../kernelsu.js'
+import { exec, fullScreen } from '../../kernelsu.js'
+
+const KERNEL_CONF_PATH = '/data/adb/modules/rezygisk/kernel-modules.conf'
+const PTRACE_BIN_PATH = '/data/adb/modules/rezygisk/bin/zygisk-ptrace64'
 
 function _writeState(ConfigState) {
   return localStorage.setItem('/ReZygisk/webui_config', JSON.stringify(ConfigState))
@@ -76,4 +79,24 @@ export async function load() {
 
     _writeState(ConfigState)
   })
+
+  const rz_hide_cacerts_switch = document.getElementById('rz_hide_cacerts_switch')
+  if (rz_hide_cacerts_switch) {
+    try {
+      const res = await exec(`grep -E '^hide_cacerts=' '${KERNEL_CONF_PATH}' | head -n 1 | cut -d= -f2 | tr -d ' \\t\\r\\n'`)
+      rz_hide_cacerts_switch.checked = res && res.errno === 0 && res.stdout.trim() === '1'
+    } catch {
+      rz_hide_cacerts_switch.checked = false
+    }
+
+    utils.addListener(rz_hide_cacerts_switch, 'click', async () => {
+      const enabled = rz_hide_cacerts_switch.checked ? '1' : '0'
+      const cmd = `if [ -f '${KERNEL_CONF_PATH}' ]; then if grep -q '^hide_cacerts=' '${KERNEL_CONF_PATH}'; then sed -i 's/^hide_cacerts=.*/hide_cacerts=${enabled}/' '${KERNEL_CONF_PATH}'; else printf '\\nhide_cacerts=${enabled}\\n' >> '${KERNEL_CONF_PATH}'; fi; else printf 'hide_cacerts=${enabled}\\n' > '${KERNEL_CONF_PATH}'; fi; '${PTRACE_BIN_PATH}' kernel-cmd 1 hide_cacerts=${enabled} >/dev/null 2>&1 || true`
+      try {
+        await exec(cmd)
+      } catch {
+        /* ignore runtime apply errors on non-root / dev environments */
+      }
+    })
+  }
 }

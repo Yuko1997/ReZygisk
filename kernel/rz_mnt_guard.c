@@ -259,6 +259,11 @@ module_param_named(mountinfo_remap, rz_mountinfo_remap, bool, 0600);
 MODULE_PARM_DESC(mountinfo_remap,
                  "Remap mountinfo peer group IDs contiguously for target apps (default: true)");
 
+static bool rz_hide_cacerts;
+module_param_named(hide_cacerts, rz_hide_cacerts, bool, 0600);
+MODULE_PARM_DESC(hide_cacerts,
+                 "Unmount tmpfs overlays on system/conscrypt cacerts for target apps (default: false)");
+
 static bool rz_active;
 static bool rz_state_error;
 static bool rz_reboot_required;
@@ -285,6 +290,49 @@ static unsigned int rz_native_ns_failures_streak;
 #define RZ_NATIVE_NS_MAX_RETRIES 3
 static int rz_native_root_group_id;
 
+#define RZ_MAX_GAP_IDS 16
+static DEFINE_SPINLOCK(rz_gap_ids_lock);
+static int rz_gap_ids[RZ_MAX_GAP_IDS];
+static unsigned int rz_gap_id_count;
+
+static void rz_record_gap_id(int gid) {
+    unsigned long flags;
+    unsigned int i, pos;
+
+    if (gid <= 1) return;
+
+    spin_lock_irqsave(&rz_gap_ids_lock, flags);
+    for (i = 0; i < rz_gap_id_count; i++) {
+        if (rz_gap_ids[i] == gid) {
+            spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+            return;
+        }
+    }
+    if (rz_gap_id_count >= RZ_MAX_GAP_IDS) {
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        return;
+    }
+    pos = rz_gap_id_count;
+    while (pos > 0 && rz_gap_ids[pos - 1] > gid) {
+        rz_gap_ids[pos] = rz_gap_ids[pos - 1];
+        pos--;
+    }
+    rz_gap_ids[pos] = gid;
+    rz_gap_id_count++;
+    spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+}
+
+static unsigned int rz_snapshot_gap_ids(int *out, unsigned int max_out) {
+    unsigned long flags;
+    unsigned int count, i;
+
+    spin_lock_irqsave(&rz_gap_ids_lock, flags);
+    count = min(rz_gap_id_count, max_out);
+    for (i = 0; i < count; i++) out[i] = rz_gap_ids[i];
+    spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+    return count;
+}
+
 static atomic64_t rz_native_ns_created = ATOMIC64_INIT(0);
 static atomic64_t rz_native_ns_switched = ATOMIC64_INIT(0);
 static atomic64_t rz_native_ns_switch_fallbacks = ATOMIC64_INIT(0);
@@ -296,7 +344,8 @@ static atomic64_t rz_native_ns_ids_max = ATOMIC64_INIT(0);
 struct rz_show_mountinfo_inst {
     struct seq_file *m;
     size_t start_pos;
-    int gap_id;
+    int gap_ids[RZ_MAX_GAP_IDS];
+    unsigned int gap_count;
     bool skip;
 };
 
@@ -1513,6 +1562,32 @@ static unsigned int rz_collect_candidates(struct mnt_namespace *ns,
             }
         }
 
+        if (!matched && READ_ONCE(rz_hide_cacerts) && mnt->mnt.mnt_sb &&
+            mnt->mnt.mnt_sb->s_type && mnt->mnt.mnt_sb->s_type->name &&
+            !strcmp(mnt->mnt.mnt_sb->s_type->name, "tmpfs") &&
+            rz_dentry_under_name(READ_ONCE(mnt->mnt_mountpoint), "cacerts",
+                                 NULL)) {
+            struct path mount_path_obj = {
+                .mnt = &mnt->mnt,
+                .dentry = mnt->mnt.mnt_root,
+            };
+            char *mp = rz_format_mount_path(&mount_path_obj, small_buf,
+                                            sizeof(small_buf));
+
+            if (PTR_ERR(mp) == -ENAMETOOLONG) {
+                char *big = rz_ensure_path_buf(path_buf);
+
+                if (big)
+                    mp = rz_format_mount_path(&mount_path_obj, big, PATH_MAX);
+            }
+            if (!IS_ERR(mp) &&
+                (!strcmp(mp, "/apex/com.android.conscrypt/cacerts") ||
+                 !strcmp(mp, "/system/etc/security/cacerts") ||
+                 rz_starts_with(mp, "/apex/com.android.conscrypt@"))) {
+                matched = true;
+            }
+        }
+
         if (!matched && rz_mountpoint_names_modules(mnt)) {
             struct path mount_path_obj = {
                 .mnt = &mnt->mnt,
@@ -1595,14 +1670,31 @@ static unsigned int rz_privatize_and_filter(struct mnt_namespace *ns,
             if (had_transient_skip) *had_transient_skip = true;
             continue;
         }
-        if ((privatize || privatize_candidates) &&
-            ((mnt->mnt.mnt_flags & MNT_SHARED) || mnt->mnt_master)) {
-            rz_call_change_mnt_propagation(mnt, MS_PRIVATE);
-        }
-        if ((mnt->mnt.mnt_flags & MNT_SHARED) || mnt->mnt_master) {
-            atomic64_inc(&rz_unmount_shared_skips);
-            if (had_transient_skip) *had_transient_skip = true;
-            continue;
+        {
+            int saved_gid = 0;
+            bool is_cacerts_tmpfs = false;
+
+            if (READ_ONCE(rz_hide_cacerts) && mnt->mnt.mnt_sb &&
+                mnt->mnt.mnt_sb->s_type && mnt->mnt.mnt_sb->s_type->name &&
+                !strcmp(mnt->mnt.mnt_sb->s_type->name, "tmpfs") &&
+                rz_dentry_under_name(READ_ONCE(mnt->mnt_mountpoint), "cacerts",
+                                     NULL)) {
+                is_cacerts_tmpfs = true;
+                saved_gid = mnt->mnt_master
+                                ? mnt->mnt_master->mnt_group_id
+                                : mnt->mnt_group_id;
+            }
+            if ((privatize || privatize_candidates) &&
+                ((mnt->mnt.mnt_flags & MNT_SHARED) || mnt->mnt_master)) {
+                rz_call_change_mnt_propagation(mnt, MS_PRIVATE);
+            }
+            if ((mnt->mnt.mnt_flags & MNT_SHARED) || mnt->mnt_master) {
+                atomic64_inc(&rz_unmount_shared_skips);
+                if (had_transient_skip) *had_transient_skip = true;
+                continue;
+            }
+            if (is_cacerts_tmpfs && saved_gid > 1)
+                rz_record_gap_id(saved_gid);
         }
         candidates[written++] = mnt;
     }
@@ -2221,6 +2313,7 @@ static void rz_maybe_create_native_ns(struct mnt_namespace *src_ns,
         rz_call_change_mnt_propagation(top_root, MS_SHARED);
         write_sequnlock(rz_syms.mount_lock);
         WRITE_ONCE(rz_native_root_group_id, top_root->mnt_group_id);
+        rz_record_gap_id(top_root->mnt_group_id);
     }
 
     list_for_each_entry(mnt, &clean_ns->list, mnt_list) {
@@ -2638,7 +2731,7 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
     struct rz_show_mountinfo_inst *inst =
         (struct rz_show_mountinfo_inst *)ri->data;
     struct seq_file *m;
-    int gap_id;
+    unsigned int gap_count;
     uid_t uid;
 
     if (!READ_ONCE(rz_mountinfo_remap) || !READ_ONCE(rz_normalize) ||
@@ -2647,8 +2740,8 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
         return 0;
     }
 
-    gap_id = READ_ONCE(rz_native_root_group_id);
-    if (gap_id <= 0) {
+    gap_count = rz_snapshot_gap_ids(inst->gap_ids, RZ_MAX_GAP_IDS);
+    if (gap_count == 0) {
         inst->skip = true;
         return 0;
     }
@@ -2676,7 +2769,7 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
 
     inst->m = m;
     inst->start_pos = m->count;
-    inst->gap_id = gap_id;
+    inst->gap_count = gap_count;
     inst->skip = false;
     return 0;
 }
@@ -2762,19 +2855,33 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
         }
 
         if (pfx && rz_parse_pos_dec(line + tok_start + pfx_len,
-                                    tok_len - pfx_len, &orig_id) == 0 &&
-            orig_id > inst->gap_id) {
-            int virt_id = orig_id - 1;
-            int n;
+                                    tok_len - pfx_len, &orig_id) == 0) {
+            unsigned int g;
+            int shift = 0;
 
-            changed = true;
-            if (new_len + pfx_len + 12 >= sizeof(new_opts)) return 0;
-            memcpy(new_opts + new_len, pfx, pfx_len);
-            new_len += pfx_len;
-            n = snprintf(new_opts + new_len, sizeof(new_opts) - new_len, "%d",
-                         virt_id);
-            if (n <= 0 || (size_t)n >= sizeof(new_opts) - new_len) return 0;
-            new_len += (size_t)n;
+            for (g = 0; g < inst->gap_count; g++) {
+                if (orig_id > inst->gap_ids[g])
+                    shift++;
+                else
+                    break;
+            }
+            if (shift > 0) {
+                int virt_id = orig_id - shift;
+                int n;
+
+                changed = true;
+                if (new_len + pfx_len + 12 >= sizeof(new_opts)) return 0;
+                memcpy(new_opts + new_len, pfx, pfx_len);
+                new_len += pfx_len;
+                n = snprintf(new_opts + new_len, sizeof(new_opts) - new_len,
+                             "%d", virt_id);
+                if (n <= 0 || (size_t)n >= sizeof(new_opts) - new_len) return 0;
+                new_len += (size_t)n;
+            } else {
+                if (new_len + tok_len >= sizeof(new_opts)) return 0;
+                memcpy(new_opts + new_len, line + tok_start, tok_len);
+                new_len += tok_len;
+            }
         } else {
             if (new_len + tok_len >= sizeof(new_opts)) return 0;
             memcpy(new_opts + new_len, line + tok_start, tok_len);
@@ -3069,6 +3176,18 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
                  atomic64_read(&rz_mountinfo_remap_rewrites));
     rz_sb_printf(sb, "mountinfo_gap_id=%d\n",
                  READ_ONCE(rz_native_root_group_id));
+    {
+        int snap[RZ_MAX_GAP_IDS];
+        unsigned int n = rz_snapshot_gap_ids(snap, RZ_MAX_GAP_IDS);
+        unsigned int gi;
+
+        rz_sb_printf(sb, "mountinfo_gap_ids=");
+        for (gi = 0; gi < n; gi++)
+            rz_sb_printf(sb, "%s%d", gi ? "," : "", snap[gi]);
+        rz_sb_printf(sb, "\n");
+    }
+    rz_sb_printf(sb, "hide_cacerts=%u\n",
+                 READ_ONCE(rz_hide_cacerts) ? 1 : 0);
     rz_sb_printf(sb, "abi=%u\n", RZ_GUARD_ABI);
     return 0;
 }
@@ -3123,6 +3242,12 @@ int rz_mnt_guard_handle_cmd(char *cmd) {
     } else if (!strcmp(cmd, "mountinfo_remap off") ||
                !strcmp(cmd, "mountinfo_remap=0")) {
         WRITE_ONCE(rz_mountinfo_remap, false);
+    } else if (!strcmp(cmd, "hide_cacerts on") ||
+               !strcmp(cmd, "hide_cacerts=1")) {
+        WRITE_ONCE(rz_hide_cacerts, true);
+    } else if (!strcmp(cmd, "hide_cacerts off") ||
+               !strcmp(cmd, "hide_cacerts=0")) {
+        WRITE_ONCE(rz_hide_cacerts, false);
     } else {
         return -EINVAL;
     }

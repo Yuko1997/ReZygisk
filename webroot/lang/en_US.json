@@ -76,6 +76,10 @@
         "title": "Enable system font",
         "description": "This option will enable system font in current WebUI. NOTE: May not be compatible with FlipFont"
       },
+      "hideCacerts": {
+        "title": "Hide CA cert overlay mounts",
+        "description": "Unmount tmpfs overlays on /apex/com.android.conscrypt/cacerts and /system/etc/security/cacerts for target apps (requires kernel module)."
+      },
       "moduleDevelopers": "Module Developer(s)",
       "WebUIDevelopers": "WebUI Developer(s)",
       "orginalDevelopers": "Original Module Developer(s)",

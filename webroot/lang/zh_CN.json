@@ -76,6 +76,10 @@
         "title": "启用系统字体",
         "description": "此选项会在Web界面启用系统字体。可能与FlipFont不兼容。"
       },
+      "hideCacerts": {
+        "title": "隐藏 CA 证书覆盖挂载",
+        "description": "在目标应用的挂载命名空间中卸载 /apex/com.android.conscrypt/cacerts 与 /system/etc/security/cacerts 的 tmpfs 覆盖挂载（需内核模块支持）。"
+      },
       "moduleDevelopers": "模块开发者",
       "WebUIDevelopers": "WebUI 开发者",
       "orginalDevelopers": "原始模块开发者",
