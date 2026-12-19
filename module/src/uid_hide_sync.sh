@@ -135,6 +135,7 @@ EOF
 
 find_hma_conf() {
   for cand in \
+    /data/misc/hide_my_applist_*/config.json \
     /data/user/0/org.frknkrc44.hma_oss/files/config.json \
     /data/user/0/com.tsng.hidemyapplist/files/config.json \
     /data/user/0/com.tsng.pzyhrx.hma/files/config.json; do

@@ -486,10 +486,14 @@ static bool is_pkg_allowed(const char *pkg, size_t pkg_len, uint32_t user_id) {
 }
 
 bool lsposed_should_skip_process(uint32_t uid, const char *process) {
-  (void)process;
+  if (!process || process[0] == '\0') return false;
 
   uint32_t app_id = uid % LSPD_UID_STRIDE;
   if (app_id < 10000u || app_id >= 20000u) return false;
+
+  const char *colon = strchr(process, ':');
+  size_t prefix_len = colon ? (size_t)(colon - process) : strlen(process);
+  if (prefix_len == 0) return false;
 
   time_t now_sec = 0;
   struct timespec now;
@@ -500,22 +504,39 @@ bool lsposed_should_skip_process(uint32_t uid, const char *process) {
   refresh_cache_if_needed(now_sec);
   if (!g_cache.loaded) return false;
 
+  uint32_t user_id = uid / LSPD_UID_STRIDE;
+
   refresh_pkg_cache_if_needed(now_sec);
   if (!g_pkg_cache.loaded || !g_pkg_cache.buckets || g_pkg_cache.bucket_count == 0) {
-    return false;
+    /* Fall back to exact process prefix when packages.list is unavailable. */
+    return !is_pkg_allowed(process, prefix_len, user_id);
   }
 
-  uint32_t user_id = uid / LSPD_UID_STRIDE;
   size_t bidx = (size_t)app_id & (g_pkg_cache.bucket_count - 1u);
-  bool found_pkg = false;
-  for (struct pkg_node *node = g_pkg_cache.buckets[bidx]; node; node = node->next) {
+  size_t pkg_count = 0;
+  bool any_allowed = false;
+
+  for (const struct pkg_node *node = g_pkg_cache.buckets[bidx]; node; node = node->next) {
     if (node->app_id != app_id) continue;
-    found_pkg = true;
-    if (is_pkg_allowed(node->pkg, node->len, user_id)) {
-      return false;
+
+    /* Exact match on process prefix avoids leaking scope across shared-UID packages. */
+    if (node->len == prefix_len && memcmp(node->pkg, process, prefix_len) == 0) {
+      return !is_pkg_allowed(node->pkg, node->len, user_id);
+    }
+
+    pkg_count++;
+    if (!any_allowed && is_pkg_allowed(node->pkg, node->len, user_id)) {
+      any_allowed = true;
     }
   }
 
-  /* If packages.list did not contain this app_id, fail open to avoid skipping valid apps. */
-  return found_pkg;
+  /* Custom android:process name without a matching package prefix:
+   * - Single-package UID: exact decision for that package.
+   * - Shared UID: ambiguous, so skip only if none of its packages are allowed. */
+  if (pkg_count > 0u) {
+    return !any_allowed;
+  }
+
+  /* app_id not found in packages.list: fail open. */
+  return false;
 }

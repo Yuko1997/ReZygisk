@@ -621,12 +621,25 @@ int rz_uid_hide_init(void) {
             bool hooks_left = READ_ONCE(rz_uid_hooks_active) ||
                               READ_ONCE(rz_uid_reboot_required) ||
                               rz_uid_any_slot_installed_locked();
+            if (hooks_left) {
+                /*
+                 * Returning an error from module_init makes do_init_module()
+                 * call free_module() regardless of module refcount. Stay loaded
+                 * with rules intact and reboot_required=1 so patched syscall
+                 * slots never point to freed module memory.
+                 */
+                WRITE_ONCE(rz_uid_hide_enabled, false);
+                WRITE_ONCE(rz_uid_reboot_required, true);
+                rz_pr_err("rezygisk_uid_hide: install failed with residual "
+                          "hooks (%d); staying loaded until reboot\n",
+                          err);
+                mutex_unlock(&rz_uid_hide_lock);
+                return 0;
+            }
             rz_pr_warn("rezygisk_uid_hide: failed to install hooks: %d\n", err);
             mutex_unlock(&rz_uid_hide_lock);
-            if (!hooks_left) {
-                kvfree(rz_rules);
-                rz_rules = NULL;
-            }
+            kvfree(rz_rules);
+            rz_rules = NULL;
             return err;
         }
     }

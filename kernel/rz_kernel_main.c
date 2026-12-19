@@ -131,19 +131,12 @@ static int __init rz_kernel_init(void) {
         rz_pr_info("rezygisk_kernel: inject disabled\n");
     }
 
-    ret = rz_uid_hide_init();
-    if (ret) {
-        rz_pr_warn("rezygisk_kernel: uid_hide unavailable: %d\n", ret);
-    } else {
-        rz_uid_hide_active = true;
-        if (READ_ONCE(rz_uid_hide_enabled)) any = true;
-    }
-
-    if (!any) {
+    if (!any && !READ_ONCE(rz_uid_hide_enabled)) {
         rz_pr_err("rezygisk_kernel: no features enabled "
-                  "(lifecycle=%u mnt_guard=%u fd_hide=%u inject=%u)\n",
+                  "(lifecycle=%u mnt_guard=%u fd_hide=%u inject=%u uid_hide=%u)\n",
                   rz_lifecycle_enabled ? 1 : 0, rz_mnt_guard_enabled ? 1 : 0,
-                  rz_fd_hide_enabled ? 1 : 0, rz_inject_enabled ? 1 : 0);
+                  rz_fd_hide_enabled ? 1 : 0, rz_inject_enabled ? 1 : 0,
+                  READ_ONCE(rz_uid_hide_enabled) ? 1 : 0);
         ret = -EINVAL;
         goto err_rollback;
     }
@@ -162,9 +155,27 @@ static int __init rz_kernel_init(void) {
         }
     }
 
-    rz_pr_info("rezygisk_kernel: loaded lifecycle=%u mnt_guard=%u fd_hide=%u inject=%u\n",
+    /*
+     * Install uid_hide syscall hooks last, after every fallible init step has
+     * succeeded, so err_rollback can never leave a patched sys_call_table entry
+     * behind when do_init_module() frees the module.
+     */
+    ret = rz_uid_hide_init();
+    if (ret) {
+        rz_pr_warn("rezygisk_kernel: uid_hide unavailable: %d\n", ret);
+        if (!any) {
+            rz_pr_err("rezygisk_kernel: no features enabled after uid_hide init failure\n");
+            goto err_rollback;
+        }
+    } else {
+        rz_uid_hide_active = true;
+        if (READ_ONCE(rz_uid_hide_enabled)) any = true;
+    }
+
+    rz_pr_info("rezygisk_kernel: loaded lifecycle=%u mnt_guard=%u fd_hide=%u inject=%u uid_hide=%u\n",
                rz_lifecycle_active ? 1 : 0, rz_mnt_guard_active ? 1 : 0,
-               rz_fd_hide_active ? 1 : 0, rz_inject_active ? 1 : 0);
+               rz_fd_hide_active ? 1 : 0, rz_inject_active ? 1 : 0,
+               rz_uid_hide_active ? 1 : 0);
     return 0;
 
 err_rollback:
