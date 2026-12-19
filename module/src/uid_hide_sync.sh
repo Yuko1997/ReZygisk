@@ -36,15 +36,24 @@ kernel_cmd enable=1 || exit 0
 
 PM_MAP=""
 
+wait_boot_completed() {
+  while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]; do
+    sleep 2
+  done
+}
+
 build_pm_map() {
   i=0
-  while [ "$i" -lt 30 ]; do
+  while :; do
     PM_MAP=$(pm list packages -U 2>/dev/null)
     [ -n "$PM_MAP" ] && return 0
     i=$((i + 1))
-    sleep 1
+    if [ "$i" -lt 30 ]; then
+      sleep 1
+    else
+      sleep 5
+    fi
   done
-  return 1
 }
 
 pkg_to_uid() {
@@ -167,10 +176,24 @@ write_cache() {
   mv -f "$RULES_CACHE.tmp" "$RULES_CACHE"
 }
 
-build_pm_map || exit 0
+is_ce_unlocked() {
+  for d in \
+    /data/user/0/org.frknkrc44.hma_oss \
+    /data/user/0/com.tsng.hidemyapplist \
+    /data/user/0/com.tsng.pzyhrx.hma \
+    /data/user/0/com.android.settings; do
+    if [ -d "$d" ] && [ -r "$d" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
-# INFO: Boot pass. pm answers before unlock, so every rule that does not need the HMA config is
-#         applied here; the cached ones keep the device hidden on a reboot that never unlocks.
+wait_boot_completed
+build_pm_map
+
+# INFO: Boot pass. pm answers once the system service is up, so every rule that does not need
+#         the HMA config is applied here; cached rules keep the device hidden before unlock.
 stage_rules_conf
 stage_cached
 if [ -n "$CONF_RULES$CACHED" ]; then
@@ -180,25 +203,40 @@ if [ -n "$CONF_RULES$CACHED" ]; then
 fi
 
 # INFO: Refresh pass. The HMA config becomes readable only after the user unlocks, so resolve it
-#         again and swap the rule set in one go; the previous set stays active while resolving.
+#         again and swap the rule set in one go; if CE storage is unlocked and no config exists,
+#         clear stale cached HMA rules and remove the cache file.
 waited=0
+hma_present=1
 while ! find_hma_conf; do
-  [ "$waited" -ge 150 ] && exit 0
-  sleep 2
-  waited=$((waited + 1))
+  if [ "$waited" -ge 150 ] && is_ce_unlocked; then
+    hma_present=0
+    break
+  fi
+  if [ "$waited" -lt 150 ]; then
+    sleep 2
+    waited=$((waited + 1))
+  else
+    sleep 5
+  fi
 done
 
 CONF_RULES=""
 stage_rules_conf
 CACHED=""
-if ! stage_hma; then
-  exit 0
+if [ "$hma_present" = "1" ]; then
+  if ! stage_hma; then
+    CACHED=""
+  fi
 fi
+
+kernel_cmd clear || exit 0
 if [ -n "$CONF_RULES$CACHED" ]; then
-  kernel_cmd clear || exit 0
   flush_rules
-  kernel_cmd commit
 fi
+kernel_cmd commit
+
 if [ -n "$CACHED" ]; then
   write_cache
+else
+  rm -f "$RULES_CACHE" "$RULES_CACHE.tmp"
 fi

@@ -476,7 +476,8 @@ static const char *rz_profile_mode(void) {
 static bool rz_is_unmount_available(void) {
     if (rz_unmount_mode == RZ_UMOUNT_COPY_MNT_NS) return true;
     if (rz_unmount_mode == RZ_UMOUNT_SETUID_TW)
-        return rz_setuid_inline_active && READ_ONCE(rz_policy_synced);
+        return (rz_setuid_inline_active || rz_setuid_kprobe_active) &&
+               READ_ONCE(rz_policy_synced);
     return false;
 }
 

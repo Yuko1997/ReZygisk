@@ -79,7 +79,15 @@
       "moduleDevelopers": "モジュールの開発者",
       "WebUIDevelopers": "WebUI の開発者",
       "orginalDevelopers": "オリジナルのモジュールの開発者",
-      "moduleLicense": "モジュールのライセンス"
+      "moduleLicense": "モジュールのライセンス",
+      "hideCacerts": {
+        "title": "Hide CA cert overlay mounts",
+        "description": "Unmount tmpfs overlays on /apex/com.android.conscrypt/cacerts and /system/etc/security/cacerts for target apps (requires kernel module)."
+      },
+      "uidHide": {
+        "title": "Hide app UID visibility",
+        "description": "Filter getpriority/ioprio queries for hidden app UIDs via sys_call_table using same-bucket fake UIDs (requires kernel module)."
+      }
     },
     "mini_settings_language": {
       "title": "言語の変更"

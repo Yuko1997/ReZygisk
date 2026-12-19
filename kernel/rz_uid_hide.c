@@ -85,6 +85,8 @@ static struct rz_uid_rule *rz_rules;
 static unsigned int rz_rules_count;
 static bool rz_uid_policy_synced;
 static bool rz_uid_hooks_active;
+static bool rz_uid_reboot_required;
+static bool rz_uid_module_pinned;
 static atomic_t rz_uid_last_err = ATOMIC_INIT(0);
 static atomic64_t rz_uid_queries = ATOMIC64_INIT(0);
 static atomic64_t rz_uid_hits = ATOMIC64_INIT(0);
@@ -441,19 +443,62 @@ static int rz_install_slot(unsigned long *table, struct rz_uid_hook_slot *h) {
     return 0;
 }
 
-static void rz_restore_slot(struct rz_uid_hook_slot *h) {
-    if (!h->installed || !h->slot_addr || !h->orig) return;
+static int rz_restore_slot(struct rz_uid_hook_slot *h) {
+    int err;
 
-    rz_patch_ro_ptr(h->slot_addr, (unsigned long)h->orig,
-                    (unsigned long)h->ours);
+    if (!h->installed || !h->slot_addr || !h->orig) return 0;
+
+    err = rz_patch_ro_ptr(h->slot_addr, (unsigned long)h->orig,
+                          (unsigned long)h->ours);
+    if (err) {
+        atomic_set(&rz_uid_last_err, err);
+        rz_pr_err("rezygisk_uid_hide: failed to restore slot %u (%s): %d\n",
+                  h->nr_resolved, h->sym64 ? h->sym64 : "?", err);
+        return err;
+    }
+
     h->installed = false;
     h->slot_addr = NULL;
+    return 0;
+}
+
+static bool rz_uid_any_slot_installed_locked(void) {
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(rz_hooks64); i++) {
+        if (rz_hooks64[i].installed) return true;
+    }
+#ifdef CONFIG_COMPAT
+    for (i = 0; i < ARRAY_SIZE(rz_hooks32); i++) {
+        if (rz_hooks32[i].installed) return true;
+    }
+#endif
+    return false;
+}
+
+static int rz_uid_restore_all_slots_locked(void) {
+    unsigned int i;
+    int first_err = 0;
+    int err;
+
+    for (i = 0; i < ARRAY_SIZE(rz_hooks64); i++) {
+        err = rz_restore_slot(&rz_hooks64[i]);
+        if (err && !first_err) first_err = err;
+    }
+#ifdef CONFIG_COMPAT
+    for (i = 0; i < ARRAY_SIZE(rz_hooks32); i++) {
+        err = rz_restore_slot(&rz_hooks32[i]);
+        if (err && !first_err) first_err = err;
+    }
+#endif
+    return first_err;
 }
 
 static int rz_uid_install_hooks_locked(void) {
     int err;
     unsigned int i;
     unsigned int installed64 = 0;
+    unsigned int installed32 = 0;
 
     if (rz_uid_hooks_active) return 0;
 
@@ -470,6 +515,11 @@ static int rz_uid_install_hooks_locked(void) {
         return -ENOENT;
     }
 
+    if (!rz_uid_module_pinned) {
+        __module_get(THIS_MODULE);
+        rz_uid_module_pinned = true;
+    }
+
     for (i = 0; i < ARRAY_SIZE(rz_hooks64); i++) {
         err = rz_install_slot(rz_sys_call_table, &rz_hooks64[i]);
         if (!err) installed64++;
@@ -482,28 +532,65 @@ static int rz_uid_install_hooks_locked(void) {
             (unsigned long *)rz_resolve_sym("compat_sys_call_table");
     if (rz_compat_sys_call_table) {
         for (i = 0; i < ARRAY_SIZE(rz_hooks32); i++) {
-            rz_install_slot(rz_compat_sys_call_table, &rz_hooks32[i]);
+            err = rz_install_slot(rz_compat_sys_call_table, &rz_hooks32[i]);
+            if (!err) installed32++;
+            else atomic_set(&rz_uid_last_err, err);
         }
     }
 #endif
 
-    if (installed64 == 0) return -ENOENT;
-    rz_uid_hooks_active = true;
+    if (installed64 == 0) {
+        int rerr = rz_uid_restore_all_slots_locked();
+
+        if (rerr || rz_uid_any_slot_installed_locked()) {
+            WRITE_ONCE(rz_uid_reboot_required, true);
+            WRITE_ONCE(rz_uid_hooks_active, true);
+            rz_pr_err("rezygisk_uid_hide: rollback incomplete after install "
+                      "failure (installed32=%u err=%d); reboot required\n",
+                      installed32, rerr);
+            return rerr ? rerr : -EIO;
+        }
+        if (rz_uid_module_pinned) {
+            module_put(THIS_MODULE);
+            rz_uid_module_pinned = false;
+        }
+        atomic_set(&rz_uid_last_err, -ENOENT);
+        return -ENOENT;
+    }
+
+    WRITE_ONCE(rz_uid_reboot_required, false);
+    WRITE_ONCE(rz_uid_hooks_active, true);
     return 0;
 }
 
-static void rz_uid_remove_hooks_locked(void) {
-    unsigned int i;
+static int rz_uid_remove_hooks_locked(void) {
+    int err;
 
-    if (!rz_uid_hooks_active) return;
+    if (!rz_uid_hooks_active && !rz_uid_any_slot_installed_locked()) {
+        if (rz_uid_module_pinned) {
+            module_put(THIS_MODULE);
+            rz_uid_module_pinned = false;
+        }
+        return 0;
+    }
 
-    for (i = 0; i < ARRAY_SIZE(rz_hooks64); i++)
-        rz_restore_slot(&rz_hooks64[i]);
-#ifdef CONFIG_COMPAT
-    for (i = 0; i < ARRAY_SIZE(rz_hooks32); i++)
-        rz_restore_slot(&rz_hooks32[i]);
-#endif
-    rz_uid_hooks_active = false;
+    err = rz_uid_restore_all_slots_locked();
+    if (err || rz_uid_any_slot_installed_locked()) {
+        WRITE_ONCE(rz_uid_reboot_required, true);
+        WRITE_ONCE(rz_uid_hooks_active, true);
+        rz_pr_err("rezygisk_uid_hide: hook restore failed (%d); keeping hooks "
+                  "and module pinned until reboot\n",
+                  err ? err : -EIO);
+        return err ? err : -EIO;
+    }
+
+    WRITE_ONCE(rz_uid_reboot_required, false);
+    WRITE_ONCE(rz_uid_hooks_active, false);
+    if (rz_uid_module_pinned) {
+        module_put(THIS_MODULE);
+        rz_uid_module_pinned = false;
+    }
+    return 0;
 }
 
 static int rz_uid_add_rule_locked(uid_t caller_uid, uid_t target_uid) {
@@ -531,8 +618,15 @@ int rz_uid_hide_init(void) {
     if (READ_ONCE(rz_uid_hide_enabled)) {
         int err = rz_uid_install_hooks_locked();
         if (err) {
+            bool hooks_left = READ_ONCE(rz_uid_hooks_active) ||
+                              READ_ONCE(rz_uid_reboot_required) ||
+                              rz_uid_any_slot_installed_locked();
             rz_pr_warn("rezygisk_uid_hide: failed to install hooks: %d\n", err);
             mutex_unlock(&rz_uid_hide_lock);
+            if (!hooks_left) {
+                kvfree(rz_rules);
+                rz_rules = NULL;
+            }
             return err;
         }
     }
@@ -545,11 +639,20 @@ int rz_uid_hide_init(void) {
 }
 
 void rz_uid_hide_exit(void) {
+    int err;
+
     mutex_lock(&rz_uid_hide_lock);
     WRITE_ONCE(rz_uid_hide_enabled, false);
     WRITE_ONCE(rz_uid_policy_synced, false);
-    rz_uid_remove_hooks_locked();
+    err = rz_uid_remove_hooks_locked();
     mutex_unlock(&rz_uid_hide_lock);
+
+    if (err) {
+        rz_pr_err("rezygisk_uid_hide: retaining rules buffer because hooks "
+                  "could not be fully restored (%d)\n",
+                  err);
+        return;
+    }
 
     write_lock(&rz_uid_rules_lock);
     rz_rules_count = 0;
@@ -582,6 +685,7 @@ int rz_uid_hide_format_status(struct rz_strbuf *sb) {
     rz_sb_printf(sb, "state=loaded\n");
     rz_sb_printf(sb, "enabled=%u\n", READ_ONCE(rz_uid_hide_enabled) ? 1 : 0);
     rz_sb_printf(sb, "hooks_active=%u\n", READ_ONCE(rz_uid_hooks_active) ? 1 : 0);
+    rz_sb_printf(sb, "reboot_required=%u\n", READ_ONCE(rz_uid_reboot_required) ? 1 : 0);
     rz_sb_printf(sb, "native_hooks=%u\n", n64);
     rz_sb_printf(sb, "compat_hooks=%u\n", n32);
     rz_sb_printf(sb, "policy_synced=%u\n", READ_ONCE(rz_uid_policy_synced) ? 1 : 0);

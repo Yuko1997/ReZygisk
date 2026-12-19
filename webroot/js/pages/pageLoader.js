@@ -56,26 +56,35 @@ async function loadHTML(pageId) {
   }
 }
 
+function lookupPath(obj, key) {
+  if (!obj || typeof obj !== 'object') return undefined
+  const split = key.split('.')
+  let value = obj
+  for (let i = 0; i < split.length; i++) {
+    if (value == null || typeof value !== 'object') return undefined
+    value = value[split[i]]
+  }
+  return value
+}
+
+function resolveStringKey(strings, fallbackStrings, key) {
+  const value = lookupPath(strings, key)
+  if (value !== undefined) return value
+  const fallback = lookupPath(fallbackStrings, key)
+  return fallback !== undefined ? fallback : key
+}
+
 async function hotReloadStrings(html, pageId) {
   const strings = await getStrings(pageId)
   if (!strings) return html
+  const fallbackStrings = await getStrings(pageId, true)
 
   pageReplacements[pageId].forEach((replacement, i) => {
     const key = replacement.key.slice(2, -2)
+    const value = resolveStringKey(strings, fallbackStrings, key)
 
-    const split = key.split('.')
-    if (split.length === 1) {
-      html = html.replace(replacement.value, strings[key])
-      pageReplacements[pageId][i].value = strings[key]
-    } else {
-      let value = strings
-      split.forEach((key) => {
-        value = value[key]
-      })
-
-      html = html.replace(replacement.value, value)
-      pageReplacements[pageId][i].value = value
-    }
+    html = html.replace(replacement.value, value)
+    pageReplacements[pageId][i].value = value
   })
 
   return html
@@ -84,6 +93,7 @@ async function hotReloadStrings(html, pageId) {
 async function solveStrings(html, pageId) {
   const strings = await getStrings(pageId)
   if (!strings) return html
+  const fallbackStrings = await getStrings(pageId, true)
 
   const regex = /{{(.*?)}}/g
   const matches = html.match(regex)
@@ -93,27 +103,21 @@ async function solveStrings(html, pageId) {
   try {
     matches.forEach((match) => {
       const key = match.slice(2, -2)
+      const value = resolveStringKey(strings, fallbackStrings, key)
 
-      const split = key.split('.')
-      if (split.length === 1) {
-        html = html.replace(match, strings[key])
-        pageReplacements[pageId].push({ key: match, value: strings[key] })
-      } else {
-        let value = strings
-        split.forEach((key) => {
-          value = value[key]
-        })
-
-        html = html.replace(match, value)
-        pageReplacements[pageId].push({ key: match, value: value })
-      }
+      html = html.replace(match, value)
+      pageReplacements[pageId].push({ key: match, value: value })
     })
   } catch (e) {
     toast(`Failed to load ${localStorage.getItem(`/${moduleName}/language`) || 'en_US'} strings. Entering safe mode.`)
   }
 
   /* INFO: Perform navbar string replacement */
-  allMainPages.forEach((page) => document.getElementById(`nav_${page}_title`).innerText = strings.navbar[page])
+  allMainPages.forEach((page) => {
+    const el = document.getElementById(`nav_${page}_title`)
+    if (!el) return
+    el.innerText = (strings.navbar && strings.navbar[page]) || (fallbackStrings && fallbackStrings.navbar && fallbackStrings.navbar[page]) || page
+  })
 
   return html
 }
