@@ -103,6 +103,36 @@ extract "$ZIPFILE" 'uid_hide_sync.sh' "$MODPATH"
 
 cp "$MODPATH/module.prop" "$MODPATH/module.prop.bak"
 
+# INFO: Keep the settings and rules the user already has instead of resetting them to the
+#         shipped defaults, so updating the module never silently reverts a configuration.
+MODULE_ID=$(grep_prop id "$MODPATH/module.prop")
+OLD_MODULE_PATH="/data/adb/modules/$MODULE_ID"
+
+if [ -f "$OLD_MODULE_PATH/kernel-modules.conf" ] && [ "$OLD_MODULE_PATH/kernel-modules.conf" != "$MODPATH/kernel-modules.conf" ]; then
+  ui_print "- Preserving existing kernel-modules.conf"
+  cp "$MODPATH/kernel-modules.conf" "$TMPDIR/kernel-modules.conf.new"
+  cp "$OLD_MODULE_PATH/kernel-modules.conf" "$MODPATH/kernel-modules.conf"
+
+  while IFS= read -r line; do
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+
+    key=${line%%=*}
+    grep -q "^${key}=" "$MODPATH/kernel-modules.conf" || printf '%s\n' "$line" >>"$MODPATH/kernel-modules.conf"
+  done <"$TMPDIR/kernel-modules.conf.new"
+fi
+
+if [ -f "$OLD_MODULE_PATH/uid_hide_rules.conf" ] && [ "$OLD_MODULE_PATH/uid_hide_rules.conf" != "$MODPATH/uid_hide_rules.conf" ]; then
+  ui_print "- Preserving existing uid_hide_rules.conf"
+  cp "$OLD_MODULE_PATH/uid_hide_rules.conf" "$MODPATH/uid_hide_rules.conf"
+fi
+
+if [ -f "$OLD_MODULE_PATH/uid_hide_rules.cache" ] && [ "$OLD_MODULE_PATH/uid_hide_rules.cache" != "$MODPATH/uid_hide_rules.cache" ]; then
+  ui_print "- Preserving existing uid_hide_rules.cache"
+  cp "$OLD_MODULE_PATH/uid_hide_rules.cache" "$MODPATH/uid_hide_rules.cache"
+fi
+
 chmod +x "$MODPATH/uninstall.sh"
 chmod +x "$MODPATH/uid_hide_sync.sh"
 chmod +x "/data/adb/service.d/rezygisk.sh"

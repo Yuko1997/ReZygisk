@@ -35,14 +35,10 @@ if [ "$(which magisk)" ]; then
   done
 fi
 
+# INFO: uid_hide_sync.sh itself waits for boot completion and user unlock, since app data
+#         under /data/user/0 stays unreadable until the credential-encrypted storage is up.
 if [ -x "$MODDIR/uid_hide_sync.sh" ]; then
-  (
-    while [ "$(getprop sys.boot_completed)" != "1" ]; do
-      sleep 2
-    done
-    sleep 2
-    sh "$MODDIR/uid_hide_sync.sh" >/dev/null 2>&1 || true
-  ) &
+  sh "$MODDIR/uid_hide_sync.sh" >/dev/null 2>&1 &
 fi
 
 exit 0
