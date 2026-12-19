@@ -20,17 +20,11 @@ else
 	REBOOT_CMD := su -c reboot
 endif
 
-LOADER_DONE = $(OBJ_DIR)/loader/.done
-ZYGISKD_DONE = $(OBJ_DIR)/zygiskd/.done
+LOADER_DONE = $(foreach abi,$(ARCHS),$(OBJ_DIR)/loader/$(abi)/.done)
+ZYGISKD_DONE = $(foreach abi,$(ARCHS),$(OBJ_DIR)/zygiskd/$(abi)/.done)
 MODULE_DONE = $(BUILD_DIR)/module-$(BUILD_TYPE).done
 
-LOADER_INPUTS = common.mk loader/Makefile \
-        $(shell find loader/src -type f | sort)
-
-ZYGISKD_INPUTS = common.mk zygiskd/Makefile \
-        $(shell find zygiskd/src -type f | sort)
-
-MODULE_INPUTS = scripts/sign.py \
+MODULE_INPUTS = Makefile common.mk scripts/sign.py \
         $(shell find module/src -type f | sort) \
         $(shell find webroot -type f | sort) \
         $(wildcard kernel/prebuilt/arm64/*/*) \
@@ -51,15 +45,14 @@ all: debug release
 
 build: $(ZIP_FILE)
 
-$(LOADER_DONE): $(LOADER_INPUTS)
-	$(MAKE) -C loader BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ZKSU_VERSION=$(ZKSU_VERSION)
-	@mkdir -p $(dir $@)
-	@touch $@
+.PHONY: FORCE
+FORCE:
 
-$(ZYGISKD_DONE): $(ZYGISKD_INPUTS)
-	$(MAKE) -C zygiskd BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ZKSU_VERSION=$(ZKSU_VERSION)
-	@mkdir -p $(dir $@)
-	@touch $@
+$(LOADER_DONE): $(OBJ_DIR)/loader/%/.done: FORCE
+	$(MAKE) -C loader BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ARCH=$* ZKSU_VERSION=$(ZKSU_VERSION) arch
+
+$(ZYGISKD_DONE): $(OBJ_DIR)/zygiskd/%/.done: FORCE
+	$(MAKE) -C zygiskd BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ARCH=$* ZKSU_VERSION=$(ZKSU_VERSION) arch
 
 $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(MODULE_INPUTS)
 
@@ -148,7 +141,7 @@ installAPatchAndReboot: installAPatch
 analyzer:
 	$(MAKE) -C loader clean BUILD_TYPE=debug BUILD_DIR=$(BUILD_DIR)
 	$(MAKE) -C zygiskd clean BUILD_TYPE=debug BUILD_DIR=$(BUILD_DIR)
-	@rm -f $(BUILD_DIR)/module-debug.done $(BUILD_DIR)/obj/debug/loader/.done $(BUILD_DIR)/obj/debug/zygiskd/.done
+	@rm -f $(BUILD_DIR)/module-debug.done
 	@$(MAKE) -k BUILD_TYPE=debug ARCH=arm64-v8a ARCHS="arm64-v8a" build \
 		CC='$(TOOLCHAIN)/bin/clang --analyze -Wno-unused-command-line-argument -Xanalyzer -analyzer-output=text'
 

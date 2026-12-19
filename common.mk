@@ -45,6 +45,4 @@ else
 	CC_ARCH = $(CC) --target=$(TARGET_$(ARCH))
 endif
 
-NDK_CFLAGS = -DANDROID -fdata-sections -ffunction-sections -funwind-tables \
-	-fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 \
-	-Wformat -Werror=format-security
+COMMON_CFLAGS = -Wformat -Werror=format-security

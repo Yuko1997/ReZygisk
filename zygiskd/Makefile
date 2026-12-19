@@ -17,13 +17,13 @@ else
 endif
 
 ZYGISKD_CFLAGS = -D_GNU_SOURCE -std=c99 -Wpedantic -Wall -Wextra -Werror  \
-			 	 -Wformat -Wuninitialized -Wshadow -Wno-zero-length-array \
+				 -Wuninitialized -Wshadow -Wno-zero-length-array \
 			 	 -Wno-fixed-enum-extension -Wno-unknown-warning-option    \
 				 -Wno-c23-extensions -Wconversion                         \
 				 -DMIN_APATCH_VERSION=$(MIN_APATCH_VERSION)               \
 				 -DMIN_KSU_VERSION=$(MIN_KSU_VERSION)                     \
 				 -DMIN_MAGISK_VERSION=$(MIN_MAGISK_VERSION)               \
-				 '-DZKSU_VERSION="$(ZKSU_VERSION)"'
+				 -DZKSU_VERSION=\"$(ZKSU_VERSION)\"
 
 SRCS = src/root_impl/apatch.c src/root_impl/common.c        \
 	   src/root_impl/kernelsu.c src/root_impl/magisk.c      \
@@ -33,30 +33,35 @@ SRCS = src/root_impl/apatch.c src/root_impl/common.c        \
 OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS)) $(OBJ_DIR)/kernel_ctl.o
 BIN = $(OBJ_DIR)/zygiskd
 INCLUDES = -Isrc -Isrc/root_impl -I../loader/src/include -I../kernel/include
+CFLAGS = $(COMMON_CFLAGS) $(ZYGISKD_CFLAGS) $(TYPE_CFLAGS)
+BUILD_FLAGS = $(INCLUDES) $(TYPE_LDFLAGS)
 
 .PHONY: all arch clean
 
 all:
-	@for arch in $(ARCHS); do                                                                                  \
+	@set -e; for arch in $(ARCHS); do                                                                          \
 		$(MAKE) BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ARCH=$$arch ZKSU_VERSION=$(ZKSU_VERSION) arch; \
 	done
 
-	@mkdir -p $(OBJ_ROOT)
-	@touch $(OBJ_ROOT)/.done
+arch: $(OBJ_DIR)/.done
 
-arch: $(BIN)
+$(OBJ_DIR)/.done: $(BIN)
+	@touch $@
 
 clean:
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/zygiskd
 
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(ZYGISKD_CFLAGS) $(TYPE_CFLAGS) $(INCLUDES) -c $< -o $@
+	$(CC_ARCH) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
 $(OBJ_DIR)/kernel_ctl.o: ../loader/src/common/kernel_ctl.c
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(ZYGISKD_CFLAGS) $(TYPE_CFLAGS) $(INCLUDES) -c $< -o $@
+	$(CC_ARCH) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
 $(BIN): $(OBJS)
 	@mkdir -p $(dir $@)
 	$(CC_ARCH) $(TYPE_LDFLAGS) $(OBJS) -llog -ldl -o $@
+
+$(OBJS): ../common.mk
+include ../native-deps.mk

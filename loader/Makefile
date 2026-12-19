@@ -14,13 +14,14 @@ ifeq ($(BUILD_TYPE),release)
 				  -fno-asynchronous-unwind-tables -DNDEBUG
 	TYPE_LDFLAGS = -Wl,--exclude-libs,ALL -Wl,--strip-all -flto
 else
-	TYPE_CFLAGS = -g -O0
+	TYPE_CFLAGS = -g -O0 -funwind-tables
 	TYPE_LDFLAGS =
 endif
 
-LOADER_CFLAGS = -std=c18 -D_GNU_SOURCE -Wall -Wextra -fno-rtti -fno-exceptions         \
+LOADER_CFLAGS = -DANDROID -D_FORTIFY_SOURCE=2 -fdata-sections -ffunction-sections -no-canonical-prefixes \
+				-std=c18 -D_GNU_SOURCE -Wall -Wextra -fno-rtti -fno-exceptions         \
 				-fno-stack-protector -fomit-frame-pointer -Wno-builtin-macro-redefined \
-				'-D__FILE__=__FILE_NAME__' -DZKSU_VERSION=\"$(ZKSU_VERSION)\"
+				-D__FILE__=__FILE_NAME__ -DZKSU_VERSION=\"$(ZKSU_VERSION)\"
 
 COMMON_LDFLAGS = -static-libstdc++ -Wl,--build-id=sha1 -Wl,--no-rosegment           \
 				 -Wl,--no-undefined-version -Wl,--fatal-warnings -Wl,--no-undefined \
@@ -52,54 +53,53 @@ CSOLOADER_DIR = src/external/csoloader
 
 COMMON_INCLUDES = -Isrc/include -I../kernel/include
 INJECTOR_INCLUDES = -Isrc/include -I$(PLTI_DIR)/src -I$(CSOLOADER_DIR)/include
+OBJS = $(COMMON_OBJS) $(INJECTOR_OBJS) $(PTRACER_OBJS)
+CFLAGS = $(COMMON_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS)
+BUILD_FLAGS = $(COMMON_INCLUDES) $(INJECTOR_INCLUDES) $(COMMON_LDFLAGS) $(TYPE_LDFLAGS) $(STRIP)
 
 .PHONY: all arch clean
 
 all:
-	@for arch in $(ARCHS); do                                                                                  \
+	@set -e; for arch in $(ARCHS); do                                                                          \
 		$(MAKE) BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) ARCH=$$arch ZKSU_VERSION=$(ZKSU_VERSION) arch; \
 	done
 
-	@mkdir -p $(OBJ_ROOT)
-	@touch $(OBJ_ROOT)/.done
+arch: $(OBJ_DIR)/.done
 
-arch: $(LIBZYGISK_STRIPPED) $(LIBPTRACE_STRIPPED)
+$(OBJ_DIR)/.done: $(LIBZYGISK_STRIPPED) $(LIBPTRACE_STRIPPED)
+	@touch $@
 
 clean:
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/loader
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/plti
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/csoloader
 
-$(PLTI_LIB):
-	@mkdir -p $(dir $@)
-	$(MAKE) -C $(PLTI_DIR) BUILD_TYPE=$(BUILD_TYPE) ARCH=$(ARCH) \
-		NDK_PATH=$(NDK_PATH) API_LEVEL=$(API_LEVEL)              \
-		out=$(BUILD_DIR)/obj/$(BUILD_TYPE)/plti/$(ARCH)
-
-$(CSOLOADER_LIB):
-	@mkdir -p $(dir $@)
-	$(MAKE) -C $(CSOLOADER_DIR) BUILD_TYPE=$(BUILD_TYPE) ARCH=$(ARCH) \
-		NDK_PATH=$(NDK_PATH) API_LEVEL=$(API_LEVEL)                   \
-		out=$(BUILD_DIR)/obj/$(BUILD_TYPE)/csoloader/$(ARCH)
+.PHONY: check-libraries
+$(PLTI_LIB): LIB_DIR := $(PLTI_DIR)
+$(CSOLOADER_LIB): LIB_DIR := $(CSOLOADER_DIR)
+$(PLTI_LIB) $(CSOLOADER_LIB): check-libraries
+	$(MAKE) -C $(LIB_DIR) -f Makefile -f $(abspath ../native-deps.mk) \
+		BUILD_TYPE=$(BUILD_TYPE) ARCH=$(ARCH) NDK_PATH=$(NDK_PATH) API_LEVEL=$(API_LEVEL) \
+		out=$(abspath $(dir $@)) $(abspath $@)
 
 $(OBJ_DIR)/common/%.o: src/common/%.c
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
+	$(CC_ARCH) $(CFLAGS) \
 		$(COMMON_INCLUDES) -fPIC -c $< -o $@
 
 $(OBJ_DIR)/injector/%.o: src/injector/%.c
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
+	$(CC_ARCH) $(CFLAGS) \
 		$(INJECTOR_INCLUDES) -Dzygisk_EXPORTS -fPIC -c $< -o $@
 
 $(OBJ_DIR)/ptracer/%.o: src/ptracer/%.c
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
+	$(CC_ARCH) $(CFLAGS) \
 		$(COMMON_INCLUDES) -fPIE -c $< -o $@
 
 $(OBJ_DIR)/common/kernel_ctl.o: src/common/kernel_ctl.c
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
+	$(CC_ARCH) $(CFLAGS) \
 		$(COMMON_INCLUDES) -fPIE -c $< -o $@
 
 $(LIBCOMMON): $(COMMON_OBJS)
@@ -127,3 +127,6 @@ $(LIBPTRACE_STRIPPED): $(LIBPTRACE)
 	@mkdir -p $(dir $@)
 	cp $< $@
 	$(STRIP) --strip-all $@
+
+$(OBJS): ../common.mk
+include ../native-deps.mk
