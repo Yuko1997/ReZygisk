@@ -536,6 +536,32 @@ static enum kernel_inject_result try_kernel_inject(int pid, uint64_t expected_bo
 #endif
 }
 
+static bool is_safe_post_exec_pc(const struct maps_info *map, uintptr_t pc) {
+  if (!map || !map->maps) return false;
+  for (size_t i = 0; i < map->length; i++) {
+    const struct map_entry *e = &map->maps[i];
+    if (pc < e->start || pc >= e->end) continue;
+    if (!e->path || e->path[0] == '\0') return false;
+    /*
+     * Never hijack execution for remote_call_ex() while the target is inside
+     * libc, linker, runtime/logging libraries, vdso, or Tango translator code,
+     * as it may hold a non-recursive internal lock that injector_entry() will
+     * re-enter and self-deadlock.
+     */
+    if (strstr(e->path, "/libc.so") ||
+        strstr(e->path, "/linker") ||
+        strstr(e->path, "/libdl.so") ||
+        strstr(e->path, "/liblog.so") ||
+        strstr(e->path, "/libc++.so") ||
+        strstr(e->path, "/tango_translator") ||
+        strstr(e->path, "[vdso]")) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_boottime) {
   if (!verify_pid_boottime(pid, expected_boottime)) {
     LOGW("post-exec: boottime verification failed for pid %d", pid);
@@ -552,6 +578,11 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
     return false;
   }
   free_maps(ready_map);
+
+  /* Give Tango translator a brief window to finish initial 32-bit libc startup. */
+  if (tango_flag) {
+    usleep(20000);
+  }
 
   if (!verify_pid_boottime(pid, expected_boottime)) {
     LOGW("post-exec: boottime changed before seize for pid %d", pid);
@@ -571,40 +602,72 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
     free_maps(local_map);
     return false;
   }
-  if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == -1) {
-    PLOGE("post-exec interrupt %d", pid);
-    ptrace(PTRACE_DETACH, pid, 0, 0);
-    free_maps(local_map);
-    return false;
-  }
-  wait_for_trace(pid, &status, __WALL);
-  if (!WIFSTOPPED(status) ||
-      (WPTEVENT(status) != PTRACE_EVENT_STOP && WSTOPSIG(status) != SIGSTOP)) {
-    char status_str[64];
-    parse_status(status, status_str, sizeof(status_str));
-    LOGE("post-exec unexpected stop for pid %d: %s", pid, status_str);
-    ptrace(PTRACE_DETACH, pid, 0, 0);
-    free_maps(local_map);
-    return false;
-  }
-
-  struct user_regs_struct regs;
-  memset(&regs, 0, sizeof(regs));
-  if (!get_regs(pid, &regs)) {
-    ptrace(PTRACE_DETACH, pid, 0, 0);
-    free_maps(local_map);
-    return false;
-  }
-  struct user_regs_struct backup = regs;
 
   char pid_str[16];
   snprintf(pid_str, sizeof(pid_str), "%d", pid);
-  struct maps_info *map = parse_maps(pid_str);
-  if (!map) {
+
+  struct user_regs_struct regs;
+  struct maps_info *map = NULL;
+  bool safe_pc = false;
+
+  for (int attempt = 0; attempt < 150; attempt++) {
+    if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == -1) {
+      PLOGE("post-exec interrupt %d", pid);
+      ptrace(PTRACE_DETACH, pid, 0, 0);
+      free_maps(local_map);
+      return false;
+    }
+    wait_for_trace(pid, &status, __WALL);
+    if (!WIFSTOPPED(status) ||
+        (WPTEVENT(status) != PTRACE_EVENT_STOP && WSTOPSIG(status) != SIGSTOP)) {
+      char status_str[64];
+      parse_status(status, status_str, sizeof(status_str));
+      LOGE("post-exec unexpected stop for pid %d: %s", pid, status_str);
+      ptrace(PTRACE_DETACH, pid, 0, 0);
+      free_maps(local_map);
+      return false;
+    }
+
+    memset(&regs, 0, sizeof(regs));
+    if (!get_regs(pid, &regs)) {
+      ptrace(PTRACE_DETACH, pid, 0, 0);
+      free_maps(local_map);
+      return false;
+    }
+
+    map = parse_maps(pid_str);
+    if (!map) {
+      ptrace(PTRACE_DETACH, pid, 0, 0);
+      free_maps(local_map);
+      return false;
+    }
+
+    if (is_safe_post_exec_pc(map, (uintptr_t)regs.REG_IP)) {
+      safe_pc = true;
+      break;
+    }
+
+    free_maps(map);
+    map = NULL;
+    if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+      PLOGE("post-exec continue waiting for safe PC %d", pid);
+      ptrace(PTRACE_DETACH, pid, 0, 0);
+      free_maps(local_map);
+      return false;
+    }
+    usleep(2000);
+  }
+
+  if (!safe_pc || !map) {
+    LOGW("post-exec: timed out waiting for safe PC in pid %d (last pc=0x%" PRIxPTR "); aborting to avoid deadlock",
+         pid, (uintptr_t)regs.REG_IP);
+    if (map) free_maps(map);
     ptrace(PTRACE_DETACH, pid, 0, 0);
     free_maps(local_map);
     return false;
   }
+
+  struct user_regs_struct backup = regs;
 
   const char *lib_path = "/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so";
   void *libc_return_addr = find_module_return_addr(map, "libc.so");

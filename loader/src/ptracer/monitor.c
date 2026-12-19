@@ -757,6 +757,13 @@ static void lifecycle_listener_callback(void) {
       bool is_tango = false;
       if (!classify_zygote_program(ev.filename, &is_64, &is_tango))
         continue;
+      if (!is_64 && !is_tango) {
+        char exe_path[PATH_MAX];
+        if (get_program(ev.pid, exe_path, sizeof(exe_path)) == 0 &&
+            strcmp(exe_path, "/system_ext/bin/tango_translator") == 0) {
+          is_tango = true;
+        }
+      }
       if (was_exec_handled(ev.pid, ev.start_boottime))
         continue;
 
