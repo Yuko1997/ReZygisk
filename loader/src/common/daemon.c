@@ -90,9 +90,31 @@ uint32_t rezygiskd_get_process_flags(uid_t uid, const char *const process) {
   int fd = rezygiskd_connect(1);
   if (fd == -1) return 0;
 
-  safe_write(write_uint8_t(fd, (uint8_t)GetProcessFlags), "GetProcessFlags action", return 0);
-  safe_write(write_uint32_t(fd, (uint32_t)uid), "uid", return 0);
-  safe_write(write_string(fd, process), "process name", return 0);
+  uint8_t action = (uint8_t)GetProcessFlags;
+  uint32_t uid32 = (uint32_t)uid;
+  size_t str_len = strlen(process);
+  size_t total = sizeof(action) + sizeof(uid32) + sizeof(str_len) + str_len;
+
+  uint8_t stack_buf[1 + sizeof(uint32_t) + sizeof(size_t) + 256];
+  uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(total);
+  if (!buf) {
+    close(fd);
+    return 0;
+  }
+
+  size_t off = 0;
+  memcpy(buf + off, &action, sizeof(action)); off += sizeof(action);
+  memcpy(buf + off, &uid32, sizeof(uid32)); off += sizeof(uid32);
+  memcpy(buf + off, &str_len, sizeof(str_len)); off += sizeof(str_len);
+  memcpy(buf + off, process, str_len);
+
+  ssize_t wr = write_loop(fd, buf, total);
+  if (buf != stack_buf) free(buf);
+  if (wr != (ssize_t)total) {
+    LOGE("Failed to write GetProcessFlags request");
+    close(fd);
+    return 0;
+  }
 
   uint32_t res = 0;
   safe_read(read_uint32_t(fd, &res), "process flags", return 0);
@@ -277,8 +299,11 @@ int rezygiskd_connect_companion(size_t index) {
   int fd = rezygiskd_connect(1);
   if (fd == -1) return -1;
 
-  safe_write(write_uint8_t(fd, (uint8_t)RequestCompanionSocket), "RequestCompanionSocket action", return -1);
-  safe_write(write_size_t(fd, index), "companion index", return -1);
+  uint8_t action = (uint8_t)RequestCompanionSocket;
+  uint8_t req[sizeof(action) + sizeof(index)];
+  memcpy(req, &action, sizeof(action));
+  memcpy(req + sizeof(action), &index, sizeof(index));
+  safe_write(write_loop(fd, req, sizeof(req)), "RequestCompanionSocket request", return -1);
 
   uint8_t res = 0;
   safe_read(read_uint8_t(fd, &res), "companion socket result", return -1);
@@ -295,8 +320,11 @@ int rezygiskd_get_module_dir(size_t index) {
   int fd = rezygiskd_connect(1);
   if (fd == -1) return -1;
 
-  safe_write(write_uint8_t(fd, (uint8_t)GetModuleDir), "GetModuleDir action", return -1);
-  safe_write(write_size_t(fd, index), "module index", return -1);
+  uint8_t action = (uint8_t)GetModuleDir;
+  uint8_t req[sizeof(action) + sizeof(index)];
+  memcpy(req, &action, sizeof(action));
+  memcpy(req + sizeof(action), &index, sizeof(index));
+  safe_write(write_loop(fd, req, sizeof(req)), "GetModuleDir request", return -1);
 
   int dirfd = read_fd(fd);
 
@@ -318,9 +346,14 @@ bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_
   int fd = rezygiskd_connect(1);
   if (fd == -1) return false;
 
-  safe_write(write_uint8_t(fd, (uint8_t)UpdateMountNamespace), "UpdateMountNamespace action", return false);
-  safe_write(write_uint32_t(fd, (uint32_t)getpid()), "pid", return false);
-  safe_write(write_uint8_t(fd, (uint8_t)nms_state), "mount namespace state", return false);
+  uint8_t action = (uint8_t)UpdateMountNamespace;
+  uint32_t pid = (uint32_t)getpid();
+  uint8_t state = (uint8_t)nms_state;
+  uint8_t req[sizeof(action) + sizeof(pid) + sizeof(state)];
+  memcpy(req, &action, sizeof(action));
+  memcpy(req + sizeof(action), &pid, sizeof(pid));
+  memcpy(req + sizeof(action) + sizeof(pid), &state, sizeof(state));
+  safe_write(write_loop(fd, req, sizeof(req)), "UpdateMountNamespace request", return false);
 
   uint32_t target_pid = 0;
   safe_read(read_uint32_t(fd, &target_pid), "target pid", return false);

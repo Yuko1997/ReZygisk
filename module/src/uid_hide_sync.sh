@@ -124,8 +124,6 @@ EOF
   emit_rule_group "$cur_c" "$cur_ts"
 }
 
-DEFAULT_TARGETS="org.frknkrc44.hma_oss com.tsng.hidemyapplist com.tsng.pzyhrx.hma org.lsposed.manager me.weishu.kernelsu com.rifsxd.ksunext com.sukisu.ultra com.resukisu.resukisu com.topjohnwu.magisk io.github.vvb2060.magisk me.bmax.apatch moe.shizuku.privileged.api com.luckyzyx.luckytool li.songe.gkd me.garfieldhan.holmes com.kowx712.supermanager"
-
 find_hma_conf() {
   for cand in \
     /data/user/0/org.frknkrc44.hma_oss/files/config.json \
@@ -139,32 +137,25 @@ find_hma_conf() {
   return 1
 }
 
-# Stage HMA-OSS scope callers against common hidden target packages plus any extraAppList
-# entries inside HMA config.json.
+# Stage HMA-OSS scope callers with wildcard target 0 (hide all other app UIDs; kernel
+# always excludes caller == target so self-visibility checks stay intact).
 stage_hma() {
   HMA_CONF=""
   find_hma_conf || return 1
 
-  TARGET_UIDS=""
-  for tp in $DEFAULT_TARGETS; do
-    tu=$(pkg_to_uid "$tp")
-    if [ -n "$tu" ] && [ "$tu" -ge 10000 ] 2>/dev/null; then
-      case ",$TARGET_UIDS," in
-        *",$tu,"*) ;;
-        *) TARGET_UIDS="${TARGET_UIDS:+$TARGET_UIDS,}$tu" ;;
-      esac
-    fi
-  done
-  [ -n "$TARGET_UIDS" ] || return 0
-
+  SEEN_CALLERS=""
   # Extract scope package names from HMA config.json (flat string match).
   CALLERS=$(sed -n 's/.*"scope":[[:space:]]*{\(.*\)}.*/\1/p' "$HMA_CONF" | tr ',' '\n' | sed -nE 's/^[[:space:]]*"([A-Za-z0-9_.]+)"[[:space:]]*:[[:space:]]*\{.*/\1/p')
   for cp in $CALLERS; do
     cu=$(pkg_to_uid "$cp")
     if [ -n "$cu" ] && [ "$cu" -ge 10000 ] 2>/dev/null; then
-      for tu in $(echo "$TARGET_UIDS" | tr ',' ' '); do
-        stage_cached_pair "$cu" "$tu"
-      done
+      case ",$SEEN_CALLERS," in
+        *",$cu,"*) ;;
+        *)
+          SEEN_CALLERS="${SEEN_CALLERS:+$SEEN_CALLERS,}$cu"
+          stage_cached_pair "$cu" "0"
+          ;;
+      esac
     fi
   done
   return 0

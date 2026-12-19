@@ -289,6 +289,9 @@ static bool rz_uid_should_hide(uid_t caller_uid, uid_t target_uid) {
     if (!READ_ONCE(rz_uid_hide_enabled) || !READ_ONCE(rz_uid_policy_synced))
         return false;
 
+    /* Never hide a caller's own UID from itself. */
+    if (target_uid == caller_uid) return false;
+
     /* Fast path: only filter ordinary app UIDs (10000..19999 per user). */
     if ((target_uid % RZ_USER_UID_STRIDE) < 10000u ||
         (target_uid % RZ_USER_UID_STRIDE) >= 20000u)
@@ -298,7 +301,8 @@ static bool rz_uid_should_hide(uid_t caller_uid, uid_t target_uid) {
 
     read_lock(&rz_uid_rules_lock);
     for (i = 0; i < rz_rules_count; i++) {
-        if (rz_rules[i].target_uid == target_uid &&
+        if ((rz_rules[i].target_uid == 0 ||
+             rz_rules[i].target_uid == target_uid) &&
             (rz_rules[i].caller_uid == 0 ||
              rz_rules[i].caller_uid == caller_uid)) {
             hit = true;
