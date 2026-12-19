@@ -30,8 +30,18 @@ fi
 "$PTRACE" kernel-cmd 4 enable=1 >/dev/null 2>&1 || exit 0
 "$PTRACE" kernel-cmd 4 clear >/dev/null 2>&1 || exit 0
 
-# Build package -> uid map once.
-PM_MAP=$(pm list packages -U 2>/dev/null)
+# Build package -> uid map once (wait briefly after boot until pm is ready).
+PM_MAP=""
+i=0
+while [ "$i" -lt 30 ]; do
+  PM_MAP=$(pm list packages -U 2>/dev/null)
+  if [ -n "$PM_MAP" ]; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+[ -n "$PM_MAP" ] || exit 0
 
 pkg_to_uid() {
   p="$1"

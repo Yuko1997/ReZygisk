@@ -3,6 +3,7 @@
 #include "misc.h"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "hook.h"
 #include "ptrace_clear.h"
@@ -33,7 +34,12 @@ int entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
     perform_ptrace_message_clear();
   }
 
-  if (!rezygiskd_zygote_injected()) {
+  bool notified = rezygiskd_zygote_injected();
+  for (int i = 0; !notified && i < 10; i++) {
+    usleep(20000);
+    notified = rezygiskd_zygote_injected();
+  }
+  if (!notified) {
     LOGE("ReZygiskd is not running; continuing without killing zygote");
 
     return 1;

@@ -264,6 +264,13 @@ module_param_named(hide_cacerts, rz_hide_cacerts, bool, 0600);
 MODULE_PARM_DESC(hide_cacerts,
                  "Unmount tmpfs overlays on system/conscrypt cacerts for target apps (default: false)");
 
+static bool rz_ioac_reset;
+module_param_named(ioac_reset, rz_ioac_reset, bool, 0600);
+MODULE_PARM_DESC(ioac_reset,
+                 "Reset task_io_accounting on target app setuid task_work (default: false)");
+
+static atomic64_t rz_ioac_resets = ATOMIC64_INIT(0);
+
 static bool rz_active;
 static bool rz_state_error;
 static bool rz_reboot_required;
@@ -2609,6 +2616,20 @@ static void rz_unmount_current_ns(bool allow_unshare) {
             rz_queue_pending_ns(ns);
         }
     }
+
+#ifdef CONFIG_TASK_XACCT
+    if (READ_ONCE(rz_ioac_reset) && current->sighand && current->signal) {
+        unsigned long flags;
+        struct task_struct *t;
+
+        spin_lock_irqsave(&current->sighand->siglock, flags);
+        memset(&current->signal->ioac, 0, sizeof(current->signal->ioac));
+        for_each_thread(current, t)
+            memset(&t->ioac, 0, sizeof(t->ioac));
+        spin_unlock_irqrestore(&current->sighand->siglock, flags);
+        atomic64_inc(&rz_ioac_resets);
+    }
+#endif
 }
 
 static void rz_umount_task_work(struct callback_head *work) {
@@ -3188,6 +3209,10 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
     }
     rz_sb_printf(sb, "hide_cacerts=%u\n",
                  READ_ONCE(rz_hide_cacerts) ? 1 : 0);
+    rz_sb_printf(sb, "ioac_reset=%u\n",
+                 READ_ONCE(rz_ioac_reset) ? 1 : 0);
+    rz_sb_printf(sb, "ioac_resets=%llu\n",
+                 atomic64_read(&rz_ioac_resets));
     rz_sb_printf(sb, "abi=%u\n", RZ_GUARD_ABI);
     return 0;
 }
@@ -3248,6 +3273,12 @@ int rz_mnt_guard_handle_cmd(char *cmd) {
     } else if (!strcmp(cmd, "hide_cacerts off") ||
                !strcmp(cmd, "hide_cacerts=0")) {
         WRITE_ONCE(rz_hide_cacerts, false);
+    } else if (!strcmp(cmd, "ioac_reset on") ||
+               !strcmp(cmd, "ioac_reset=1")) {
+        WRITE_ONCE(rz_ioac_reset, true);
+    } else if (!strcmp(cmd, "ioac_reset off") ||
+               !strcmp(cmd, "ioac_reset=0")) {
+        WRITE_ONCE(rz_ioac_reset, false);
     } else {
         return -EINVAL;
     }
