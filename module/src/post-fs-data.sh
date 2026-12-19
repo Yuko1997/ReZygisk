@@ -83,6 +83,7 @@ if [[ "$CPU_ABIS" == *"arm64-v8a"* ]]; then
       P_INJ=$(read_kconf inject 1)
       P_HIDE=$(read_kconf hide_module 1)
       P_CACERTS=$(read_kconf hide_cacerts 0)
+      P_UIDHIDE=$(read_kconf uid_hide 0)
       P_RM=""
       if [ -n "$KSU" ] || [ -x "/data/adb/ksu/bin/ksud" ]; then
         P_RM="root_manager=KSU"
@@ -91,7 +92,7 @@ if [[ "$CPU_ABIS" == *"arm64-v8a"* ]]; then
       elif command -v magisk >/dev/null 2>&1; then
         P_RM="root_manager=magisk"
       fi
-      insmod "$KO_PATH" "lifecycle=$P_LIFE" "mnt_guard=$P_MNT" "fd_hide=$P_FD" "inject=$P_INJ" "hide_module=$P_HIDE" "hide_cacerts=$P_CACERTS" $P_RM || true
+      insmod "$KO_PATH" "lifecycle=$P_LIFE" "mnt_guard=$P_MNT" "fd_hide=$P_FD" "inject=$P_INJ" "hide_module=$P_HIDE" "hide_cacerts=$P_CACERTS" "uid_hide=$P_UIDHIDE" $P_RM || true
     fi
   fi
 fi

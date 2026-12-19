@@ -80,6 +80,9 @@ static int rz_ctl_dispatch_status(uint32_t target, struct rz_ctl_req *req) {
     case RZ_CTL_TARGET_INJECT:
         ret = rz_inject_format_status(&sb);
         break;
+    case RZ_CTL_TARGET_UID_HIDE:
+        ret = rz_uid_hide_format_status(&sb);
+        break;
     default:
         ret = -EINVAL;
         break;
@@ -123,6 +126,8 @@ static int rz_ctl_dispatch_cmd(uint32_t target, struct rz_ctl_req *req) {
         return rz_fd_hide_handle_cmd(cmd);
     case RZ_CTL_TARGET_INJECT:
         return rz_inject_handle_cmd(cmd);
+    case RZ_CTL_TARGET_UID_HIDE:
+        return rz_uid_hide_handle_cmd(cmd);
     default:
         return -EINVAL;
     }

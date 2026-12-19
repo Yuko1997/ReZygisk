@@ -99,4 +99,24 @@ export async function load() {
       }
     })
   }
+
+  const rz_uid_hide_switch = document.getElementById('rz_uid_hide_switch')
+  if (rz_uid_hide_switch) {
+    try {
+      const res = await exec(`grep -E '^uid_hide=' '${KERNEL_CONF_PATH}' | head -n 1 | cut -d= -f2 | tr -d ' \\t\\r\\n'`)
+      rz_uid_hide_switch.checked = res && res.errno === 0 && res.stdout.trim() === '1'
+    } catch {
+      rz_uid_hide_switch.checked = false
+    }
+
+    utils.addListener(rz_uid_hide_switch, 'click', async () => {
+      const enabled = rz_uid_hide_switch.checked ? '1' : '0'
+      const cmd = `if [ -f '${KERNEL_CONF_PATH}' ]; then if grep -q '^uid_hide=' '${KERNEL_CONF_PATH}'; then sed -i 's/^uid_hide=.*/uid_hide=${enabled}/' '${KERNEL_CONF_PATH}'; else printf '\\nuid_hide=${enabled}\\n' >> '${KERNEL_CONF_PATH}'; fi; else printf 'uid_hide=${enabled}\\n' > '${KERNEL_CONF_PATH}'; fi; '${PTRACE_BIN_PATH}' kernel-cmd 4 enable=${enabled} >/dev/null 2>&1 || true; if [ '${enabled}' = '1' ] && [ -f /data/adb/modules/rezygisk/uid_hide_sync.sh ]; then sh /data/adb/modules/rezygisk/uid_hide_sync.sh >/dev/null 2>&1 || true; fi`
+      try {
+        await exec(cmd)
+      } catch {
+        /* ignore runtime apply errors on non-root / dev environments */
+      }
+    })
+  }
 }

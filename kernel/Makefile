@@ -2,7 +2,8 @@ obj-m := rezygisk_kernel.o
 
 rezygisk_kernel-y := rz_kernel_main.o rz_compat.o rz_ctl.o \
                      rz_module_hide.o rz_lifecycle.o \
-                     rz_mnt_guard.o rz_inject.o rz_fd_hide.o
+                     rz_mnt_guard.o rz_inject.o rz_fd_hide.o \
+                     rz_uid_hide.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(CURDIR)

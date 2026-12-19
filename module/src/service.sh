@@ -35,4 +35,14 @@ if [ "$(which magisk)" ]; then
   done
 fi
 
+if [ -x "$MODDIR/uid_hide_sync.sh" ]; then
+  (
+    while [ "$(getprop sys.boot_completed)" != "1" ]; do
+      sleep 2
+    done
+    sleep 2
+    sh "$MODDIR/uid_hide_sync.sh" >/dev/null 2>&1 || true
+  ) &
+fi
+
 exit 0

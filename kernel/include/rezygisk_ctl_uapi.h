@@ -46,12 +46,14 @@ enum rz_ctl_target {
     RZ_CTL_TARGET_MNT_GUARD = 1,
     RZ_CTL_TARGET_FD_HIDE   = 2,
     RZ_CTL_TARGET_INJECT    = 3,
+    RZ_CTL_TARGET_UID_HIDE  = 4,
 };
 
 #define RZ_CTL_CAP_LIFECYCLE (1u << 0)
 #define RZ_CTL_CAP_MNT_GUARD (1u << 1)
 #define RZ_CTL_CAP_FD_HIDE   (1u << 2)
 #define RZ_CTL_CAP_INJECT    (1u << 3)
+#define RZ_CTL_CAP_UID_HIDE  (1u << 4)
 
 #define RZ_INJECT_MODE_CSOLOADER 0
 #define RZ_INJECT_MODE_DLOPEN    1

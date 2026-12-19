@@ -12,6 +12,7 @@ extern bool rz_lifecycle_enabled;
 extern bool rz_mnt_guard_enabled;
 extern bool rz_fd_hide_enabled;
 extern bool rz_inject_enabled;
+extern bool rz_uid_hide_enabled;
 extern bool rz_hide_module_enabled;
 extern bool rz_module_hidden;
 
@@ -124,6 +125,11 @@ int rz_inject_format_status(struct rz_strbuf *sb);
 int rz_inject_arm(struct rz_inject_req *req);
 int rz_inject_p2_read(const struct rz_p2_read_req *req);
 int rz_inject_unmap(const struct rz_inject_unmap_req *req);
+
+int rz_uid_hide_init(void);
+void rz_uid_hide_exit(void);
+int rz_uid_hide_format_status(struct rz_strbuf *sb);
+int rz_uid_hide_handle_cmd(char *cmd);
 
 int rz_module_hide_prepare(void);
 void rz_module_hide_exit(void);

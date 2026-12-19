@@ -138,6 +138,7 @@ int main(int argc, char **argv) {
       { RZ_CTL_TARGET_MNT_GUARD, "mnt_guard" },
       { RZ_CTL_TARGET_FD_HIDE,   "fd_hide" },
       { RZ_CTL_TARGET_INJECT,    "inject" },
+      { RZ_CTL_TARGET_UID_HIDE,  "uid_hide" },
     };
     char buf[4096];
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {

@@ -18,6 +18,7 @@ static bool rz_lifecycle_active;
 static bool rz_mnt_guard_active;
 static bool rz_fd_hide_active;
 static bool rz_inject_active;
+static bool rz_uid_hide_active;
 bool rz_hide_module_enabled;
 
 static rz_kallsyms_fn rz_kallsyms_fn_ptr;
@@ -36,6 +37,7 @@ u32 rz_feature_caps(void) {
     if (READ_ONCE(rz_mnt_guard_active)) caps |= RZ_CTL_CAP_MNT_GUARD;
     if (READ_ONCE(rz_fd_hide_active)) caps |= RZ_CTL_CAP_FD_HIDE;
     if (READ_ONCE(rz_inject_active)) caps |= RZ_CTL_CAP_INJECT;
+    if (READ_ONCE(rz_uid_hide_active)) caps |= RZ_CTL_CAP_UID_HIDE;
     return caps;
 }
 
@@ -129,6 +131,14 @@ static int __init rz_kernel_init(void) {
         rz_pr_info("rezygisk_kernel: inject disabled\n");
     }
 
+    ret = rz_uid_hide_init();
+    if (ret) {
+        rz_pr_warn("rezygisk_kernel: uid_hide unavailable: %d\n", ret);
+    } else {
+        rz_uid_hide_active = true;
+        if (READ_ONCE(rz_uid_hide_enabled)) any = true;
+    }
+
     if (!any) {
         rz_pr_err("rezygisk_kernel: no features enabled "
                   "(lifecycle=%u mnt_guard=%u fd_hide=%u inject=%u)\n",
@@ -162,9 +172,11 @@ err_rollback:
     rz_ctl_exit();
     if (rz_lifecycle_active) rz_lifecycle_exit();
     if (rz_inject_active) rz_inject_exit();
+    if (rz_uid_hide_active) rz_uid_hide_exit();
     if (rz_fd_hide_active) rz_fd_hide_exit();
     rz_mnt_guard_exit();
 
+    rz_uid_hide_active = false;
     rz_inject_active = false;
     rz_fd_hide_active = false;
     rz_mnt_guard_active = false;
@@ -177,9 +189,11 @@ static void __exit rz_kernel_exit(void) {
     rz_ctl_exit();
     if (rz_lifecycle_active) rz_lifecycle_exit();
     if (rz_inject_active) rz_inject_exit();
+    if (rz_uid_hide_active) rz_uid_hide_exit();
     if (rz_fd_hide_active) rz_fd_hide_exit();
     rz_mnt_guard_exit();
 
+    rz_uid_hide_active = false;
     rz_inject_active = false;
     rz_fd_hide_active = false;
     rz_mnt_guard_active = false;

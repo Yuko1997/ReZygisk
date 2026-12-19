@@ -80,6 +80,10 @@
         "title": "Hide CA cert overlay mounts",
         "description": "Unmount tmpfs overlays on /apex/com.android.conscrypt/cacerts and /system/etc/security/cacerts for target apps (requires kernel module)."
       },
+      "uidHide": {
+        "title": "Hide app UID visibility",
+        "description": "Filter getpriority/ioprio queries for hidden app UIDs via sys_call_table using same-bucket fake UIDs (requires kernel module)."
+      },
       "moduleDevelopers": "Module Developer(s)",
       "WebUIDevelopers": "WebUI Developer(s)",
       "orginalDevelopers": "Original Module Developer(s)",
