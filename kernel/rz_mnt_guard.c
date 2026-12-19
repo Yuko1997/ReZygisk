@@ -12,6 +12,7 @@
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/cpumask.h>
+#include <linux/cgroup.h>
 #include <linux/cred.h>
 #include <linux/dcache.h>
 #include <linux/delay.h>
@@ -19,7 +20,9 @@
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/hashtable.h>
+#include <linux/idr.h>
 #include <linux/init.h>
+#include <linux/ipc_namespace.h>
 #include <linux/jiffies.h>
 #include <linux/kallsyms.h>
 #include <linux/kernel.h>
@@ -33,6 +36,7 @@
 #include <linux/mutex.h>
 #include <linux/nsproxy.h>
 #include <linux/path.h>
+#include <linux/pid_namespace.h>
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
@@ -40,17 +44,22 @@
 #include <linux/sched.h>
 #include <linux/sched/task.h>
 #include <linux/security.h>
+#include <linux/seq_file.h>
 #include <linux/seqlock.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/stop_machine.h>
 #include <linux/string.h>
 #include <linux/task_work.h>
+#include <linux/time_namespace.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
 #include <linux/user_namespace.h>
+#include <linux/utsname.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
+#include <net/net_namespace.h>
 #include <asm/barrier.h>
 #include <uapi/linux/mount.h>
 
@@ -108,6 +117,18 @@ typedef int (*rz_task_work_add_fn)(struct task_struct *task,
                                    enum task_work_notify_mode mode);
 typedef int (*rz_ksys_unshare_fn)(unsigned long unshare_flags);
 typedef void (*rz_sync_rcu_tasks_fn)(void);
+typedef struct nsproxy *(*rz_create_new_namespaces_fn)(
+    unsigned long flags, struct task_struct *tsk,
+    struct user_namespace *user_ns, struct fs_struct *new_fs);
+typedef void (*rz_switch_task_namespaces_fn)(struct task_struct *tsk,
+                                             struct nsproxy *new);
+typedef void (*rz_free_nsproxy_fn)(struct nsproxy *ns);
+typedef void (*rz_set_fs_path_fn)(struct fs_struct *fs,
+                                  const struct path *path);
+typedef void (*rz_path_put_fn)(const struct path *path);
+typedef int (*rz_mnt_alloc_group_id_fn)(struct mount *mnt);
+typedef int (*rz_invent_group_ids_fn)(struct mount *mnt, bool recurse);
+typedef struct vfsmount *(*rz_mntget_fn)(struct vfsmount *mnt);
 
 struct rz_guard_syms {
     rz_change_prop_fn change_mnt_propagation;
@@ -130,6 +151,17 @@ struct rz_guard_syms {
     rz_ksys_unshare_fn ksys_unshare;
     rz_sync_rcu_tasks_fn synchronize_rcu_tasks;
     struct nsproxy *init_nsproxy;
+    rz_create_new_namespaces_fn create_new_namespaces;
+    struct kmem_cache **nsproxy_cachep_ptr;
+    rz_switch_task_namespaces_fn switch_task_namespaces;
+    rz_free_nsproxy_fn free_nsproxy;
+    rz_set_fs_path_fn set_fs_root;
+    rz_set_fs_path_fn set_fs_pwd;
+    rz_path_put_fn path_put;
+    rz_mnt_alloc_group_id_fn mnt_alloc_group_id;
+    rz_invent_group_ids_fn invent_group_ids;
+    struct ida *mnt_group_ida;
+    rz_mntget_fn mntget;
 };
 
 struct rz_inline_hook {
@@ -222,6 +254,11 @@ module_param_named(guard_stats, rz_guard_stats, bool, 0600);
 MODULE_PARM_DESC(guard_stats,
                  "Collect latency and scan counters for copy_mnt_ns (default: false)");
 
+static bool rz_mountinfo_remap = true;
+module_param_named(mountinfo_remap, rz_mountinfo_remap, bool, 0600);
+MODULE_PARM_DESC(mountinfo_remap,
+                 "Remap mountinfo peer group IDs contiguously for target apps (default: true)");
+
 static bool rz_active;
 static bool rz_state_error;
 static bool rz_reboot_required;
@@ -238,6 +275,34 @@ static atomic64_t rz_namespaces = ATOMIC64_INIT(0);
 static atomic64_t rz_guarded_namespaces = ATOMIC64_INIT(0);
 static atomic64_t rz_scanned_mounts = ATOMIC64_INIT(0);
 static atomic64_t rz_candidate_mounts = ATOMIC64_INIT(0);
+
+static DEFINE_MUTEX(rz_native_ns_lock);
+static struct mnt_namespace *rz_native_mnt_ns;
+static struct mount *rz_native_root_mnt;
+static struct nsproxy *rz_native_nsproxy;
+static bool rz_native_ns_attempted;
+static unsigned int rz_native_ns_failures_streak;
+#define RZ_NATIVE_NS_MAX_RETRIES 3
+static int rz_native_root_group_id;
+
+static atomic64_t rz_native_ns_created = ATOMIC64_INIT(0);
+static atomic64_t rz_native_ns_switched = ATOMIC64_INIT(0);
+static atomic64_t rz_native_ns_switch_fallbacks = ATOMIC64_INIT(0);
+static atomic64_t rz_native_ns_create_failures = ATOMIC64_INIT(0);
+static atomic64_t rz_native_ns_fs_failures = ATOMIC64_INIT(0);
+static atomic64_t rz_native_ns_ids_min = ATOMIC64_INIT(0);
+static atomic64_t rz_native_ns_ids_max = ATOMIC64_INIT(0);
+
+struct rz_show_mountinfo_inst {
+    struct seq_file *m;
+    size_t start_pos;
+    int gap_id;
+    bool skip;
+};
+
+static atomic64_t rz_mountinfo_remap_calls = ATOMIC64_INIT(0);
+static atomic64_t rz_mountinfo_remap_rewrites = ATOMIC64_INIT(0);
+static bool rz_mountinfo_probes_active;
 static atomic64_t rz_skipped_no_candidates = ATOMIC64_INIT(0);
 static atomic64_t rz_guard_ns = ATOMIC64_INIT(0);
 static atomic64_t rz_guard_ns_total_us = ATOMIC64_INIT(0);
@@ -355,8 +420,7 @@ static const char *rz_profile_mode(void) {
 static bool rz_is_unmount_available(void) {
     if (rz_unmount_mode == RZ_UMOUNT_COPY_MNT_NS) return true;
     if (rz_unmount_mode == RZ_UMOUNT_SETUID_TW)
-        return (rz_setuid_inline_active || rz_setuid_kprobe_active) &&
-               READ_ONCE(rz_policy_synced);
+        return rz_setuid_inline_active && READ_ONCE(rz_policy_synced);
     return false;
 }
 
@@ -551,6 +615,68 @@ static void __nocfi rz_call_synchronize_rcu_tasks(void) {
         rz_syms.synchronize_rcu_tasks();
     else
         synchronize_rcu();
+}
+
+static struct nsproxy *__nocfi rz_call_create_new_namespaces(
+    unsigned long flags, struct task_struct *tsk,
+    struct user_namespace *user_ns, struct fs_struct *new_fs) {
+    return rz_syms.create_new_namespaces(flags, tsk, user_ns, new_fs);
+}
+
+static void __nocfi rz_call_switch_task_namespaces(struct task_struct *tsk,
+                                                   struct nsproxy *new_nsp) {
+    rz_syms.switch_task_namespaces(tsk, new_nsp);
+}
+
+static void __nocfi rz_call_free_nsproxy(struct nsproxy *nsp) {
+    rz_syms.free_nsproxy(nsp);
+}
+
+static void __nocfi rz_call_set_fs_root(struct fs_struct *fs,
+                                        const struct path *path) {
+    rz_syms.set_fs_root(fs, path);
+}
+
+static void __nocfi rz_call_set_fs_pwd(struct fs_struct *fs,
+                                       const struct path *path) {
+    rz_syms.set_fs_pwd(fs, path);
+}
+
+static void __nocfi rz_call_path_put(const struct path *path) {
+    rz_syms.path_put(path);
+}
+
+static int __nocfi rz_call_mnt_alloc_group_id(struct mount *mnt) {
+    return rz_syms.mnt_alloc_group_id(mnt);
+}
+
+static int __nocfi rz_call_invent_group_ids(struct mount *mnt, bool recurse) {
+    return rz_syms.invent_group_ids(mnt, recurse);
+}
+
+static struct vfsmount *__nocfi rz_call_mntget(struct vfsmount *mnt) {
+    return rz_syms.mntget(mnt);
+}
+
+static void rz_put_nsproxy(struct nsproxy *nsp) {
+    if (!nsp) return;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+    if (refcount_dec_and_test(&nsp->count))
+        rz_call_free_nsproxy(nsp);
+#else
+    if (atomic_dec_and_test(&nsp->count))
+        rz_call_free_nsproxy(nsp);
+#endif
+}
+
+static bool rz_native_ns_supported(void) {
+    return rz_syms.switch_task_namespaces && rz_syms.free_nsproxy &&
+           rz_syms.set_fs_root && rz_syms.set_fs_pwd && rz_syms.path_put &&
+           rz_syms.mntget &&
+           rz_syms.umount_tree && rz_syms.namespace_unlock &&
+           (rz_syms.create_new_namespaces || rz_syms.nsproxy_cachep_ptr) &&
+           (rz_syms.mnt_alloc_group_id || rz_syms.invent_group_ids ||
+            rz_syms.mnt_group_ida);
 }
 
 static noinline struct mnt_namespace *__nocfi rz_call_orig_copy_mnt_ns(
@@ -1165,6 +1291,27 @@ static bool rz_is_stacked_root_mount(struct mount *root, struct mount *target) {
     return false;
 }
 
+static struct mount *rz_top_stacked_root(struct mount *root) {
+    struct mount *cur = root;
+    unsigned int depth = 0;
+
+    while (cur && depth < 16) {
+        struct mount *child;
+        struct mount *next = NULL;
+
+        list_for_each_entry(child, &cur->mnt_mounts, mnt_child) {
+            if (child->mnt_mountpoint == cur->mnt.mnt_root) {
+                next = child;
+                break;
+            }
+        }
+        if (!next) break;
+        cur = next;
+        depth++;
+    }
+    return cur;
+}
+
 static bool rz_root_chain_is_shared(struct mount *root) {
     struct mount *cur = root;
     unsigned int depth = 0;
@@ -1409,7 +1556,8 @@ static unsigned int rz_privatize_and_filter(struct mnt_namespace *ns,
                                             unsigned int count,
                                             bool privatize,
                                             bool privatize_candidates,
-                                            bool *root_shared) {
+                                            bool *root_shared,
+                                            bool *had_transient_skip) {
     struct mount *root = ns->root;
     struct mount *mnt;
     unsigned int written = 0;
@@ -1417,6 +1565,7 @@ static unsigned int rz_privatize_and_filter(struct mnt_namespace *ns,
     unsigned int i;
 
     *root_shared = false;
+    if (had_transient_skip) *had_transient_skip = false;
     if (!root) return 0;
 
     write_seqlock(rz_syms.mount_lock);
@@ -1443,6 +1592,7 @@ static unsigned int rz_privatize_and_filter(struct mnt_namespace *ns,
             continue;
         if (rz_subtree_has_locked(mnt)) {
             atomic64_inc(&rz_unmount_locked_skips);
+            if (had_transient_skip) *had_transient_skip = true;
             continue;
         }
         if ((privatize || privatize_candidates) &&
@@ -1451,6 +1601,7 @@ static unsigned int rz_privatize_and_filter(struct mnt_namespace *ns,
         }
         if ((mnt->mnt.mnt_flags & MNT_SHARED) || mnt->mnt_master) {
             atomic64_inc(&rz_unmount_shared_skips);
+            if (had_transient_skip) *had_transient_skip = true;
             continue;
         }
         candidates[written++] = mnt;
@@ -1496,7 +1647,7 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
         atomic64_inc(&rz_guarded_namespaces);
         if (do_privatize)
             rz_privatize_and_filter(ns, NULL, 0, true, false,
-                                    &ignored_root_shared);
+                                    &ignored_root_shared, NULL);
         *normalized = true;
         if (start_ns)
             rz_note_guard_ns((u32)div_u64(ktime_get_ns() - start_ns,
@@ -1536,50 +1687,55 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
                 atomic64_inc(&rz_skipped_no_candidates);
                 if (do_privatize)
                     rz_privatize_and_filter(ns, NULL, 0, true, false,
-                                            &ignored_root_shared);
+                                            &ignored_root_shared, NULL);
             }
             completed = true;
             break;
         }
 
-        count = rz_privatize_and_filter(ns, candidates, count,
-                                        do_privatize && pass == 0,
-                                        !do_privatize, &root_shared);
-        if (!count) {
-            completed = true;
-            break;
-        }
+        {
+            bool transient_skip = false;
 
-        if (READ_ONCE(rz_require_private_root) && root_shared) {
-            atomic64_add(count, &rz_unmount_root_skips);
-            if (deterministic_skip) *deterministic_skip = true;
-            break;
-        }
+            count = rz_privatize_and_filter(ns, candidates, count,
+                                            do_privatize && pass == 0,
+                                            !do_privatize, &root_shared,
+                                            &transient_skip);
+            if (!count) {
+                if (!transient_skip) completed = true;
+                break;
+            }
 
-        rz_sort_candidates(candidates, count);
-        before_mounts = ns->mounts;
-        write_seqlock(rz_syms.mount_lock);
-        for (i = 0; i < count; i++) {
-            struct mount *m = candidates[i];
+            if (READ_ONCE(rz_require_private_root) && root_shared) {
+                atomic64_add(count, &rz_unmount_root_skips);
+                if (deterministic_skip) *deterministic_skip = true;
+                break;
+            }
 
-            if (!m || m->mnt_ns != ns || (m->mnt.mnt_flags & MNT_UMOUNT))
-                continue;
-            rz_call_umount_tree(m, 0);
-        }
-        write_sequnlock(rz_syms.mount_lock);
-        after_mounts = ns->mounts;
+            rz_sort_candidates(candidates, count);
+            before_mounts = ns->mounts;
+            write_seqlock(rz_syms.mount_lock);
+            for (i = 0; i < count; i++) {
+                struct mount *m = candidates[i];
 
-        rz_call_namespace_unlock();
-        if (before_mounts > after_mounts) {
-            atomic64_add(before_mounts - after_mounts, &rz_mounts_removed);
-            any_removed = true;
-        }
-        atomic64_inc(&rz_unmount_passes);
+                if (!m || m->mnt_ns != ns || (m->mnt.mnt_flags & MNT_UMOUNT))
+                    continue;
+                rz_call_umount_tree(m, 0);
+            }
+            write_sequnlock(rz_syms.mount_lock);
+            after_mounts = ns->mounts;
 
-        down_write(rz_syms.namespace_sem);
-        if (!truncated) {
-            completed = true;
-            break;
+            rz_call_namespace_unlock();
+            if (before_mounts > after_mounts) {
+                atomic64_add(before_mounts - after_mounts, &rz_mounts_removed);
+                any_removed = true;
+            }
+            atomic64_inc(&rz_unmount_passes);
+
+            down_write(rz_syms.namespace_sem);
+            if (!truncated) {
+                if (!transient_skip) completed = true;
+                break;
+            }
         }
     }
 
@@ -1688,16 +1844,23 @@ static void rz_normalize_mnt_ns(struct mnt_namespace *ns) {
         return;
     }
 
-    down_write(rz_syms.namespace_sem);
-    ret = rz_apply_guard_locked(ns, path_buf, &normalized, NULL, true,
-                                do_unmount, NULL);
-    up_write(rz_syms.namespace_sem);
+    {
+        bool deterministic_skip = false;
 
-    kfree(path_buf);
-    if (ret) {
-        atomic64_inc(&rz_normalize_failures);
-        if (do_unmount) atomic64_inc(&rz_unmount_failures);
-        rz_record_error(ret);
+        down_write(rz_syms.namespace_sem);
+        ret = rz_apply_guard_locked(ns, path_buf, &normalized,
+                                    &deterministic_skip, true, do_unmount,
+                                    NULL);
+        up_write(rz_syms.namespace_sem);
+
+        kfree(path_buf);
+        if (ret) {
+            atomic64_inc(&rz_normalize_failures);
+            if (do_unmount) atomic64_inc(&rz_unmount_failures);
+            rz_record_error(ret);
+        } else if (!normalized && !deterministic_skip) {
+            rz_queue_pending_ns(ns);
+        }
     }
 }
 
@@ -1725,7 +1888,7 @@ static void rz_pending_work_fn(struct work_struct *work) {
     unsigned long now = jiffies;
     unsigned long next_delay = 0;
     bool has_remaining = false;
-    bool do_unmount = (rz_unmount_mode == RZ_UMOUNT_COPY_MNT_NS);
+    bool do_unmount = (rz_unmount_mode != RZ_UMOUNT_NONE);
     unsigned long flags;
 
     (void)work;
@@ -1845,12 +2008,280 @@ static bool rz_should_skip_system_daemon(void) {
            !strcmp(current->comm, "zygote");
 }
 
+static bool rz_cmdline_is_zygote(void) {
+    struct mm_struct *mm = current->mm;
+    unsigned long arg_start, arg_end, len, i;
+    char buf[128];
+
+    if (!mm) return false;
+
+    arg_start = READ_ONCE(mm->arg_start);
+    arg_end = READ_ONCE(mm->arg_end);
+    if (!arg_start || arg_end <= arg_start) return false;
+
+    len = min_t(unsigned long, arg_end - arg_start, sizeof(buf) - 1);
+    if (copy_from_user(buf, (const void __user *)arg_start, len))
+        return false;
+    buf[len] = '\0';
+
+    if (!strcmp(buf, "zygote64") || !strcmp(buf, "zygote"))
+        return true;
+
+    if (!strcmp(buf, "/system/bin/app_process64") ||
+        !strcmp(buf, "/system/bin/app_process32") ||
+        !strcmp(buf, "/system/bin/app_process")) {
+        for (i = 0; i + 8 < len; i++) {
+            if (buf[i] == '\0' && !strcmp(&buf[i + 1], "--zygote"))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool rz_is_init_zygote(void) {
+    struct task_struct *parent;
+    bool parent_is_init = false;
+
+    if (strcmp(current->comm, "zygote64") && strcmp(current->comm, "zygote") &&
+        strcmp(current->comm, "main") &&
+        strcmp(current->comm, "app_process64") &&
+        strcmp(current->comm, "app_process32"))
+        return false;
+
+    rcu_read_lock();
+    parent = rcu_dereference(current->real_parent);
+    if (parent && parent->tgid == 1) parent_is_init = true;
+    rcu_read_unlock();
+
+    if (!parent_is_init) return false;
+
+    if (!strcmp(current->comm, "zygote64") || !strcmp(current->comm, "zygote"))
+        return true;
+
+    return rz_cmdline_is_zygote();
+}
+
+static int rz_alloc_root_group_id(struct mount *root) {
+    int id;
+
+    if (root->mnt_group_id) return 0;
+    if (rz_syms.mnt_alloc_group_id)
+        return rz_call_mnt_alloc_group_id(root);
+    if (rz_syms.invent_group_ids)
+        return rz_call_invent_group_ids(root, false);
+    if (rz_syms.mnt_group_ida) {
+        id = ida_alloc_min(rz_syms.mnt_group_ida, 1, GFP_KERNEL);
+        if (id < 0) return id;
+        root->mnt_group_id = id;
+        return 0;
+    }
+    return -EOPNOTSUPP;
+}
+
+static struct nsproxy *rz_create_template_nsproxy(
+    struct mnt_namespace *clean_ns, struct user_namespace *user_ns) {
+    struct nsproxy *nsp;
+
+    if (rz_syms.create_new_namespaces) {
+        nsp = rz_call_create_new_namespaces(0, current, user_ns, current->fs);
+        if (!IS_ERR_OR_NULL(nsp)) {
+            if (nsp->mnt_ns) rz_call_put_mnt_ns(nsp->mnt_ns);
+            get_mnt_ns(clean_ns);
+            nsp->mnt_ns = clean_ns;
+            return nsp;
+        }
+    }
+
+    if (rz_syms.nsproxy_cachep_ptr && *rz_syms.nsproxy_cachep_ptr &&
+        current->nsproxy) {
+        struct nsproxy *cur = current->nsproxy;
+
+        nsp = kmem_cache_alloc(*rz_syms.nsproxy_cachep_ptr, GFP_KERNEL);
+        if (!nsp) return ERR_PTR(-ENOMEM);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+        refcount_set(&nsp->count, 1);
+#else
+        atomic_set(&nsp->count, 1);
+#endif
+        nsp->uts_ns = cur->uts_ns;
+        if (nsp->uts_ns) get_uts_ns(nsp->uts_ns);
+        nsp->ipc_ns = cur->ipc_ns;
+        if (nsp->ipc_ns) get_ipc_ns(nsp->ipc_ns);
+        get_mnt_ns(clean_ns);
+        nsp->mnt_ns = clean_ns;
+        nsp->pid_ns_for_children = cur->pid_ns_for_children;
+        if (nsp->pid_ns_for_children) get_pid_ns(nsp->pid_ns_for_children);
+        nsp->net_ns = cur->net_ns;
+        if (nsp->net_ns) get_net(nsp->net_ns);
+        nsp->time_ns = cur->time_ns;
+        if (nsp->time_ns) get_time_ns(nsp->time_ns);
+        nsp->time_ns_for_children = cur->time_ns_for_children;
+        if (nsp->time_ns_for_children) get_time_ns(nsp->time_ns_for_children);
+        nsp->cgroup_ns = cur->cgroup_ns;
+        if (nsp->cgroup_ns) get_cgroup_ns(nsp->cgroup_ns);
+        return nsp;
+    }
+
+    return ERR_PTR(-EOPNOTSUPP);
+}
+
+static void rz_maybe_create_native_ns(struct mnt_namespace *src_ns,
+                                      struct user_namespace *user_ns) {
+    struct mnt_namespace *filtered_ns = NULL;
+    struct mnt_namespace *clean_ns = NULL;
+    struct mount *top_root = NULL;
+    struct nsproxy *tpl_nsp = NULL;
+    struct mount *mnt;
+    bool normalized = false;
+    bool ignored_root_shared = false;
+    u64 min_id = U64_MAX;
+    u64 max_id = 0;
+    int ret;
+
+    if (!src_ns || !src_ns->root) return;
+
+    mutex_lock(&rz_native_ns_lock);
+    if (rz_native_ns_attempted) {
+        mutex_unlock(&rz_native_ns_lock);
+        return;
+    }
+    rz_native_ns_attempted = true;
+
+    filtered_ns = rz_call_orig_copy_mnt_ns(CLONE_NEWNS, src_ns, user_ns, NULL);
+    if (IS_ERR_OR_NULL(filtered_ns)) {
+        ret = IS_ERR(filtered_ns) ? (int)PTR_ERR(filtered_ns) : -ENOMEM;
+        filtered_ns = NULL;
+        goto fail;
+    }
+
+    down_write(rz_syms.namespace_sem);
+    ret = rz_apply_guard_locked(filtered_ns, NULL, &normalized, NULL, true,
+                                true, NULL);
+    up_write(rz_syms.namespace_sem);
+    if (ret || !normalized) {
+        if (!ret) ret = -EFAULT;
+        goto fail;
+    }
+
+    clean_ns = rz_call_orig_copy_mnt_ns(CLONE_NEWNS, filtered_ns, user_ns, NULL);
+    rz_call_put_mnt_ns(filtered_ns);
+    filtered_ns = NULL;
+    if (IS_ERR_OR_NULL(clean_ns)) {
+        ret = IS_ERR(clean_ns) ? (int)PTR_ERR(clean_ns) : -ENOMEM;
+        clean_ns = NULL;
+        goto fail;
+    }
+
+    down_write(rz_syms.namespace_sem);
+    rz_privatize_and_filter(clean_ns, NULL, 0, true, false,
+                            &ignored_root_shared, NULL);
+    top_root = rz_top_stacked_root(clean_ns->root);
+    if (!top_root || !top_root->mnt.mnt_root) {
+        up_write(rz_syms.namespace_sem);
+        ret = -ENOENT;
+        goto fail;
+    }
+
+    {
+        struct mount *chain[16];
+        unsigned int chain_len = 0;
+        unsigned int i;
+        struct mount *cur = clean_ns->root;
+
+        while (cur && chain_len < ARRAY_SIZE(chain)) {
+            struct mount *child;
+            struct mount *next = NULL;
+
+            chain[chain_len++] = cur;
+            list_for_each_entry(child, &cur->mnt_mounts, mnt_child) {
+                if (child->mnt_mountpoint == cur->mnt.mnt_root) {
+                    next = child;
+                    break;
+                }
+            }
+            cur = next;
+        }
+
+        write_seqlock(rz_syms.mount_lock);
+        for (i = 0; i < chain_len; i++) {
+            if ((chain[i]->mnt.mnt_flags & MNT_SHARED) ||
+                chain[i]->mnt_master)
+                rz_call_change_mnt_propagation(chain[i], MS_PRIVATE);
+        }
+        write_sequnlock(rz_syms.mount_lock);
+
+        ret = rz_alloc_root_group_id(top_root);
+        if (ret) {
+            up_write(rz_syms.namespace_sem);
+            goto fail;
+        }
+
+        write_seqlock(rz_syms.mount_lock);
+        rz_call_change_mnt_propagation(top_root, MS_SHARED);
+        write_sequnlock(rz_syms.mount_lock);
+        WRITE_ONCE(rz_native_root_group_id, top_root->mnt_group_id);
+    }
+
+    list_for_each_entry(mnt, &clean_ns->list, mnt_list) {
+        u64 id = (u64)mnt->mnt_id;
+
+        if (mnt == clean_ns->root && top_root != clean_ns->root) continue;
+        if (id < min_id) min_id = id;
+        if (id > max_id) max_id = id;
+    }
+    up_write(rz_syms.namespace_sem);
+
+    tpl_nsp = rz_create_template_nsproxy(clean_ns, user_ns);
+    if (IS_ERR_OR_NULL(tpl_nsp)) {
+        ret = IS_ERR(tpl_nsp) ? (int)PTR_ERR(tpl_nsp) : -ENOMEM;
+        tpl_nsp = NULL;
+        goto fail;
+    }
+
+    WRITE_ONCE(rz_native_root_mnt, top_root);
+    WRITE_ONCE(rz_native_mnt_ns, clean_ns);
+    WRITE_ONCE(rz_native_nsproxy, tpl_nsp);
+    if (min_id <= max_id) {
+        atomic64_set(&rz_native_ns_ids_min, (s64)min_id);
+        atomic64_set(&rz_native_ns_ids_max, (s64)max_id);
+    }
+    atomic64_inc(&rz_native_ns_created);
+    rz_native_ns_failures_streak = 0;
+    mutex_unlock(&rz_native_ns_lock);
+
+    rz_pr_info("rezygisk_mnt_guard: created clean native ns (ids=%llu..%llu, "
+               "comm=%s)\n",
+               min_id <= max_id ? min_id : 0ULL, max_id, current->comm);
+    return;
+
+fail:
+    if (tpl_nsp) rz_put_nsproxy(tpl_nsp);
+    if (clean_ns) rz_call_put_mnt_ns(clean_ns);
+    if (filtered_ns) rz_call_put_mnt_ns(filtered_ns);
+    atomic64_inc(&rz_native_ns_create_failures);
+    rz_native_ns_failures_streak++;
+    if (rz_native_ns_failures_streak < RZ_NATIVE_NS_MAX_RETRIES) {
+        WRITE_ONCE(rz_native_ns_attempted, false);
+    }
+    rz_record_error(ret);
+    mutex_unlock(&rz_native_ns_lock);
+    rz_pr_warn("rezygisk_mnt_guard: clean native ns creation failed (%u/%u): %d\n",
+               rz_native_ns_failures_streak, RZ_NATIVE_NS_MAX_RETRIES, ret);
+}
+
 static noinline struct mnt_namespace *__nocfi rz_guard_copy_mnt_ns(
     unsigned long flags, struct mnt_namespace *ns,
     struct user_namespace *user_ns, struct fs_struct *new_fs) {
     struct mnt_namespace *new_ns;
 
     atomic_inc(&rz_inflight);
+    if ((flags & CLONE_NEWNS) && !in_atomic() && READ_ONCE(rz_normalize) &&
+        !READ_ONCE(rz_native_mnt_ns) && !READ_ONCE(rz_native_ns_attempted) &&
+        (!rz_syms.init_nsproxy || ns == rz_syms.init_nsproxy->mnt_ns) &&
+        rz_native_ns_supported() && rz_is_init_zygote()) {
+        rz_maybe_create_native_ns(ns, user_ns);
+    }
     rz_audit_locks(1);
     new_ns = rz_call_orig_copy_mnt_ns(flags, ns, user_ns, new_fs);
     rz_audit_locks(2);
@@ -1858,7 +2289,8 @@ static noinline struct mnt_namespace *__nocfi rz_guard_copy_mnt_ns(
     if (!IS_ERR_OR_NULL(new_ns) && (flags & CLONE_NEWNS) && new_ns != ns) {
         atomic64_inc(&rz_calls);
         atomic64_inc(&rz_namespaces);
-        if (READ_ONCE(rz_normalize)) {
+        if (READ_ONCE(rz_normalize) &&
+            rz_unmount_mode == RZ_UMOUNT_COPY_MNT_NS) {
             if (in_atomic()) {
                 atomic64_inc(&rz_skipped_atomic);
             } else if (rz_should_skip_system_daemon()) {
@@ -1930,6 +2362,76 @@ static inline bool rz_is_fast_target_uid(uid_t old_uid, uid_t new_uid) {
     return (new_uid % 100000u) >= RZ_DEFAULT_MIN_UID;
 }
 
+static bool rz_try_switch_native_ns(void) {
+    struct nsproxy *tpl;
+    struct mnt_namespace *clean_ns;
+    struct mount *eff_root;
+    struct nsproxy *cur_nsp;
+    struct fs_struct *fs;
+    struct path root;
+
+    tpl = READ_ONCE(rz_native_nsproxy);
+    clean_ns = READ_ONCE(rz_native_mnt_ns);
+    eff_root = READ_ONCE(rz_native_root_mnt);
+    if (!tpl || !clean_ns || !eff_root || !rz_native_ns_supported())
+        return false;
+    if (in_atomic() || !current->mm || !thread_group_empty(current))
+        return false;
+
+    cur_nsp = current->nsproxy;
+    if (!cur_nsp) return false;
+
+    if (cur_nsp->uts_ns != tpl->uts_ns ||
+        cur_nsp->ipc_ns != tpl->ipc_ns ||
+        cur_nsp->pid_ns_for_children != tpl->pid_ns_for_children ||
+        cur_nsp->net_ns != tpl->net_ns ||
+        cur_nsp->cgroup_ns != tpl->cgroup_ns ||
+        cur_nsp->time_ns != tpl->time_ns ||
+        cur_nsp->time_ns_for_children != tpl->time_ns_for_children) {
+        atomic64_inc(&rz_native_ns_switch_fallbacks);
+        return false;
+    }
+
+    fs = current->fs;
+    if (!fs) {
+        atomic64_inc(&rz_native_ns_fs_failures);
+        atomic64_inc(&rz_native_ns_switch_fallbacks);
+        return false;
+    }
+
+    spin_lock(&fs->lock);
+    if (fs->users > 1) {
+        spin_unlock(&fs->lock);
+        atomic64_inc(&rz_native_ns_fs_failures);
+        atomic64_inc(&rz_native_ns_switch_fallbacks);
+        return false;
+    }
+    spin_unlock(&fs->lock);
+
+    if (!eff_root->mnt.mnt_root) {
+        atomic64_inc(&rz_native_ns_fs_failures);
+        atomic64_inc(&rz_native_ns_switch_fallbacks);
+        return false;
+    }
+
+    root.mnt = rz_call_mntget(&eff_root->mnt);
+    root.dentry = dget(eff_root->mnt.mnt_root);
+
+    get_nsproxy(tpl);
+    rz_call_switch_task_namespaces(current, tpl);
+
+    rz_call_set_fs_root(fs, &root);
+    rz_call_set_fs_pwd(fs, &root);
+    rz_call_path_put(&root);
+
+    if (atomic64_inc_return(&rz_native_ns_switched) == 1) {
+        rz_pr_info("rezygisk_mnt_guard: switched first native child "
+                   "pid=%d (%s) to clean ns\n",
+                   current->pid, current->comm);
+    }
+    return true;
+}
+
 static void rz_unmount_current_ns(bool allow_unshare) {
     struct nsproxy *nsp;
     struct mnt_namespace *ns;
@@ -1947,6 +2449,8 @@ static void rz_unmount_current_ns(bool allow_unshare) {
 
     if (rz_syms.init_nsproxy && ns == rz_syms.init_nsproxy->mnt_ns) {
         int err;
+
+        if (rz_try_switch_native_ns()) return;
 
         if (!allow_unshare || !rz_syms.ksys_unshare || in_atomic() ||
             !current->mm || !thread_group_empty(current)) {
@@ -1971,39 +2475,46 @@ static void rz_unmount_current_ns(bool allow_unshare) {
         unshared_here = true;
     }
 
-    down_write(rz_syms.namespace_sem);
-    ret = rz_apply_guard_locked(ns, NULL, &normalized, NULL, unshared_here,
-                                true, &did_remove);
-    up_write(rz_syms.namespace_sem);
+    {
+        bool deterministic_skip = false;
 
-    /*
-     * Compact mount IDs by cloning the now-clean namespace once while still
-     * single-threaded and holding CAP_SYS_ADMIN, eliminating unmount gaps
-     * (e.g. NativeTest mount bits 8/16 in mountinfo).
-     */
-    if (!ret && did_remove && allow_unshare && rz_syms.ksys_unshare &&
-        !in_atomic() && current->mm && thread_group_empty(current)) {
-        int err = rz_call_ksys_unshare(CLONE_NEWNS);
+        down_write(rz_syms.namespace_sem);
+        ret = rz_apply_guard_locked(ns, NULL, &normalized, &deterministic_skip,
+                                    unshared_here, true, &did_remove);
+        up_write(rz_syms.namespace_sem);
 
-        nsp = current->nsproxy;
-        ns = nsp ? nsp->mnt_ns : NULL;
-        if (!err && ns &&
-            (!rz_syms.init_nsproxy || ns != rz_syms.init_nsproxy->mnt_ns)) {
-            bool ignored_root_shared = false;
+        /*
+         * Compact mount IDs by cloning the now-clean namespace once while still
+         * single-threaded and holding CAP_SYS_ADMIN, eliminating unmount gaps
+         * (e.g. NativeTest mount bits 8/16 in mountinfo).
+         */
+        if (!ret && did_remove && allow_unshare && rz_syms.ksys_unshare &&
+            !in_atomic() && current->mm && thread_group_empty(current)) {
+            int err = rz_call_ksys_unshare(CLONE_NEWNS);
 
-            down_write(rz_syms.namespace_sem);
-            rz_privatize_and_filter(ns, NULL, 0, true, false,
-                                    &ignored_root_shared);
-            up_write(rz_syms.namespace_sem);
-            atomic64_inc(&rz_setuid_unshared);
+            nsp = current->nsproxy;
+            ns = nsp ? nsp->mnt_ns : NULL;
+            if (!err && ns &&
+                (!rz_syms.init_nsproxy || ns != rz_syms.init_nsproxy->mnt_ns)) {
+                bool ignored_root_shared = false;
+
+                down_write(rz_syms.namespace_sem);
+                rz_privatize_and_filter(ns, NULL, 0, true, false,
+                                        &ignored_root_shared, NULL);
+                up_write(rz_syms.namespace_sem);
+                atomic64_inc(&rz_setuid_unshared);
+            }
         }
-    }
 
-    if (ret) {
-        atomic64_inc(&rz_unmount_failures);
-        rz_record_error(ret);
-    } else if (normalized) {
-        atomic64_inc(&rz_setuid_unmounted);
+        if (ret) {
+            atomic64_inc(&rz_unmount_failures);
+            rz_record_error(ret);
+        } else if (normalized) {
+            atomic64_inc(&rz_setuid_unmounted);
+        } else if (!deterministic_skip &&
+                   (!rz_syms.init_nsproxy || ns != rz_syms.init_nsproxy->mnt_ns)) {
+            rz_queue_pending_ns(ns);
+        }
     }
 }
 
@@ -2107,6 +2618,198 @@ static struct kprobe rz_setuid_probe = {
     .pre_handler = rz_setuid_pre_handler,
 };
 
+static int rz_parse_pos_dec(const char *s, size_t len, int *out) {
+    unsigned long val = 0;
+    size_t i;
+
+    if (len == 0 || len > 10) return -EINVAL;
+    for (i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return -EINVAL;
+        val = val * 10 + (unsigned long)(s[i] - '0');
+        if (val > INT_MAX) return -ERANGE;
+    }
+    if (val == 0) return -EINVAL;
+    *out = (int)val;
+    return 0;
+}
+
+static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
+                                   struct pt_regs *regs) {
+    struct rz_show_mountinfo_inst *inst =
+        (struct rz_show_mountinfo_inst *)ri->data;
+    struct seq_file *m;
+    int gap_id;
+    uid_t uid;
+
+    if (!READ_ONCE(rz_mountinfo_remap) || !READ_ONCE(rz_normalize) ||
+        !READ_ONCE(rz_policy_synced)) {
+        inst->skip = true;
+        return 0;
+    }
+
+    gap_id = READ_ONCE(rz_native_root_group_id);
+    if (gap_id <= 0) {
+        inst->skip = true;
+        return 0;
+    }
+
+    if (current->nsproxy &&
+        READ_ONCE(current->nsproxy->mnt_ns) == READ_ONCE(rz_native_mnt_ns)) {
+        inst->skip = true;
+        return 0;
+    }
+
+    uid = from_kuid_munged(&init_user_ns, current_uid());
+    if (!(uid == RZ_AID_WEBVIEW_ZYGOTE ||
+          (uid >= READ_ONCE(rz_unmount_min_uid) &&
+           (uid % 100000u) >= RZ_DEFAULT_MIN_UID)) ||
+        rz_uid_is_exempt(uid)) {
+        inst->skip = true;
+        return 0;
+    }
+
+    m = (struct seq_file *)regs->regs[0];
+    if (!m) {
+        inst->skip = true;
+        return 0;
+    }
+
+    inst->m = m;
+    inst->start_pos = m->count;
+    inst->gap_id = gap_id;
+    inst->skip = false;
+    return 0;
+}
+
+static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
+                                    struct pt_regs *regs) {
+    struct rz_show_mountinfo_inst *inst =
+        (struct rz_show_mountinfo_inst *)ri->data;
+    struct seq_file *m;
+    char *line;
+    size_t len;
+    size_t sep_off = 0;
+    bool found_sep = false;
+    size_t opt_start = 0;
+    unsigned int spaces = 0;
+    size_t i;
+    size_t old_opt_len;
+    char new_opts[256];
+    size_t new_len = 0;
+    bool changed = false;
+    ssize_t delta;
+
+    if (inst->skip) return 0;
+    if ((int)regs_return_value(regs) != 0) return 0;
+
+    m = inst->m;
+    if (!m || !m->buf || seq_has_overflowed(m) || m->count <= inst->start_pos)
+        return 0;
+
+    line = m->buf + inst->start_pos;
+    len = m->count - inst->start_pos;
+    if (len < 12) return 0;
+
+    for (i = 0; i + 2 < len; i++) {
+        if (line[i] == ' ' && line[i + 1] == '-' && line[i + 2] == ' ') {
+            sep_off = i;
+            found_sep = true;
+            break;
+        }
+    }
+    if (!found_sep) return 0;
+
+    for (i = 0; i < sep_off; i++) {
+        if (line[i] == ' ') {
+            spaces++;
+            if (spaces == 6) {
+                opt_start = i + 1;
+                break;
+            }
+        }
+    }
+    if (spaces < 6 || opt_start >= sep_off) return 0;
+
+    atomic64_inc(&rz_mountinfo_remap_calls);
+    old_opt_len = sep_off - opt_start;
+
+    i = opt_start;
+    while (i < sep_off) {
+        size_t tok_start = i;
+        size_t tok_len;
+        const char *pfx = NULL;
+        size_t pfx_len = 0;
+        int orig_id = 0;
+
+        while (i < sep_off && line[i] != ' ') i++;
+        tok_len = i - tok_start;
+
+        if (tok_len > 7 && !memcmp(line + tok_start, "shared:", 7)) {
+            pfx = "shared:";
+            pfx_len = 7;
+        } else if (tok_len > 7 && !memcmp(line + tok_start, "master:", 7)) {
+            pfx = "master:";
+            pfx_len = 7;
+        } else if (tok_len > 15 &&
+                   !memcmp(line + tok_start, "propagate_from:", 15)) {
+            pfx = "propagate_from:";
+            pfx_len = 15;
+        }
+
+        if (new_len > 0) {
+            if (new_len + 1 >= sizeof(new_opts)) return 0;
+            new_opts[new_len++] = ' ';
+        }
+
+        if (pfx && rz_parse_pos_dec(line + tok_start + pfx_len,
+                                    tok_len - pfx_len, &orig_id) == 0 &&
+            orig_id > inst->gap_id) {
+            int virt_id = orig_id - 1;
+            int n;
+
+            changed = true;
+            if (new_len + pfx_len + 12 >= sizeof(new_opts)) return 0;
+            memcpy(new_opts + new_len, pfx, pfx_len);
+            new_len += pfx_len;
+            n = snprintf(new_opts + new_len, sizeof(new_opts) - new_len, "%d",
+                         virt_id);
+            if (n <= 0 || (size_t)n >= sizeof(new_opts) - new_len) return 0;
+            new_len += (size_t)n;
+        } else {
+            if (new_len + tok_len >= sizeof(new_opts)) return 0;
+            memcpy(new_opts + new_len, line + tok_start, tok_len);
+            new_len += tok_len;
+        }
+
+        if (i < sep_off && line[i] == ' ') i++;
+    }
+
+    if (!changed) return 0;
+    if (new_len == old_opt_len &&
+        !memcmp(line + opt_start, new_opts, old_opt_len))
+        return 0;
+
+    delta = (ssize_t)new_len - (ssize_t)old_opt_len;
+    if (delta > 0 && m->count + (size_t)delta >= m->size) return 0;
+
+    if (delta != 0) {
+        size_t tail_len = len - sep_off;
+        memmove(line + opt_start + new_len, line + sep_off, tail_len);
+        m->count = (size_t)((ssize_t)m->count + delta);
+    }
+    memcpy(line + opt_start, new_opts, new_len);
+    atomic64_inc(&rz_mountinfo_remap_rewrites);
+    return 0;
+}
+
+static struct kretprobe rz_show_mountinfo_probe = {
+    .entry_handler = rz_show_mountinfo_entry,
+    .handler = rz_show_mountinfo_return,
+    .data_size = sizeof(struct rz_show_mountinfo_inst),
+    .maxactive = 64,
+    .kp.symbol_name = "show_mountinfo",
+};
+
 static int rz_resolve_symbols(unsigned long *out_copy_mnt_ns,
                               unsigned long *out_setuid_lsm) {
     unsigned long addr;
@@ -2148,6 +2851,23 @@ static int rz_resolve_symbols(unsigned long *out_copy_mnt_ns,
     rz_syms.synchronize_rcu_tasks =
         (rz_sync_rcu_tasks_fn)rz_resolve("synchronize_rcu_tasks");
     rz_syms.init_nsproxy = (struct nsproxy *)rz_resolve("init_nsproxy");
+    rz_syms.create_new_namespaces =
+        (rz_create_new_namespaces_fn)rz_resolve("create_new_namespaces");
+    rz_syms.nsproxy_cachep_ptr =
+        (struct kmem_cache **)rz_resolve("nsproxy_cachep");
+    rz_syms.switch_task_namespaces =
+        (rz_switch_task_namespaces_fn)rz_resolve("switch_task_namespaces");
+    rz_syms.free_nsproxy =
+        (rz_free_nsproxy_fn)rz_resolve("free_nsproxy");
+    rz_syms.set_fs_root = (rz_set_fs_path_fn)rz_resolve("set_fs_root");
+    rz_syms.set_fs_pwd = (rz_set_fs_path_fn)rz_resolve("set_fs_pwd");
+    rz_syms.path_put = (rz_path_put_fn)rz_resolve("path_put");
+    rz_syms.mnt_alloc_group_id =
+        (rz_mnt_alloc_group_id_fn)rz_resolve("mnt_alloc_group_id");
+    rz_syms.invent_group_ids =
+        (rz_invent_group_ids_fn)rz_resolve("invent_group_ids");
+    rz_syms.mnt_group_ida = (struct ida *)rz_resolve("mnt_group_ida");
+    rz_syms.mntget = (rz_mntget_fn)rz_resolve("mntget");
 
     if (!rz_syms.change_mnt_propagation || !rz_syms.put_mnt_ns ||
         !rz_syms.namespace_sem || !rz_syms.mount_lock ||
@@ -2325,6 +3045,30 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
     rz_sb_printf(sb, "lock_mount_hash_held=%llu\n",
                  atomic64_read(&rz_lock_mount_hash_held));
     rz_sb_printf(sb, "lock_last_phase=%d\n", atomic_read(&rz_lock_last_phase));
+    rz_sb_printf(sb, "native_ns_created=%llu\n",
+                 atomic64_read(&rz_native_ns_created));
+    rz_sb_printf(sb, "native_ns_switched=%llu\n",
+                 atomic64_read(&rz_native_ns_switched));
+    rz_sb_printf(sb, "native_ns_switch_fallbacks=%llu\n",
+                 atomic64_read(&rz_native_ns_switch_fallbacks));
+    rz_sb_printf(sb, "native_ns_create_failures=%llu\n",
+                 atomic64_read(&rz_native_ns_create_failures));
+    rz_sb_printf(sb, "native_ns_fs_failures=%llu\n",
+                 atomic64_read(&rz_native_ns_fs_failures));
+    rz_sb_printf(sb, "native_ns_ids_min=%llu\n",
+                 atomic64_read(&rz_native_ns_ids_min));
+    rz_sb_printf(sb, "native_ns_ids_max=%llu\n",
+                 atomic64_read(&rz_native_ns_ids_max));
+    rz_sb_printf(sb, "mountinfo_remap=%u\n",
+                 READ_ONCE(rz_mountinfo_remap) ? 1 : 0);
+    rz_sb_printf(sb, "mountinfo_remap_active=%u\n",
+                 rz_mountinfo_probes_active ? 1 : 0);
+    rz_sb_printf(sb, "mountinfo_remap_calls=%llu\n",
+                 atomic64_read(&rz_mountinfo_remap_calls));
+    rz_sb_printf(sb, "mountinfo_remap_rewrites=%llu\n",
+                 atomic64_read(&rz_mountinfo_remap_rewrites));
+    rz_sb_printf(sb, "mountinfo_gap_id=%d\n",
+                 READ_ONCE(rz_native_root_group_id));
     rz_sb_printf(sb, "abi=%u\n", RZ_GUARD_ABI);
     return 0;
 }
@@ -2373,6 +3117,12 @@ int rz_mnt_guard_handle_cmd(char *cmd) {
             atomic64_set(&rz_guard_ns_hist[bucket], 0);
         atomic_set(&rz_last_guard_pid, 0);
         atomic_set(&rz_last_guard_us, 0);
+    } else if (!strcmp(cmd, "mountinfo_remap on") ||
+               !strcmp(cmd, "mountinfo_remap=1")) {
+        WRITE_ONCE(rz_mountinfo_remap, true);
+    } else if (!strcmp(cmd, "mountinfo_remap off") ||
+               !strcmp(cmd, "mountinfo_remap=0")) {
+        WRITE_ONCE(rz_mountinfo_remap, false);
     } else {
         return -EINVAL;
     }
@@ -2414,19 +3164,40 @@ int rz_mnt_guard_init(void) {
         }
     }
 
-    if (rz_unmount_mode == RZ_UMOUNT_COPY_MNT_NS) {
+    if (rz_unmount_mode != RZ_UMOUNT_NONE) {
         INIT_DELAYED_WORK(&rz_pending_work, rz_pending_work_fn);
         rz_pending_work_initialized = true;
         WRITE_ONCE(rz_pending_work_ready, true);
+    }
 
+    if (rz_unmount_mode != RZ_UMOUNT_NONE && copy_mnt_addr) {
         ret = rz_install_inline_hook(&rz_copy_mnt_hook, copy_mnt_addr,
                                      rz_guard_copy_mnt_ns);
         if (ret) {
-            rz_state_error = true;
-            rz_pr_err("rezygisk_mnt_guard: copy_mnt_ns patch failed: %d\n",
-                      ret);
-            rz_mnt_guard_exit();
-            return ret;
+            if (rz_unmount_mode == RZ_UMOUNT_COPY_MNT_NS) {
+                rz_state_error = true;
+                rz_pr_err("rezygisk_mnt_guard: copy_mnt_ns patch failed: %d\n",
+                          ret);
+                rz_mnt_guard_exit();
+                return ret;
+            }
+            rz_pr_warn("rezygisk_mnt_guard: copy_mnt_ns patch failed in "
+                       "setuid mode: %d\n",
+                       ret);
+        }
+    }
+
+    if (rz_unmount_mode != RZ_UMOUNT_NONE && READ_ONCE(rz_mountinfo_remap) &&
+        rz_native_ns_supported()) {
+        int maxa = max_t(int, 64, num_possible_cpus() * 2);
+
+        rz_show_mountinfo_probe.kp.addr = NULL;
+        rz_show_mountinfo_probe.kp.flags = 0;
+        rz_show_mountinfo_probe.maxactive = maxa;
+        if (register_kretprobe(&rz_show_mountinfo_probe) == 0) {
+            rz_mountinfo_probes_active = true;
+        } else {
+            rz_pr_warn("rezygisk_mnt_guard: show_mountinfo kretprobe unavailable\n");
         }
     }
 
@@ -2449,6 +3220,11 @@ void rz_mnt_guard_exit(void) {
     bool setuid_live = false;
     bool copy_live = false;
     bool inflight_left = false;
+
+    if (rz_mountinfo_probes_active) {
+        unregister_kretprobe(&rz_show_mountinfo_probe);
+        rz_mountinfo_probes_active = false;
+    }
 
     if (rz_setuid_kprobe_active) {
         unregister_kprobe(&rz_setuid_probe);
@@ -2504,6 +3280,20 @@ void rz_mnt_guard_exit(void) {
     if (!inflight_left) {
         rz_flush_pending_ns();
         rz_uid_clear_exempt();
+        mutex_lock(&rz_native_ns_lock);
+        WRITE_ONCE(rz_native_root_mnt, NULL);
+        WRITE_ONCE(rz_native_root_group_id, 0);
+        if (rz_native_nsproxy) {
+            rz_put_nsproxy(rz_native_nsproxy);
+            rz_native_nsproxy = NULL;
+        }
+        if (rz_native_mnt_ns) {
+            rz_call_put_mnt_ns(rz_native_mnt_ns);
+            rz_native_mnt_ns = NULL;
+        }
+        rz_native_ns_attempted = false;
+        rz_native_ns_failures_streak = 0;
+        mutex_unlock(&rz_native_ns_lock);
         rcu_barrier();
     }
 

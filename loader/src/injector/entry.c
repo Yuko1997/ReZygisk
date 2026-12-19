@@ -34,9 +34,9 @@ int entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
   }
 
   if (!rezygiskd_zygote_injected()) {
-    LOGE("ReZygiskd is not running");
+    LOGE("ReZygiskd is not running; continuing without killing zygote");
 
-    return -1;
+    return 1;
   }
 
   LOGD("Zygisk library execution done, addr: %p, size: %zu", addr, size);

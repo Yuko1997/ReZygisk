@@ -485,11 +485,12 @@ static enum kernel_inject_result try_kernel_inject(int pid, uint64_t expected_bo
   }
 
   struct rz_inject_state state;
+  bool state_read_ok = false;
   memset(&state, 0, sizeof(state));
   for (int i = 0; i < 200; i++) {
-    if (rz_ctl_p2_read(pid, expected_boottime, ireq.state_va, &state, sizeof(state)) == 0 &&
-        state.done != 0) {
-      break;
+    if (rz_ctl_p2_read(pid, expected_boottime, ireq.state_va, &state, sizeof(state)) == 0) {
+      state_read_ok = true;
+      if (state.done != 0) break;
     }
     usleep(5000);
   }
@@ -511,15 +512,26 @@ static enum kernel_inject_result try_kernel_inject(int pid, uint64_t expected_bo
     }
   }
 
-  if (state.done == 0 || state.entry_fn == 0 || state.hooked == 0) {
+  if (!state_read_ok) {
+    LOGW("kernel_inject: pid %d state readback failed after arm; continuing without killing zygote",
+         pid);
+    return KINJECT_OK;
+  }
+
+  if (state.done == 0 || state.entry_fn == 0) {
     LOGW("kernel_inject: pid %d incomplete after arm (done=%llu entry=0x%llx hooked=%lld)",
          pid, (unsigned long long)state.done,
          (unsigned long long)state.entry_fn, (long long)state.hooked);
     return KINJECT_FATAL_NO_FALLBACK;
   }
 
-  LOGI("injected pid %d without ptrace via kernel inject (base=0x%llx mode=%d)",
-       pid, (unsigned long long)state.remote_base, ireq.mode);
+  if (state.hooked == 0) {
+    LOGW("kernel_inject: pid %d entry returned non-zero (hooked=0, base=0x%llx mode=%d); continuing without killing zygote",
+         pid, (unsigned long long)state.remote_base, ireq.mode);
+  } else {
+    LOGI("injected pid %d without ptrace via kernel inject (base=0x%llx mode=%d)",
+         pid, (unsigned long long)state.remote_base, ireq.mode);
+  }
   return KINJECT_OK;
 #endif
 }
@@ -628,7 +640,7 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
   long entry_ret = -1;
   bool call_ok = remote_call_ex(pid, &regs, injector_entry, (uintptr_t)libc_return_addr,
                                 args, 4, &entry_ret);
-  if (!call_ok || (int)entry_ret != 0) {
+  if (!call_ok || (int)entry_ret < 0) {
     LOGE("post-exec: entry call failed for pid %d (call_ok=%d ret=%ld)",
          pid, call_ok ? 1 : 0, entry_ret);
     if (syscall_gadget && remote_base && remote_size) {
@@ -639,6 +651,11 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
     set_regs(pid, &backup);
     ptrace(PTRACE_DETACH, pid, 0, 0);
     return false;
+  }
+
+  if ((int)entry_ret > 0) {
+    LOGW("post-exec: entry soft-failed for pid %d (ret=%ld); continuing without killing zygote",
+         pid, entry_ret);
   }
 
   set_regs(pid, &backup);
