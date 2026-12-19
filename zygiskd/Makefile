@@ -27,7 +27,8 @@ ZYGISKD_CFLAGS = -D_GNU_SOURCE -std=c99 -Wpedantic -Wall -Wextra -Werror  \
 
 SRCS = src/root_impl/apatch.c src/root_impl/common.c        \
 	   src/root_impl/kernelsu.c src/root_impl/magisk.c      \
-	   src/companion.c src/main.c src/utils.c src/zygiskd.c
+	   src/companion.c src/lsposed_scope.c src/main.c       \
+	   src/utils.c src/zygiskd.c
 
 OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS)) $(OBJ_DIR)/kernel_ctl.o
 BIN = $(OBJ_DIR)/zygiskd
@@ -58,4 +59,4 @@ $(OBJ_DIR)/kernel_ctl.o: ../loader/src/common/kernel_ctl.c
 
 $(BIN): $(OBJS)
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(TYPE_LDFLAGS) $(OBJS) -llog -o $@
+	$(CC_ARCH) $(TYPE_LDFLAGS) $(OBJS) -llog -ldl -o $@

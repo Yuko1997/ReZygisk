@@ -13,6 +13,7 @@
 
 #include "constants.h"
 #include "kernel_ctl.h"
+#include "lsposed_scope.h"
 #include "root_impl/common.h"
 #include "utils.h"
 
@@ -724,6 +725,10 @@ void zygiskd_start(char *restrict argv[]) {
 
         if (g_kernel_mnt_takeover) {
           flags |= PROCESS_KERNEL_MNT_GUARD_TAKEOVER;
+        }
+
+        if (lsposed_should_skip_process(uid, (const char *)process)) {
+          flags |= PROCESS_SKIP_LSPOSED;
         }
 
         switch (impl.impl) {

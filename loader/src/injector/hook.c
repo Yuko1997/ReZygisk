@@ -1247,6 +1247,7 @@ static bool load_modules_only(void) {
     LOGD("Loaded module [%s]. Entry: %p", lib_path, entry);
 
     zygisk_modules[zygisk_module_length].unload = false;
+    zygisk_modules[zygisk_module_length].is_lsposed = (strstr(lib_path, "/zygisk_lsposed/") != NULL);
     zygisk_module_length++;
   }
 
@@ -1256,20 +1257,32 @@ static bool load_modules_only(void) {
 }
 
 static void rz_run_modules_pre(struct zygisk_context *ctx) {
+  bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
-    rz_module_call_on_load(&zygisk_modules[i], ctx->env);
+    struct rezygisk_module *m = &zygisk_modules[i];
+    if (skip_lsposed && m->is_lsposed) {
+      m->unload = true;
+      continue;
+    }
 
-    if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_pre_app_specialize(&zygisk_modules[i], ctx->args.app);
-    else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_pre_server_specialize(&zygisk_modules[i], ctx->args.server);
+    rz_module_call_on_load(m, ctx->env);
+
+    if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_pre_app_specialize(m, ctx->args.app);
+    else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_pre_server_specialize(m, ctx->args.server);
   }
 }
 
 static void rz_run_modules_post(struct zygisk_context *ctx) {
   FLAG_SET(ctx, POST_SPECIALIZE);
+  bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
 
   size_t modules_unloaded = 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
+    if (skip_lsposed && m->is_lsposed) {
+      if (csoloader_unload(&m->lib)) modules_unloaded++;
+      continue;
+    }
 
     if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_post_app_specialize(m, ctx->args.app);
     else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_post_server_specialize(m, ctx->args.server);

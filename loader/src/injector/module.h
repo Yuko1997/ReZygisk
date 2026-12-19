@@ -17,6 +17,7 @@ enum rezygiskd_flags : uint32_t {
   PROCESS_GRANTED_ROOT = (1u << 0),
   PROCESS_ON_DENYLIST = (1u << 1),
 
+  PROCESS_SKIP_LSPOSED = (1u << 25),
   PROCESS_KERNEL_MNT_GUARD_TAKEOVER = (1u << 26),
   PROCESS_IS_MANAGER = (1u << 27),
   PROCESS_ROOT_IS_APATCH = (1u << 28),
@@ -24,7 +25,7 @@ enum rezygiskd_flags : uint32_t {
   PROCESS_ROOT_IS_MAGISK = (1u << 30),
   PROCESS_IS_FIRST_STARTED = (1u << 31),
 
-  PRIVATE_MASK = PROCESS_IS_FIRST_STARTED | PROCESS_KERNEL_MNT_GUARD_TAKEOVER
+  PRIVATE_MASK = PROCESS_IS_FIRST_STARTED | PROCESS_KERNEL_MNT_GUARD_TAKEOVER | PROCESS_SKIP_LSPOSED
 };
 
 struct app_specialize_args_v1 {
@@ -162,6 +163,7 @@ struct rezygisk_module {
   void (*zygisk_module_entry)(void *, void *);
 
   bool unload;
+  bool is_lsposed;
 };
 
 /*
