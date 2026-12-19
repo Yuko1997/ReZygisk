@@ -10,6 +10,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mntent.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1072,11 +1074,89 @@ static int sigmask(int how, int signum) {
 
 static bool load_modules_only(void);
 
+/* INFO: Match mounts that are likely module bind/tmpfs overlays removed in target app
+         mount namespaces. Stock read-only partition overlays/erofs stay untouched. */
+static bool rz_is_risky_mntent(const struct mntent *ent) {
+  if (!ent || !ent->mnt_dir) return true;
+
+  const char *fs = ent->mnt_fsname ? ent->mnt_fsname : "";
+  const char *dir = ent->mnt_dir;
+  const char *type = ent->mnt_type ? ent->mnt_type : "";
+
+  if (strstr(fs, "/adb/") || strstr(dir, "/adb/")) return true;
+  if (strstr(dir, "/cacerts") || strstr(dir, "dex2oat")) return true;
+  if (strcmp(dir, "/system/etc/hosts") == 0) return true;
+
+  /* Bind mounts of f2fs/ext4 files from /data onto system-like partitions. */
+  if (strcmp(type, "f2fs") == 0 || strcmp(type, "ext4") == 0) {
+    if (strncmp(dir, "/system/", 8) == 0 ||
+        strncmp(dir, "/system_ext/", 12) == 0 ||
+        strncmp(dir, "/product/", 9) == 0 ||
+        strncmp(dir, "/vendor/", 8) == 0 ||
+        strncmp(dir, "/odm/", 5) == 0 ||
+        strncmp(dir, "/my_product/", 12) == 0) {
+      return true;
+    }
+    if (strncmp(dir, "/data/oplus/", 12) == 0) return true;
+  }
+
+  return false;
+}
+
+/* INFO: Keep zygote's stock EOF mntent TLS sample whenever the tail mount is safe.
+         Only rewind to the last safe entry if the tail entry is a risky module mount
+         that would disappear after setuid unmounting. Runs only in zygote (zero child IO). */
+static void rz_pin_zygote_mntent_tls(bool *done) {
+  *done = true;
+
+  FILE *fp = setmntent("/proc/mounts", "r");
+  if (!fp) return;
+
+  int idx = 0;
+  int last_safe_idx = -1;
+  bool last_was_risky = false;
+  struct mntent *ent;
+
+  while ((ent = getmntent(fp)) != NULL) {
+    if (!rz_is_risky_mntent(ent)) {
+      last_safe_idx = idx;
+      last_was_risky = false;
+    } else {
+      last_was_risky = true;
+    }
+    idx++;
+  }
+
+  /* Fast path: tail entry is already stock/safe, keep authentic EOF state. */
+  if (!last_was_risky || last_safe_idx < 0) {
+    endmntent(fp);
+    return;
+  }
+
+  /* Slow path: rewind once and land on the last safe entry before EOF. */
+  rewind(fp);
+  idx = 0;
+  while (getmntent(fp) != NULL) {
+    if (idx == last_safe_idx) break;
+    idx++;
+  }
+  endmntent(fp);
+}
+
 static void rz_fork_pre(struct zygisk_context *ctx) {
+  static bool zygote_mntent_pinned = false;
+  static bool zygote_app_mntent_pinned = false;
+
   /* INFO: Do our own fork before loading any 3rd party code.
               First block SIGCHLD, unblock after original fork is done.
   */
   sigmask(SIG_BLOCK, SIGCHLD);
+  if (__builtin_expect(!zygote_mntent_pinned, 0)) {
+    rz_pin_zygote_mntent_tls(&zygote_mntent_pinned);
+  }
+  if (__builtin_expect(!zygote_app_mntent_pinned && FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE), 0)) {
+    rz_pin_zygote_mntent_tls(&zygote_app_mntent_pinned);
+  }
   ctx->pid = new_fork();
   if (ctx->pid != 0 || FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
 
