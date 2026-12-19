@@ -1,8 +1,20 @@
-# ReZygisk
+# ReZygiskPrime
 
 [English](../README.md)
 
-ReZygisk es un fork de Zygisk Next, una implementación independiente de Zygisk, que provee soporte para la API de Zygisk en KernelSU, APatch y Magisk.
+ReZygiskPrime se basa en [ReZygisk](https://github.com/PerformanC/ReZygisk) (The PerformanC Organization). ReZygisk es un fork de Zygisk Next, una implementación independiente de Zygisk, que provee soporte para la API de Zygisk en KernelSU, APatch y Magisk.
+
+**Características de esta versión · Módulo opcional para kernels ARM64 compatibles**
+
+- `lifecycle` — Notifica la creación de procesos, la ejecución de programas y la salida de procesos
+- `mnt_guard` — Protege los espacios de nombres de montaje de los procesos
+- `fd_hide` — Limita la visibilidad de los descriptores de archivo del módulo
+- `inject` — Permite la inyección de Zygisk con asistencia del kernel
+- `hide_module` — Oculta el módulo en la lista de módulos del kernel
+- `hide_cacerts` — Desmonta las capas superpuestas de certificados CA en las aplicaciones seleccionadas (desactivado por defecto)
+- `uid_hide` — Limita la visibilidad de los UID de aplicaciones según las reglas configuradas (desactivado por defecto)
+
+La WebUI muestra el estado del módulo y de sus componentes. Esta versión también omite la carga de LSPosed en los procesos de aplicaciones fuera de su ámbito configurado.
 
 El código base fue reescrito completamente en C, lo que no solo trae un código mucho más limpio y fácil de seguir, sino también binarios más livianos y rápidos. También se introdujeron linkers personalizados para proteger a ReZygisk de detecciones futuras, sin usar el linker del sistema bajo circunstancias normales y evadiendo así cualquier detección basada en linkers.
 

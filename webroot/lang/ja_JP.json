@@ -24,7 +24,7 @@
           "enabled": "有効",
           "disabled": "無効",
           "error": "エラー",
-          "title": "ReZygisk カーネルモジュール",
+          "title": "ReZygiskPrime カーネルモジュール",
           "active": "動作中",
           "unavailable": "利用不可"
         },

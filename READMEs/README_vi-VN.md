@@ -1,8 +1,20 @@
-# ReZygisk
+# ReZygiskPrime
 
 [English](../README.md)
 
-ReZygisk làm một nhánh phát triển lấy từ ZygiskNext, một triển khai độc lập của Zygisk, cung cấp và hỗ trợ Zygisk API cho KernelSU, APatch và Magisk.
+ReZygiskPrime được phát triển từ [ReZygisk](https://github.com/PerformanC/ReZygisk) (The PerformanC Organization). ReZygisk là một nhánh phát triển lấy từ ZygiskNext, một triển khai độc lập của Zygisk, cung cấp và hỗ trợ Zygisk API cho KernelSU, APatch và Magisk.
+
+**Tính năng của nhánh này · Mô-đun tùy chọn cho các nhân ARM64 tương thích**
+
+- `lifecycle` — Báo cáo sự kiện tạo tiến trình, thực thi chương trình và kết thúc tiến trình
+- `mnt_guard` — Bảo vệ không gian tên điểm gắn kết của từng tiến trình
+- `fd_hide` — Giới hạn khả năng hiển thị các bộ mô tả tệp liên quan đến mô-đun
+- `inject` — Hỗ trợ chèn Zygisk từ nhân
+- `hide_module` — Ẩn mô-đun khỏi danh sách mô-đun nhân
+- `hide_cacerts` — Gỡ các lớp gắn kết phủ lên thư mục chứng chỉ CA trong ứng dụng được chọn (mặc định tắt)
+- `uid_hide` — Giới hạn khả năng hiển thị UID ứng dụng theo quy tắc đã cấu hình (mặc định tắt)
+
+WebUI hiển thị trạng thái của mô-đun và từng mô-đun con. Nhánh này cũng bỏ qua việc tải LSPosed trong các tiến trình ứng dụng nằm ngoài phạm vi đã cấu hình cho LSPosed.
 
 Toàn bộ mã nguồn đã được viết lại hoàn toàn bằng C, không chỉ giúp mã nguồn trở nên gọn gàng và dễ theo dõi hơn, mà còn tạo ra các file nhị phân nhẹ hơn và chạy nhanh hơn. Các linker tùy chỉnh cũng đã được giới thiệu nhằm “future-proof” ReZygisk trước các cơ chế phát hiện trong tương lai; trong điều kiện bình thường, hệ thống không sử dụng system linker, qua đó vô hiệu hóa mọi phương pháp phát hiện dựa trên linker.
 

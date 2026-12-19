@@ -24,7 +24,7 @@
           "enabled": "활성화됨",
           "disabled": "비활성화됨",
           "error": "오류",
-          "title": "ReZygisk 커널 모듈",
+          "title": "ReZygiskPrime 커널 모듈",
           "active": "실행 중",
           "unavailable": "사용할 수 없음"
         },

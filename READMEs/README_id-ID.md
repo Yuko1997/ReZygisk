@@ -1,8 +1,20 @@
-# ReZygisk
+# ReZygiskPrime
 
 [English](../README.md)
 
-ReZygisk adalah turunan dari Zygisk Next, sebuah implementasi mandiri dari Zygisk, menyediakan dukungan API Zygisk untuk KernelSU, APatch, dan Magisk.
+ReZygiskPrime dikembangkan dari [ReZygisk](https://github.com/PerformanC/ReZygisk) (The PerformanC Organization). ReZygisk adalah turunan dari Zygisk Next, sebuah implementasi mandiri dari Zygisk, menyediakan dukungan API Zygisk untuk KernelSU, APatch, dan Magisk.
+
+**Fitur versi ini · Modul kernel opsional untuk kernel ARM64 yang kompatibel**
+
+- `lifecycle` — Melaporkan pembuatan proses, eksekusi program, dan berakhirnya proses
+- `mnt_guard` — Melindungi ruang nama mount tiap proses
+- `fd_hide` — Membatasi visibilitas deskriptor berkas terkait modul
+- `inject` — Mendukung injeksi Zygisk dengan bantuan kernel
+- `hide_module` — Menyembunyikan modul dari daftar modul kernel
+- `hide_cacerts` — Melepas mount lapisan sertifikat CA pada aplikasi terpilih (nonaktif secara default)
+- `uid_hide` — Membatasi visibilitas UID aplikasi sesuai aturan yang dikonfigurasi (nonaktif secara default)
+
+WebUI menampilkan status modul dan setiap submodulnya. Versi ini juga melewati pemuatan LSPosed pada proses aplikasi di luar cakupan yang dikonfigurasi untuk LSPosed.
 
 Tujuannya adalah untuk memodernisasi dan menulis ulang kode sumber sepenuhnya dalam bahasa C, memungkinkan implementasi API Zygisk yang lebih efisien dan cepat dengan lisensi yang lebih permisif dan ramah terhadap FOSS (Free and Open Source Software).
 

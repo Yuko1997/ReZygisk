@@ -1,8 +1,20 @@
-# ReZygisk
+# ReZygiskPrime
 
 [English](../README.md)
 
-ReZygisk 是 Zygisk Next 的一个分支，是 Zygisk 的独立实现，为 KernelSU、APatch 和 Magisk 提供 Zygisk API 支持。
+ReZygiskPrime 基于 [ReZygisk](https://github.com/PerformanC/ReZygisk) (The PerformanC Organization) 开发。ReZygisk 是 Zygisk Next 的一个分支，是 Zygisk 的独立实现，为 KernelSU、APatch 和 Magisk 提供 Zygisk API 支持。
+
+**分支特性 · 可选内核模块，适用于兼容的 ARM64 内核**
+
+- `lifecycle` — 监控进程创建、程序执行和进程退出事件
+- `mnt_guard` — 保护目标进程的挂载命名空间
+- `fd_hide` — 限制模块相关文件描述符的可见性
+- `inject` — 由内核辅助完成 Zygisk 注入
+- `hide_module` — 从内核模块列表中隐藏本模块
+- `hide_cacerts` — 在目标应用的挂载命名空间中卸载 CA 证书目录的覆盖挂载 (默认关闭)
+- `uid_hide` — 按配置规则限制应用 UID 的可见性 (默认关闭)
+
+WebUI 可查看内核模块及各子模块的运行状态。对于不在 LSPosed 作用域内的应用进程，本分支会跳过加载 LSPosed。
 
 代码库已经完全重写为 C 语言，这不仅带来了更干净、更易读的代码库，还让生成的二进制文件更轻量、更快速。同时还引入了自定义链接器，在正常情况下完全不使用系统链接器，从而让 ReZygisk 能够应对未来的检测，并规避所有基于链接器的检测。
 
