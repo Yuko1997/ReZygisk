@@ -1,0 +1,23 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.rz.ioprobe">
+    <application android:label="IOPROBE">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".NormService"
+            android:exported="false"
+            android:isolatedProcess="false"
+            android:process=":norm" />
+        <service
+            android:name=".IsoService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":iso" />
+    </application>
+</manifest>

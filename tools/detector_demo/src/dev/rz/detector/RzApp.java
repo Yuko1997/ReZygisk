@@ -1,0 +1,62 @@
+package dev.rz.detector;
+
+import android.app.Application;
+import android.content.Context;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileOutputStream;
+
+/*
+ * Runs before the first activity exists. Payload injection into a target app
+ * happens around this point, so the watcher has to be live here to see the
+ * injector thread at all.
+ */
+public class RzApp extends Application {
+    @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(base);
+        System.loadLibrary("rzdetector");
+        JavaProbes.startWatch();
+        snapshotEarly();
+    }
+
+    private void snapshotEarly() {
+        final Application app = this;
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File dir;
+
+                try {
+                    Thread.sleep(250L);
+                } catch (InterruptedException ignored) {
+                }
+
+                dir = app.getExternalFilesDir(null);
+                if (dir == null) return;
+                write(new File(dir, "java-early.txt"), JavaProbes.run(app));
+            }
+        }, "rzdet-early").start();
+    }
+
+    private static void write(File file, String text) {
+        FileOutputStream out = null;
+
+        try {
+            out = new FileOutputStream(file);
+            out.write(text.getBytes("UTF-8"));
+        } catch (Throwable t) {
+            Log.i("RZDET", "early snapshot not written: " + t);
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+}
+

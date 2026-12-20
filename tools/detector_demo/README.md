@@ -1,0 +1,316 @@
+# detector_demo
+
+以普通应用进程为观测点的痕迹检测器，用于评估 Zygisk 类模块在应用侧留下的可观测痕迹：ReZygisk 及其内核模块、以 Zygisk 模块形式加载的 LSPosed、向应用进程注入 Java 载荷的注入器。探针全部运行在 `untrusted_app` 上下文，不申请权限，不访问需要 root 的接口；构建与结果回收走 adb。
+
+同一份源码可产出多个包名的 APK，便于把「被注入」与「未被注入」放在同一台设备上对照。两个包的 native 代码与 Activity 类名相同，只有包名与 uid 不同，读数差异因此可归因于注入状态。
+
+## 结构
+
+| 文件 | 作用 |
+| :--- | :--- |
+| `AndroidManifest.xml` | 单 Activity，无权限声明，minSdk 29。Activity 与 Application 使用全限定名，便于改包名复用 |
+| `build.ps1` | 无 Gradle 构建：NDK clang 编 native、`javac` 加 `d8` 打包 dex、`aapt2` 链接清单、`zipalign` 与 `apksigner` 签名；`-PkgName` 与 `-ApkName` 产出同源异包名 APK |
+| `src/dev/rz/detector/RzApp.java` | `Application.attachBaseContext` 阶段加载 native 库、启动监控线程，并在 250 ms 后写一份早期 Java 快照 `java-early.txt` |
+| `src/dev/rz/detector/JavaProbes.java` | 类加载器清点、线程栈外来源类、线程本地值、Application 回调、dex 元素清点、载荷类解析、堆转储类名解析 |
+| `src/dev/rz/detector/MainActivity.java` | 代码构建界面（状态大标题、阶段提示、关键判据、重新检测按钮），分两段触发检测，分别落盘 `report-quick.txt` 与 `report.txt` |
+| `src/main.c` | `JNI_OnLoad` 动态注册入口、自检、评分、报告输出（logcat tag `RZDET`，并按调用方给定的路径落盘） |
+| `src/probes.h` | 共享上下文结构、发现条目与等级、探针声明；`module_hits` 与四个家族计数定义在此 |
+| `src/util.c` | `/proc` 按行解析、mountinfo 解析、maps 快照、模块树判定谓词、计时原语 |
+| `src/probe_kernel.c` | `/proc/modules`、`/proc/kallsyms`、`/sys/module`、tainted、vmallocinfo、内核环形缓冲 |
+| `src/probe_unix.c` | `/proc/net/unix` 中暴露 root 管理器目录的套接字 |
+| `src/probe_self.c` | `TracerPid`、seccomp、environ、线程名、auxv、SELinux 域、自身 FD |
+| `src/probe_maps.c` | 幽灵路径、solist 缺失、inode 不符、RWX、匿名可执行段、删除文件映射；模块树与 loader 名路径在此静默跳过，交给 `module.form` |
+| `src/probe_module.c` | 通用 Zygisk 形态判据 `module.form`：`/proc/self/maps` 内落在模块树上的可执行映射，附带实现名与框架名归属 |
+| `src/probe_mount.c` | `mountinfo` 与 `mounts` 条目交叉校验、全量 statfs 类型校验、peer group 分布、fd 的 `mnt_id` 归因、root 管理器目录挂载与 KSU/APatch source 字符串 |
+| `src/probe_handshake.c` | `prctl` 控制握手、控制套接字连接、`/data/adb` 路径探测、`getpriority` UID 可见性 |
+| `src/probe_timing.c` | `mountinfo` 与 `mounts` 按字节归一化的读取耗时对比 |
+| `src/probe_dexscan.c` | 匿名可读内存段扫描 dex 魔数，命中即 `dex.memory`；`process_vm_readv` 优先、`sigsetjmp` 保护 memcpy 兜底，预算 576 MB、单区 64 MB、块 256 KB，自检在子进程内执行 |
+| `src/probe_global.c` | 不依赖注入的全局通道：进程名扫描、zygote 的 `comm` 命中后读其 `maps`、`NETLINK_SOCK_DIAG` 枚举、抽象套接字连接、init 视图、`/proc/net` 矩阵、系统属性、`/dev/socket`、root 二进制路径、fork 开销 |
+| `src/probe_zygote.c` | zygote 侧痕迹：`[stack]` 尾部的 JNI 定位器 lane 与 java 描述符、`cmdline`、`NSpid`、`Dumpable`、SELinux 域、`memfd` 陷阱描述符跨 fork 存活校验 |
+| `src/probe_zygisk.c` | Zygisk 侧痕迹：`/data/system/{neo,nya,kaze}zygisk` 工作目录、`TMP_PATH`、`dl_iterate_phdr` 命名空间与 solist 计数、linker 与 libc 入口归属及字面量跳板、可执行映射路径、线程 `comm`、描述符目标、smaps 脏页、`mallinfo2` 堆形态 |
+| `src/probe_lsposed.c` | LSPosed 侧痕迹：映射名签名扫描、dalvik 空间关键字扫描（64 KB 块、128 字节重叠、32 MiB 预算）、`/proc/self/net/unix`、描述符目标 |
+| `src/probe_memory.c` | 内存侧痕迹：自有镜像与 `/libc.so`、`/libart.so` 可执行字节对同源文件比对、RWX 与匿名可执行段、vDSO 身份、信号处理器归属、`DT_DEBUG` 链、12 个 libc 与 libdl 入口的归属与序言跳转、arm64 间接分支落点扫描 |
+
+## 构建与运行
+
+依赖 Android SDK（build-tools、platform android-36、NDK 28.2）与 JDK 17。脚本从 `ANDROID_HOME`、`JAVA_HOME` 取工具路径，未设置时回落到默认安装位置。
+
+```powershell
+# 被测样本
+.\tools\detector_demo\build.ps1
+
+# 同源对照样本
+.\tools\detector_demo\build.ps1 -PkgName dev.rz.control -ApkName rzcontrol.apk
+
+adb install -r --no-incremental .\tools\detector_demo\out\rzdetector.apk
+adb install -r --no-incremental .\tools\detector_demo\out\rzcontrol.apk
+
+adb shell am force-stop dev.rz.detector
+adb shell am start -n dev.rz.detector/dev.rz.detector.MainActivity
+adb shell am force-stop dev.rz.control
+adb shell am start -n dev.rz.control/dev.rz.detector.MainActivity
+
+adb shell cat /sdcard/Android/data/dev.rz.detector/files/report-quick.txt
+adb shell cat /sdcard/Android/data/dev.rz.detector/files/report.txt
+adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
+```
+
+启动前需要 `am force-stop`：注入发生在 zygote fork 之后，复用旧进程会把上一轮的映射与堆状态带进新一轮读数。报告同时以 `RZDET` 为 tag 输出到 logcat。
+
+包名通过 `aapt2 --rename-manifest-package` 改写，源码目录不变；Java 源码含中文，构建脚本以 `-encoding UTF-8` 调用 `javac`。
+
+## 界面
+
+界面在代码中构建，不依赖资源目录。五类信息：
+
+| 区域 | 内容 |
+| :--- | :--- |
+| 状态标题 | `检测到注入`（红）对应 `REZYGISK_PRESENT`；`可疑迹象` 与 `存在线索`（橙）对应 `SUSPICIOUS` 与 `HINTS_ONLY`；`未检测到注入`（绿）对应 `CLEAN`；快速阶段尚未定性时显示 `初步未发现`（灰） |
+| 判据行 | 第一行 `stage`、`scope`、`self` 与 `global` 分数；第二行 `module`、`zygisk`、`lsposed` 三个命中计数 |
+| 进度条 | 快速阶段为不确定态横扫；结论落地时动画推进到 50% 标出阶段边界；深度阶段按固定估算从 50% 匀速爬到 90%，完成时补到 100% 后淡出 |
+| 阶段提示 | 左侧为当前阶段说明，右侧为实时耗时（100 ms 刷新）；深度阶段完成后显示完成，若启动阶段分数更高会注明该分数属于不可复现的时序判据 |
+| 关键信息 | 仅列出 `DECISIVE` 与 `STRONG` 条目，最多 8 条，文本可长按选中复制；无此类条目时显示没有决定性判据 |
+
+采集期间标题显示 `采集中…`，快速阶段一结束按钮即恢复可用，可反复复测。每轮检测带自增代号，只有最新一轮的结果会写回界面，连点不会错配；进度动画的收尾回调同样校验代号，旧一轮不会把新一轮的进度条藏掉。
+
+深度阶段的 90% 上限是刻意的：堆转储耗时随堆大小增长，进度条只表示「还在跑」，不表示「快结束了」。
+
+## 判定语义
+
+等级：`DECISIVE` 100、`STRONG` 40、`WEAK` 10、`INFO` 0。阈值：`>=100` 判 `REZYGISK_PRESENT`，`>=40` 判 `SUSPICIOUS`，`>=10` 判 `HINTS_ONLY`，其余 `CLEAN`。
+
+报告首行给出注入形态与各家族计数，第二行给出 `self_score` 与 `global_score`，第三行给出条目数与被拒绝的观测项数，此后每条判据一行，格式为 `[等级] 判据名: 明细`。
+
+| 字段 | 含义 |
+| :--- | :--- |
+| `scope=INJECTED_NATIVE` | `/proc/self/maps` 中出现落在模块树内的可执行映射，即 `module_hits>0` |
+| `scope=INJECTED_JAVA` | 命中 `java.memdex`、`java.payload` 或 `java.heap` 中的任一项 |
+| `scope=INJECTED_DEX` | 只在匿名内存中命中 dex 镜像 |
+| `scope=OUT_OF_SCOPE` | 以上三类证据均未命中 |
+
+分开统计 `self_*` 与 `global_*` 的原因：`self_*` 在进程被注入时才有判别力，`global_*` 面向未被注入的进程，两者混在一起会让注入态的高分掩盖全局通道的失效。
+
+首行另有五个计数：`module_hits` 是模块树内的可执行映射条数，`zygote_hits`、`zygisk_hits`、`lsposed_hits`、`memory_hits` 各自统计对应家族中 `STRONG` 及以上等级的条目数。`module.form` 的命中路径带 loader 名时同时计入 `zygisk_hits`，框架名归属由 `lsposed.maps` 按映射名判定。计数只反映命中数目，评分仍由条目等级累加。
+
+`scope` 只由三条进程内证据决定：`module_hits`、`java_injected`、`dex_in_memory`。另有三条通道参与评分但不改变 `scope`：`mount.datadir`（命名空间内出现 root 管理器目录挂载，`DECISIVE`）、`mount.kernel`（挂载 source 带 KSU 或 APatch 字符串，`STRONG`）、`global.zygote`（zygote 的 `maps` 可读且暴露模块路径时 `DECISIVE`，可读但无模块路径时 `STRONG`）。这三条在命中时才输出条目，阴性结果由 `mount.summary`、`mount.cross` 与 `global.pids` 的读数承担。
+
+自检有三项：创建一块 `memfd` 可执行映射，验证 maps 计数与 `dl_iterate_phdr` 缺失判定确实会触发，随后释放；在子进程内种入 dex 头，验证扫描器能定位魔数；用 4 条 root 管理器路径与 4 条应用可见路径验证模块树谓词的分类。通过时记 `INFO`，失败记 `STRONG`，避免把探针失效读成未命中。
+
+## 通用判据
+
+`module.form` 是跨实现的判据。判据取的是 zygote 期注入的布局，而非某个实现的命名：载荷由 root 管理器在其自有目录下调入并映射为可执行段，这条路径在应用进程的 `/proc/self/maps` 里原样保留，三个根目录由 root 管理器的引导流程决定，换实现不会换树。
+
+| 项 | 内容 |
+| :--- | :--- |
+| 命中条件 | `perms[2]` 为 `x`，路径非空，命中 `/data/adb`、`/debug_ramdisk`、`/sbin/.magisk` 三者之一 |
+| 覆盖范围 | Magisk、KernelSU、APatch 及其模块目录下的各类 Zygisk 实现：ReZygisk、NeoZygisk、NyaZygisk、KazuZygisk 以及其他同布局实现，含以 Zygisk 模块形式加载的 LSPosed |
+| 归属信息 | 路径带 `zygisk`、`magisk`、`riru`、`rezygisk`、`csoloader`、`machikado` 之一时计入 `loader_named`；带 `lsposed`、`xposed`、`edxposed`、`lspd`、`libxposed`、`lsplant`、`lspatch` 之一时计入 `framework_named`。两者只进明细，不进判据 |
+| 计分 | 命中 1 条即 `DECISIVE`，明细给出条数、首个路径、inode 与映射大小 |
+| 去重 | `zygisk.vmap` 与 `maps.solist` 跳过模块树内的路径，同一映射只由 `module.form` 计一次分 |
+
+同一份 `.so` 在进程内通常有多个映射段，`lsposed.maps` 因此按路径去重：首段计分，其余段只记条数。以 Zygisk 模块形式加载的 hook 框架，其 `.so` 由模块自身的命名空间载入，映射表里有它，`dl_iterate_phdr` 却枚举不到，`zygisk.solist` 与 `maps.solist` 对它无效，`module.form` 是能稳定看见它的进程内判据。
+
+判据的作用面等于模块的注入作用域：进程被某个 Zygisk 模块覆盖时命中，落在作用域外时为零。纯 Java 载荷（`InMemoryDexClassLoader`）不产生模块映射，`module_hits` 保持 0，此时由 Java 侧与内存侧判据接手。
+
+## 两段式采集
+
+界面创建后立即跑 `stage=quick`，约 3.5 s 后再跑 `stage=full`。分段的依据是耗时分布：匿名内存扫描与 dex 扫描自检要几百毫秒到数秒，堆转储在秒级，其余探针合计不到一秒。
+
+| 阶段 | 探针 | 目的 |
+| :--- | :--- | :--- |
+| `quick` | kernel、unix、self、maps、module、mount、handshake、zygote、zygisk、LSPosed 的映射与描述符扫描、内存的自有镜像与 `/libc.so` 文本比对及 vDSO、信号、hook 检查、global，加一次 Java 探针 | 在载荷 loader 尚可触达时取到时序判据，并立刻给出界面结论 |
+| `full` | 追加 timing、dexscan、dex 扫描自检、LSPosed 的 dalvik 空间扫描、`/libart.so` 文本比对与 arm64 间接分支扫描 | 补齐大预算扫描；Java 侧的堆转储由 3 s 门槛自动纳入本阶段 |
+
+报告首行的 `stage=` 字段标识该份结果所属阶段。快速阶段不产生 `timing.mountinfo`、`dex.scan`、`selftest.dex`、`mem.textart`、`mem.jump`、`lsposed.heap` 六类条目，界面在该阶段结束即显示分数与判据，深度阶段完成后覆盖为最终结果。
+
+分两段的核心原因在 Java 载荷的时序。`InMemoryDexClassLoader` 只在注入线程存活期间可从应用侧触达，注入线程退出后 loader 引用随之消失，dex 元素也无从枚举。监控起点因此在 `Application.attachBaseContext`，采样间隔在启动后前 4 s 取 10 ms、之后放宽到 60 ms，并在看到外部 loader 的瞬间把 dex 元素快照成文本。快速阶段落在窗口内时能直接拿到 loader 判据，错过窗口时该轮仍由 `java.foreign` 与深度阶段的 `java.heap` 给出判定。
+
+## 判据清单
+
+等级列给出该判据可触发的最高等级；同一判据在不同条件下输出不同等级，低等级分支见观测内容列。
+
+### 模块形态
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `module.form` | DECISIVE | 模块树内的可执行映射，给出条数、首个路径、inode、大小与实现名归属 |
+
+### 内核与套接字
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `kernel.modules` | DECISIVE | `/proc/modules` 中出现 ReZygisk 符号行；可读但无符号时记 `WEAK` |
+| `kernel.kallsyms` | DECISIVE | 可读前缀里出现 ReZygisk 符号 |
+| `kernel.sysfs` | DECISIVE | `/sys/module` 下出现 ReZygisk 条目 |
+| `kernel.dmesglog` | DECISIVE | 子进程 `klogctl` 读到含符号的内核环形缓冲 |
+| `kernel.tainted` | WEAK | 能读到 tainted 值 |
+| `kernel.kptr`、`kernel.dmesg`、`kernel.vmalloc` | INFO | `kptr_restrict`、`dmesg_restrict` 与 vmallocinfo 的读数 |
+| `unix.table` | DECISIVE | `/proc/net/unix` 中出现暴露 root 管理器目录的套接字；可枚举但无相关条目时记 `WEAK` |
+
+### 自身进程
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `self.environ` | DECISIVE | environ 出现 `RZ_CTL_FD`；`LD_PRELOAD` 记 `STRONG`，`MAGISK` 与 `KSU` 标记记 `WEAK` |
+| `self.fd` | DECISIVE | 自身描述符指向 root 管理器树；存活但链接不可读时记 `STRONG` |
+| `self.tracerpid` | STRONG | `TracerPid` 非 0 且无调试器 |
+| `self.seccomp` | STRONG | 过滤器层数大于 1 |
+| `self.tasks` | STRONG | 线程 `comm` 带 `zygisk` 或 `csoloader` |
+| `self.ns`、`self.exe`、`self.selinux`、`self.ids`、`self.auxv`、`self.nnp` | INFO | 命名空间、可执行文件、SELinux 域、uid 与 auxv 基线 |
+
+### 映射
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `maps.ghost` | DECISIVE | 可执行映射指向不存在的文件 |
+| `maps.solist` | STRONG | 可执行映射不在 `dl_iterate_phdr` 名单内 |
+| `maps.inode` | STRONG | 映射记录的 inode 与文件不符 |
+| `maps.rwx` | STRONG | 可写可执行映射 |
+| `maps.tmpdeleted` | STRONG | 可执行映射指向已删除的非 JIT 文件 |
+| `maps.anon` | WEAK | 64 KiB 以上的匿名可执行段 |
+| `maps.deleted`、`maps.coverage` | INFO | 已删除 JIT 与 dalvik 映射、整体覆盖读数 |
+
+### 挂载
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `mount.datadir` | DECISIVE | 命名空间内出现 root 管理器目录挂载 |
+| `mount.kernel` | STRONG | 挂载 source 带 KSU 或 APatch 字符串 |
+| `mount.cross` | STRONG | `mountinfo` 与 `mounts` 的条目数或内容不一致 |
+| `mount.magic` | STRONG | statfs 类型与 `mountinfo` 声明的 fstype 不符 |
+| `mount.fdinfo` | STRONG | 本进程新开的描述符 `mnt_id` 不在 `mountinfo` 内 |
+| `mount.stats` | STRONG | `/proc/self/mountstats` 对应用可读 |
+| `mount.overlay`、`mount.summary`、`mount.cacerts` | INFO | overlay 数量、peer group 分布、cacerts 挂载状态 |
+
+### 控制通道
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `ctl.prctl` | DECISIVE | `prctl` 握手被应答且结构体回填 |
+| `ctl.socket` | DECISIVE | 能连上控制套接字 |
+| `ctl.stat` | STRONG | `/data/adb` 下路径 stat 成功 |
+| `ctl.uid` | INFO | `getpriority` 对已知与未知 UID 的可见性 |
+
+### zygote
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `zygote.stack` | STRONG | `[stack]` 尾部的定位器 lane 与 java 描述符同窗出现；只有 lane 时记 `INFO` |
+| `zygote.cmdline` | STRONG | `cmdline` 带 zygote 或模块路径；为空时记 `WEAK` |
+| `zygote.tracer` | STRONG | `TracerPid` 非 0 |
+| `zygote.selinux` | STRONG | SELinux 域不在 `untrusted_app` |
+| `zygote.fdtrap` | STRONG | 陷阱描述符跨 fork 丢失或内容被改写；仅链接不可解析时记 `WEAK` |
+| `zygote.nspid`、`zygote.dumpable` | INFO | pid 命名空间层数与 dumpable 状态 |
+
+### Zygisk
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `zygisk.env` | STRONG | `/data/system/{neo,nya,kaze}zygisk` 工作目录可 stat |
+| `zygisk.tmp` | STRONG | `TMP_PATH` 指向 zygisk 暂存树 |
+| `zygisk.solist` | STRONG | `dl_iterate_phdr` 列出应用不会链接的对象；空名对象或 `dlpi_adds` 与 `dlpi_subs` 漂移记 `WEAK` |
+| `zygisk.linker` | STRONG | linker 与 libc 入口的归属越界，或 arm64 字面量跳板越界 |
+| `zygisk.vmap` | STRONG | 模块树外的可执行映射带 loader 或暂存路径；`jit-cache` inode 漂移记 `WEAK` |
+| `zygisk.thread` | STRONG | 线程 `comm` 带 loader 或框架名 |
+| `zygisk.fd` | STRONG | 描述符指向 loader 树；目标在 `/data/local/tmp` 时记 `WEAK` |
+| `zygisk.smaps` | STRONG | 可执行系统映射的脏页超过 8 KiB |
+| `zygisk.namespace` | INFO | 对象枚举数与命名分布 |
+| `zygisk.heap` | WEAK | `mallinfo2` 堆形态偏离基线；符号缺失时记 `INFO` |
+
+### LSPosed
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `lsposed.maps` | STRONG | 映射名带框架令牌，按路径去重后首段计分 |
+| `lsposed.fd` | STRONG | 描述符目标带框架令牌 |
+| `lsposed.unix` | STRONG | 套接字表出现框架名 |
+| `lsposed.heap` | STRONG | dalvik 空间内出现框架字符串，跳过带自身标记的窗口 |
+| `lsposed.classes` | STRONG | 框架类名经应用 loader 可解析 |
+| `lsposed.bridge` | STRONG | 框架桥可解析且暴露 hook 记账字段 |
+| `lsposed.chain` | STRONG | loader 链上出现框架 loader；链深异常记 `WEAK` |
+| `lsposed.handler` | STRONG | 默认异常处理器为框架类 |
+| `lsposed.stack` | STRONG | 线程栈帧出现框架类 |
+
+### 内存
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `mem.maps` | STRONG | RWX 映射或超阈值的匿名可执行段 |
+| `mem.vdso` | STRONG | vDSO 可写，或与 `AT_SYSINFO_EHDR` 不符 |
+| `mem.signal` | STRONG | `SIGTRAP`、`SIGBUS`、`SIGSEGV`、`SIGILL` 的处理器落在无属主映射 |
+| `mem.hook` | STRONG | libc 与 libdl 入口归属越界，或序言跳转越过可执行镜像 |
+| `mem.jump` | STRONG | arm64 间接分支落入匿名或 memfd 可执行内存 |
+| `mem.text`、`mem.textlibc`、`mem.textart` | STRONG | 可执行字节与同源文件不符 |
+| `mem.relink` | WEAK | `r_debug` 视图与枚举结果不符；`DT_DEBUG` 缺失时记 `INFO` |
+
+`mem.text` 系列共用同一套比对逻辑：以 pipe 读回自身内存，与打开的同一文件逐块比较，绕开 `/proc/self/mem` 对应用的限制。预算为每个目标 24 MiB，`/libart.so` 只在深度阶段比对。
+
+### dex
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `dex.memory` | DECISIVE | 匿名内存中存在完整 dex 镜像，给出地址、映射名、`file_size` 与 `class_defs` |
+| `dex.scan` | INFO | 扫描覆盖读数：区数、单区上限与总预算 |
+
+扫描只处理可读的匿名与私有映射，单区不超过 64 MB，逐块校验 dex 头部的 `header_size` 与 `endian_tag`，`class_defs` 落在 1 到 20000 之间才判命中。
+
+### 全局通道
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `global.pids` | DECISIVE | `/proc/<pid>/stat` 暴露 zygisk 命名进程 |
+| `global.zygote` | DECISIVE | zygote 的 `maps` 可读且暴露模块路径；可读但无模块路径时记 `STRONG` |
+| `global.sockdiag` | DECISIVE | `NETLINK_SOCK_DIAG` 返回带 loader 命名的套接字 |
+| `global.socketdir` | DECISIVE | `/dev/socket` 出现 zygisk 命名条目 |
+| `global.abstract` | DECISIVE | 抽象套接字名可连接 |
+| `global.initview` | STRONG | init 的 `maps` 或 `mountinfo` 对应用可读 |
+| `global.props` | STRONG | 系统属性偏离出厂基线 |
+| `global.rootfiles` | STRONG | root 管理器二进制路径可 stat |
+| `global.procnet` | INFO | `/proc/net` 矩阵的可读性 |
+| `global.forkcost` | INFO | fork 与 fork+exec 的中位耗时，缺乏同机型基线时只记录 |
+
+### Java
+
+| 判据 | 等级 | 观测内容 |
+| :--- | :--- | :--- |
+| `java.memdex` | DECISIVE | dex 元素没有对应文件，给出 loader 类型与元素清单 |
+| `java.payload` | DECISIVE | 已知注入器类名在可达 loader 中解析成功 |
+| `java.heap` | DECISIVE | 堆转储里的活类名无法经应用 loader 解析 |
+| `java.threadlocal` | DECISIVE | 线程本地值来自外部 loader |
+| `java.foreign` | STRONG | 栈帧类名无法经应用 loader 解析 |
+| `java.threadloaders` | STRONG | 线程 context loader 类型不在基线集合内 |
+| `java.apphooks` | STRONG | 已注册的 Application 回调来自外部 loader |
+| `java.chain`、`java.dex`、`java.watch` | INFO | loader 链、dex 元素清点、采样计数 |
+
+`java.heap` 不依赖硬编码类名：应用自转储 `hprof`，解析顶层 `LOAD CLASS` 记录得到进程内全部活类名，再用应用 loader 逐个解析，解析失败者即由应用不可达的 loader 定义。数组后缀先剥离再解析元素类型，`Proxy` 生成名排除在统计外。
+
+## 判据取舍
+
+以下路径看起来可用，实现或测量后改成了其它形式：
+
+- **全量 fd 的 `mnt_id` 统计**：由 zygote 在进入应用命名空间之前打开的描述符，其 `mnt_id` 属于父命名空间，全量统计会把常规形态读成缺失。现只校验本进程新开的路径描述符。
+- **`mountinfo` 与 `mounts` 的耗时比值**：`mountinfo` 每条记录的解码量本来就高于 `mounts`，比值缺少跨机型可比基线。现只输出测量值，不计分。
+- **loader 实例计数**：多个 `PathClassLoader` 实例属常规形态。现按 loader 类型判定，`PathClassLoader`、`DelegateLastClassLoader`、`BootClassLoader` 视为基线。
+- **dex 扫描自检**：自检种入的页会被同进程的扫描命中，报出并不存在的镜像。现把自检放进子进程。
+- **堆内类名统计**：数组类名与 `Proxy` 生成名会被判为不可解析。现剥离数组后缀、排除代理名。
+- **描述符 readlink 失败**：与应用自身线程关闭描述符存在竞态，失败不代表描述符被隐藏。现对每个失败项补 `fstat` 复核，仍存活才计分。
+- **栈尾掩码 lane**：`[stack]` 尾部的掩码序列在普通栈帧里并不罕见。现要求同一窗口内出现 java 描述符才计 `STRONG`。
+- **令牌表遍历**：数组需要 `NULL` 结束符才能安全计数，缺结束符会让遍历越过数组并命中文档外内存。
+- **同一 `.so` 的多段映射**：一个共享库在进程内有多个可执行段，逐段计分会让单次命中重复加权。`lsposed.maps` 按路径去重，`zygisk.vmap` 与 `maps.solist` 跳过模块树路径，`module.form` 按判据归并。
+
+## 观测边界
+
+应用上下文能读到的注入证据集中在自己身上：`/proc/self/*`、自身内存、自身描述符与自身的 Java 运行时。模块树内的可执行映射（`module.form`）落在这一面内，作用面等于模块的注入作用域，落在作用域外的进程没有对应的进程内信号。Java 侧与内存侧把证据转移到堆、匿名内存与文本段，`java.heap`、`dex.memory`、`mem.text` 系列因此在作用域外仍然有效。
+
+跨进程与内核侧的通道取决于设备的 SELinux 策略与模块能力位。常见形态是 `/proc` 目录只暴露自身、套接字表与套接字诊断通道被拒绝、init 视图不可读、系统属性未被改写、root 二进制路径不可 stat，`hide` 类能力的作用面正落在这些接口上。`global` 与 `kernel` 系列在这些设备上停在 `INFO`，报告的 `blocked=` 计数记录被拒绝的观测项数，三项自检保证判据失效与未命中在报告里可区分。
+
+`dex.memory` 依赖 dex 头部完整。注入器把内存映射 relabel 并抹掉魔数后，魔数扫描失效，此时判定要落到 Java 侧。
+
+堆转储判据的代价：`Debug.dumpHprofData` 需写盘与堆同量级的文件，扫描完成后删除；`am dumpheap` 对非 debuggable 应用被拒绝，应用内自转储不受此限；`/proc/self/mem` 对应用返回 EACCES，堆读取只能经由自转储。
+
+两项判据依赖本机符号与调试信息，缺失时输出 `INFO` 说明原因、不计分：`mem.relink` 依赖 `DT_DEBUG`，Bionic 在没有调试器时不写该指针；`zygisk.heap` 依赖 `mallinfo2`，部分 libc 只导出已废弃的 `mallinfo`。
+
+对未被注入的应用，本地自检给出的结论是未发现。设备侧能给出的最强结论止于本进程未见注入痕迹，放行决策需要落到硬件密钥认证、服务端行为模型与设备指纹绑定上。
+
+未移植的判据与方法：`soinfo` 块分配器步长分析（holes 与 reclaimed blocks 对应）、`atexit` 表与 `pthread` 键表的整表遍历、RELRO 备份映射检测、ART `ClassLoader` 双向链表遍历、`ptrace_io` 的 `crash_dump` 协调协议、`system_copy` 与外部 ELF 完整性比对。这些依赖私有结构与跨进程权限，本 demo 的观测点停在应用自身可读的内核接口上。
+

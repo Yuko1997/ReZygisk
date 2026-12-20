@@ -1,0 +1,395 @@
+package dev.rz.detector;
+
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
+import android.app.Activity;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+
+public class MainActivity extends Activity {
+    static {
+        System.loadLibrary("rzdetector");
+        JavaProbes.startWatch();
+    }
+
+    private static final int BG = 0xFF0E1116;
+    private static final int FG = 0xFFE6E9EF;
+    private static final int DIM = 0xFF8A93A5;
+    private static final int BAD = 0xFFFF5C5C;
+    private static final int WARN = 0xFFFFB454;
+    private static final int GOOD = 0xFF4CD48B;
+    private static final int ACCENT = 0xFF5B8DEF;
+    private static final long DEEP_DELAY_MS = 3500L;
+    private static final long DEEP_ESTIMATE_MS = 4500L;
+
+    private TextView headline;
+    private TextView meta;
+    private TextView stage;
+    private TextView keys;
+    private TextView pathView;
+    private Button rerun;
+    private ProgressBar bar;
+    private int quickPoints = -1;
+    private int generation;
+    private int tickerGen = -1;
+    private boolean busy;
+    private boolean phaseDeep;
+    private long phaseStart;
+    private String stageBase = "";
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    /*
+     * The bar is the animation; the stage line only carries elapsed seconds.
+     * Deep progress creeps toward 90% at a fixed estimate, so it never claims
+     * to know when the heap dump actually finishes.
+     */
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            long elapsed;
+            int progress;
+
+            if (!busy || tickerGen != generation) return;
+
+            elapsed = System.currentTimeMillis() - phaseStart;
+            stage.setText(stageBase + "  " + tenths(elapsed) + " s");
+
+            if (phaseDeep && elapsed > 400L) {
+                progress = 50 + (int) Math.min(40L, 40L * elapsed / DEEP_ESTIMATE_MS);
+                bar.setProgress(progress);
+            }
+
+            ui.postDelayed(this, 100L);
+        }
+    };
+
+    private static native String nativeRun(String outPath, String javaReport, int stage);
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(buildUi());
+        scan();
+    }
+
+    private View buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+
+        scroll.setBackgroundColor(BG);
+        scroll.setFillViewport(true);
+        scroll.setFitsSystemWindows(true);
+
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(28), dp(20), dp(28));
+        scroll.addView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(label("ReZygisk 检测器", 15, DIM, Typeface.DEFAULT, Typeface.NORMAL));
+        headline = label("采集中…", 34, DIM, Typeface.DEFAULT, Typeface.BOLD);
+        headline.setPadding(0, dp(6), 0, dp(10));
+        root.addView(headline);
+
+        meta = label("", 13, DIM, Typeface.MONOSPACE, Typeface.NORMAL);
+        root.addView(meta);
+
+        stage = label("", 12, DIM, Typeface.DEFAULT, Typeface.NORMAL);
+        stage.setPadding(0, dp(8), 0, 0);
+        root.addView(stage);
+
+        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setIndeterminate(true);
+        bar.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        bar.setMax(100);
+        bar.setVisibility(View.GONE);
+        root.addView(bar, barParams());
+
+        keys = label("", 13, FG, Typeface.MONOSPACE, Typeface.NORMAL);
+        keys.setTextIsSelectable(true);
+        keys.setPadding(0, dp(18), 0, 0);
+        root.addView(keys);
+
+        pathView = label("", 11, DIM, Typeface.MONOSPACE, Typeface.NORMAL);
+        pathView.setPadding(0, dp(18), 0, dp(16));
+        root.addView(pathView);
+
+        rerun = new Button(this);
+        rerun.setText("重新检测");
+        rerun.setAllCaps(false);
+        rerun.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                scan();
+            }
+        });
+        root.addView(rerun, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        return scroll;
+    }
+
+    private LinearLayout.LayoutParams barParams() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
+
+        params.topMargin = dp(10);
+        return params;
+    }
+
+    private void beginPhase(boolean deep, String text) {
+        busy = true;
+        phaseDeep = deep;
+        phaseStart = System.currentTimeMillis();
+        tickerGen = generation;
+        stageBase = text;
+        stage.setText(text + "  0.0 s");
+        bar.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(tick);
+        ui.post(tick);
+    }
+
+    private void finishBusy(int gen, String text) {
+        busy = false;
+        ui.removeCallbacks(tick);
+        stage.setText(text);
+        animateBar(bar.getProgress(), 100, 350, gen, true);
+    }
+
+    private void animateBar(int from, int to, int durationMs, final int gen, final boolean hide) {
+        ValueAnimator anim = ValueAnimator.ofInt(from, to);
+
+        bar.setIndeterminate(false);
+        anim.setDuration(durationMs);
+        anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator value) {
+                bar.setProgress((Integer) value.getAnimatedValue());
+            }
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animator) {
+                if (!hide || gen != generation) return;
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (gen != generation || busy) return;
+                        bar.setVisibility(View.GONE);
+                    }
+                }, 400L);
+            }
+        });
+        anim.start();
+    }
+
+    private static String tenths(long ms) {
+        return (ms / 1000L) + "." + ((ms % 1000L) / 100L);
+    }
+
+    private TextView label(String text, int size, int color, Typeface family, int style) {
+        TextView view = new TextView(this);
+
+        view.setText(text);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setTypeface(family, style);
+        view.setGravity(Gravity.START);
+        return view;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void scan() {
+        final int gen = ++generation;
+
+        rerun.setEnabled(false);
+        headline.setTextColor(DIM);
+        headline.setText("采集中…");
+        meta.setText("");
+        keys.setText("");
+        pathView.setText("");
+        quickPoints = -1;
+        bar.setProgress(0);
+        bar.setIndeterminate(true);
+        beginPhase(false, "读取 /proc、mountinfo 与类加载器");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long t0 = System.currentTimeMillis();
+                final String quick = runStage(0, "report-quick.txt");
+                long wait;
+                final String full;
+
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        show(quick, true, gen);
+                    }
+                });
+
+                wait = DEEP_DELAY_MS - (System.currentTimeMillis() - t0);
+                if (wait > 0) {
+                    try {
+                        Thread.sleep(wait);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+
+                full = runStage(1, "report.txt");
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        show(full, false, gen);
+                    }
+                });
+            }
+        }, "rzdet-main").start();
+    }
+
+    /*
+     * Deep probes dump a 62 MB heap image and sweep several hundred megabytes of
+     * anonymous memory, so they run on a second pass. The first pass has to land
+     * before the injector thread exits, otherwise the loader evidence is gone.
+     */
+    private String runStage(int stage, String name) {
+        File dir = getExternalFilesDir(null);
+        String path = dir == null ? "" : new File(dir, name).getAbsolutePath();
+        String javaReport = JavaProbes.run((android.app.Application) getApplication());
+        String report = nativeRun(path, javaReport, stage);
+
+        Log.i("RZDET", "stage=" + stage + " written to " + path + " chars=" + report.length());
+        return report;
+    }
+
+    private void show(String report, boolean quick, int gen) {
+        String scope = "-";
+        String verdict = "CLEAN";
+        String stageName = quick ? "quick" : "full";
+        int selfPoints = 0;
+        int globalPoints = 0;
+        int moduleHits = 0;
+        int zygiskHits = 0;
+        int lsposedHits = 0;
+        List<String> hits = new ArrayList<String>();
+
+        if (gen != generation) return;
+
+        for (String line : report.split("\n")) {
+            if (line.startsWith("RZDET")) {
+                scope = field(line, "scope=");
+                stageName = field(line, "stage=");
+                moduleHits = intField(line, "module_hits=");
+                zygiskHits = intField(line, "zygisk_hits=");
+                lsposedHits = intField(line, "lsposed_hits=");
+            } else if (line.startsWith("self_score=")) {
+                verdict = field(line, "self_verdict=");
+                selfPoints = intField(line, "self_score=");
+                globalPoints = intField(line, "global_score=");
+            } else if (line.startsWith("[DECISIVE]") || line.startsWith("[STRONG]")) {
+                hits.add(line);
+            }
+        }
+
+        if (quick) quickPoints = selfPoints;
+
+        if ("REZYGISK_PRESENT".equals(verdict)) {
+            headline.setTextColor(BAD);
+            headline.setText("检测到注入");
+        } else if ("SUSPICIOUS".equals(verdict)) {
+            headline.setTextColor(WARN);
+            headline.setText("可疑迹象");
+        } else if ("HINTS_ONLY".equals(verdict)) {
+            headline.setTextColor(WARN);
+            headline.setText("存在线索");
+        } else if (quick) {
+            headline.setTextColor(DIM);
+            headline.setText("初步未发现");
+        } else {
+            headline.setTextColor(GOOD);
+            headline.setText("未检测到注入");
+        }
+
+        meta.setText("stage=" + stageName + " · scope=" + scope
+                + " · self " + selfPoints + " · global " + globalPoints
+                + "\nmodule " + moduleHits + " · zygisk " + zygiskHits
+                + " · lsposed " + lsposedHits);
+
+        if (quick) {
+            animateBar(0, 50, 300, gen, false);
+            beginPhase(true, "深度检测：堆转储与匿名内存扫描");
+        } else if (quickPoints > selfPoints) {
+            finishBusy(gen, "深度检测完成；启动阶段曾达 " + quickPoints
+                    + " 分，那份时序判据在 loader 回收后不可复现");
+        } else {
+            finishBusy(gen, "深度检测完成");
+        }
+
+        if (hits.isEmpty()) {
+            keys.setTextColor(DIM);
+            keys.setText(quick ? "快速阶段暂无可判定条目，全部为 INFO 级观测。"
+                    : "没有决定性判据，命中项全部为 INFO 级观测。");
+        } else {
+            StringBuilder sb = new StringBuilder();
+
+            keys.setTextColor(FG);
+            for (int i = 0; i < hits.size() && i < 8; i++) {
+                if (i > 0) sb.append("\n\n");
+                sb.append(hits.get(i));
+            }
+            keys.setText(sb);
+        }
+
+        pathView.setText("报告 report-quick.txt、report.txt 与 java-early.txt 位于应用外部私有目录");
+        rerun.setEnabled(true);
+    }
+
+    private static int intField(String line, String key) {
+        try {
+            return Integer.parseInt(field(line, key));
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        busy = false;
+        ui.removeCallbacks(tick);
+        super.onDestroy();
+    }
+
+    private static String field(String line, String key) {
+        int at = line.indexOf(key);
+        int end;
+
+        if (at < 0) return "-";
+
+        at += key.length();
+        end = line.indexOf(' ', at);
+        if (end < 0) end = line.length();
+        return line.substring(at, end);
+    }
+}
+
