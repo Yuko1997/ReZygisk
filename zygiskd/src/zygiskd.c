@@ -83,7 +83,7 @@ static bool g_fd_hide_ready = false;
 
 #ifdef DEBUG
 #define RZ_PERF_LOG_INTERVAL 256u
-struct perf_stats {
+struct __attribute__((aligned(8))) perf_stats {
   uint64_t flags_count;
   uint64_t queue_wait_ns;
   uint64_t root_query_ns;
