@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <link.h>
 #include <signal.h>
@@ -536,6 +537,21 @@ static enum kernel_inject_result try_kernel_inject(int pid, uint64_t expected_bo
 #endif
 }
 
+static bool pc_in_maps(const struct maps_info *map, uintptr_t pc) {
+  if (!map || !map->maps) return false;
+  for (size_t i = 0; i < map->length; i++) {
+    const struct map_entry *e = &map->maps[i];
+    if (pc >= e->start && pc < e->end) return true;
+  }
+  return false;
+}
+
+static uint64_t ptracer_now_us(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
 static bool is_safe_post_exec_pc(const struct maps_info *map, uintptr_t pc) {
   if (!map || !map->maps) return false;
   for (size_t i = 0; i < map->length; i++) {
@@ -571,13 +587,14 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
   struct maps_info *local_map = parse_maps("self");
   if (!local_map) return false;
 
+  uint64_t t_start_us = ptracer_now_us();
   struct maps_info *ready_map = wait_for_target_linker_ready(pid, local_map);
+  uint64_t t_ready_us = ptracer_now_us();
   if (!ready_map) {
     LOGW("post-exec: timed out waiting for linker in pid %d", pid);
     free_maps(local_map);
     return false;
   }
-  free_maps(ready_map);
 
   /* Give Tango translator a brief window to finish initial 32-bit libc startup. */
   if (tango_flag) {
@@ -586,6 +603,7 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
 
   if (!verify_pid_boottime(pid, expected_boottime)) {
     LOGW("post-exec: boottime changed before seize for pid %d", pid);
+    free_maps(ready_map);
     free_maps(local_map);
     return false;
   }
@@ -593,12 +611,14 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
   int status = 0;
   if (ptrace(PTRACE_SEIZE, pid, 0, PTRACE_O_EXITKILL) == -1) {
     PLOGE("post-exec seize %d", pid);
+    free_maps(ready_map);
     free_maps(local_map);
     return false;
   }
   if (!verify_pid_boottime(pid, expected_boottime)) {
     LOGW("post-exec: boottime mismatch after seize for pid %d", pid);
     ptrace(PTRACE_DETACH, pid, 0, 0);
+    free_maps(ready_map);
     free_maps(local_map);
     return false;
   }
@@ -607,12 +627,15 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
   snprintf(pid_str, sizeof(pid_str), "%d", pid);
 
   struct user_regs_struct regs;
-  struct maps_info *map = NULL;
+  struct maps_info *map = ready_map;
   bool safe_pc = false;
+  int used_attempts = 0;
 
   for (int attempt = 0; attempt < 150; attempt++) {
+    used_attempts = attempt + 1;
     if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) == -1) {
       PLOGE("post-exec interrupt %d", pid);
+      if (map) free_maps(map);
       ptrace(PTRACE_DETACH, pid, 0, 0);
       free_maps(local_map);
       return false;
@@ -623,6 +646,7 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
       char status_str[64];
       parse_status(status, status_str, sizeof(status_str));
       LOGE("post-exec unexpected stop for pid %d: %s", pid, status_str);
+      if (map) free_maps(map);
       ptrace(PTRACE_DETACH, pid, 0, 0);
       free_maps(local_map);
       return false;
@@ -630,33 +654,63 @@ static bool trace_zygote_post_exec(int pid, bool tango_flag, uint64_t expected_b
 
     memset(&regs, 0, sizeof(regs));
     if (!get_regs(pid, &regs)) {
+      if (map) free_maps(map);
       ptrace(PTRACE_DETACH, pid, 0, 0);
       free_maps(local_map);
       return false;
     }
 
-    map = parse_maps(pid_str);
-    if (!map) {
-      ptrace(PTRACE_DETACH, pid, 0, 0);
-      free_maps(local_map);
-      return false;
+    uintptr_t pc = (uintptr_t)regs.REG_IP;
+    /* Only re-parse /proc/<pid>/maps on cache miss or every 10 attempts. */
+    if (!map || !pc_in_maps(map, pc) || (attempt > 0 && (attempt % 10) == 0)) {
+      struct maps_info *fresh = parse_maps(pid_str);
+      if (!fresh) {
+        if (map) free_maps(map);
+        ptrace(PTRACE_DETACH, pid, 0, 0);
+        free_maps(local_map);
+        return false;
+      }
+      if (map) free_maps(map);
+      map = fresh;
     }
 
-    if (is_safe_post_exec_pc(map, (uintptr_t)regs.REG_IP)) {
-      safe_pc = true;
-      break;
+    if (is_safe_post_exec_pc(map, pc)) {
+      /* Refresh maps once on hit and re-verify against the fresh layout. */
+      struct maps_info *fresh = parse_maps(pid_str);
+      if (fresh) {
+        free_maps(map);
+        map = fresh;
+      }
+      if (is_safe_post_exec_pc(map, pc)) {
+        safe_pc = true;
+        break;
+      }
     }
 
-    free_maps(map);
-    map = NULL;
     if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
       PLOGE("post-exec continue waiting for safe PC %d", pid);
+      if (map) free_maps(map);
       ptrace(PTRACE_DETACH, pid, 0, 0);
       free_maps(local_map);
       return false;
     }
-    usleep(2000);
+
+    if (attempt < 10) {
+      usleep(500);
+    } else if (attempt < 30) {
+      usleep(1000);
+    } else {
+      usleep(2000);
+    }
   }
+
+  uint64_t t_safe_us = ptracer_now_us();
+  LOGI("post-exec: pid %d tango=%d linker_wait=%lluus poll_attempts=%d total=%lluus safe=%d",
+       pid, tango_flag ? 1 : 0,
+       (unsigned long long)(t_ready_us >= t_start_us ? (t_ready_us - t_start_us) : 0ull),
+       used_attempts,
+       (unsigned long long)(t_safe_us >= t_start_us ? (t_safe_us - t_start_us) : 0ull),
+       safe_pc ? 1 : 0);
 
   if (!safe_pc || !map) {
     LOGW("post-exec: timed out waiting for safe PC in pid %d (last pc=0x%" PRIxPTR "); aborting to avoid deadlock",

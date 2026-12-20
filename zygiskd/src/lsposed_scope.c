@@ -1,22 +1,31 @@
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "constants.h"
 #include "lsposed_scope.h"
 #include "utils.h"
 
-#define LSPD_DB_PATH "/data/adb/lspd/config/modules_config.db"
-#define LSPD_WAL_PATH "/data/adb/lspd/config/modules_config.db-wal"
-#define PACKAGES_LIST_PATH "/data/system/packages.list"
+#define LSPD_CONFIG_DIR "/data/adb/lspd/config"
+#define LSPD_DB_PATH LSPD_CONFIG_DIR "/modules_config.db"
+#define LSPD_WAL_PATH LSPD_CONFIG_DIR "/modules_config.db-wal"
+#define SYSTEM_DIR "/data/system"
+#define PACKAGES_LIST_PATH SYSTEM_DIR "/packages.list"
 #define LSPD_MANAGER_PKG "org.lsposed.manager"
-#define LSPD_STAT_INTERVAL_SEC 2
-#define PKG_LIST_STAT_INTERVAL_SEC 5
+#define LSPD_FALLBACK_INTERVAL_MS 30000
+#define LSPD_DEBOUNCE_MS 150
+#define LSPD_WARMUP_WAIT_MS 200
 #define LSPD_UID_STRIDE 100000u
 #define LSPD_ANY_USER UINT32_MAX
 #define LSPD_SQLITE_OPEN_READONLY 0x00000001
@@ -99,28 +108,57 @@ struct file_sig {
   int64_t size;
 };
 
-struct scope_cache {
+struct scope_table {
   struct scope_entry *slots;
   size_t cap;
   size_t count;
   bool loaded;
-  time_t last_check_sec;
-  time_t last_warn_sec;
-  struct file_sig db_sig;
-  struct file_sig wal_sig;
+  uint32_t refcnt;
 };
 
-struct pkg_cache {
+struct pkg_table {
   struct pkg_node **buckets;
   size_t bucket_count;
   bool loaded;
-  time_t last_check_sec;
-  struct file_sig sig;
+  uint32_t refcnt;
+};
+
+struct lsposed_snapshot {
+  struct scope_table *scope;
+  struct pkg_table *pkg;
+  uint32_t refcnt;
+  uint64_t generation;
 };
 
 static struct sqlite_api g_sqlite;
-static struct scope_cache g_cache;
-static struct pkg_cache g_pkg_cache;
+
+static pthread_rwlock_t g_snap_lock = PTHREAD_RWLOCK_INITIALIZER;
+static struct lsposed_snapshot *g_snapshot = NULL;
+
+/* Background thread state (accessed only by bg thread, except start/stop flags) */
+static pthread_t g_bg_thread;
+static bool g_bg_started = false;
+static bool g_bg_stop = false;
+static int g_wake_pipe[2] = { -1, -1 };
+
+static pthread_mutex_t g_warmup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_warmup_cond;
+static pthread_once_t g_warmup_init_once = PTHREAD_ONCE_INIT;
+static bool g_warmup_done = false;
+
+static void warmup_cond_init(void) {
+  pthread_condattr_t attr;
+  pthread_condattr_init(&attr);
+  (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+  pthread_cond_init(&g_warmup_cond, &attr);
+  pthread_condattr_destroy(&attr);
+}
+
+static struct file_sig g_last_db_sig;
+static struct file_sig g_last_wal_sig;
+static struct file_sig g_last_pkg_sig;
+static time_t g_last_warn_sec = 0;
+static uint64_t g_next_gen = 1;
 
 static uint32_t hash_entry(uint32_t user_id, const char *pkg, size_t len) {
   uint32_t h = 2166136261u;
@@ -201,12 +239,79 @@ static bool sig_equal(const struct file_sig *a, const struct file_sig *b) {
          a->size == b->size;
 }
 
-static void free_table(struct scope_entry *slots, size_t cap) {
+static void free_scope_slots(struct scope_entry *slots, size_t cap) {
   if (!slots) return;
   for (size_t i = 0; i < cap; i++) {
     free(slots[i].pkg);
   }
   free(slots);
+}
+
+static void scope_table_retain(struct scope_table *t) {
+  if (t) __atomic_add_fetch(&t->refcnt, 1u, __ATOMIC_RELAXED);
+}
+
+static void scope_table_release(struct scope_table *t) {
+  if (!t) return;
+  if (__atomic_sub_fetch(&t->refcnt, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    free_scope_slots(t->slots, t->cap);
+    free(t);
+  }
+}
+
+static void free_pkg_buckets(struct pkg_node **buckets, size_t bucket_count) {
+  if (!buckets) return;
+  for (size_t i = 0; i < bucket_count; i++) {
+    struct pkg_node *cur = buckets[i];
+    while (cur) {
+      struct pkg_node *next = cur->next;
+      free(cur);
+      cur = next;
+    }
+  }
+  free(buckets);
+}
+
+static void pkg_table_retain(struct pkg_table *t) {
+  if (t) __atomic_add_fetch(&t->refcnt, 1u, __ATOMIC_RELAXED);
+}
+
+static void pkg_table_release(struct pkg_table *t) {
+  if (!t) return;
+  if (__atomic_sub_fetch(&t->refcnt, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    free_pkg_buckets(t->buckets, t->bucket_count);
+    free(t);
+  }
+}
+
+static void snapshot_retain(struct lsposed_snapshot *s) {
+  if (s) __atomic_add_fetch(&s->refcnt, 1u, __ATOMIC_RELAXED);
+}
+
+static void snapshot_release(struct lsposed_snapshot *s) {
+  if (!s) return;
+  if (__atomic_sub_fetch(&s->refcnt, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    scope_table_release(s->scope);
+    pkg_table_release(s->pkg);
+    free(s);
+  }
+}
+
+static struct lsposed_snapshot *snapshot_acquire(void) {
+  pthread_rwlock_rdlock(&g_snap_lock);
+  struct lsposed_snapshot *s = g_snapshot;
+  if (s) snapshot_retain(s);
+  pthread_rwlock_unlock(&g_snap_lock);
+  return s;
+}
+
+static void snapshot_publish(struct lsposed_snapshot *next) {
+  struct lsposed_snapshot *old = NULL;
+  pthread_rwlock_wrlock(&g_snap_lock);
+  old = g_snapshot;
+  g_snapshot = next;
+  pthread_rwlock_unlock(&g_snap_lock);
+  snapshot_release(old);
 }
 
 static bool table_insert(struct scope_entry **slots_p, size_t *cap_p, size_t *count_p,
@@ -255,110 +360,22 @@ static bool table_insert(struct scope_entry **slots_p, size_t *cap_p, size_t *co
   return true;
 }
 
-static bool table_contains(const struct scope_cache *c, const char *pkg, size_t pkg_len, uint32_t user_id) {
-  if (!c->slots || c->cap == 0) return false;
+static bool table_contains(const struct scope_table *t, const char *pkg, size_t pkg_len, uint32_t user_id) {
+  if (!t || !t->slots || t->cap == 0) return false;
 
   uint32_t h = hash_entry(user_id, pkg, pkg_len);
-  size_t mask = c->cap - 1u;
+  size_t mask = t->cap - 1u;
   size_t idx = (size_t)h & mask;
-  while (c->slots[idx].pkg) {
-    if (c->slots[idx].hash == h &&
-        c->slots[idx].user_id == user_id &&
-        c->slots[idx].len == pkg_len &&
-        memcmp(c->slots[idx].pkg, pkg, pkg_len) == 0) {
+  while (t->slots[idx].pkg) {
+    if (t->slots[idx].hash == h &&
+        t->slots[idx].user_id == user_id &&
+        t->slots[idx].len == pkg_len &&
+        memcmp(t->slots[idx].pkg, pkg, pkg_len) == 0) {
       return true;
     }
     idx = (idx + 1u) & mask;
   }
   return false;
-}
-
-static void free_pkg_buckets(struct pkg_node **buckets, size_t bucket_count) {
-  if (!buckets) return;
-  for (size_t i = 0; i < bucket_count; i++) {
-    struct pkg_node *cur = buckets[i];
-    while (cur) {
-      struct pkg_node *next = cur->next;
-      free(cur);
-      cur = next;
-    }
-  }
-  free(buckets);
-}
-
-static void refresh_pkg_cache_if_needed(time_t now_sec) {
-  if (g_pkg_cache.last_check_sec != 0 &&
-      now_sec >= g_pkg_cache.last_check_sec &&
-      (now_sec - g_pkg_cache.last_check_sec) < PKG_LIST_STAT_INTERVAL_SEC) {
-    return;
-  }
-  g_pkg_cache.last_check_sec = now_sec;
-
-  struct file_sig sig;
-  read_file_sig(PACKAGES_LIST_PATH, &sig);
-  if (!sig.exists) {
-    if (g_pkg_cache.loaded) {
-      free_pkg_buckets(g_pkg_cache.buckets, g_pkg_cache.bucket_count);
-      g_pkg_cache.buckets = NULL;
-      g_pkg_cache.bucket_count = 0;
-      g_pkg_cache.loaded = false;
-    }
-    g_pkg_cache.sig = sig;
-    return;
-  }
-
-  if (g_pkg_cache.loaded && sig_equal(&sig, &g_pkg_cache.sig)) {
-    return;
-  }
-
-  FILE *fp = fopen(PACKAGES_LIST_PATH, "r");
-  if (!fp) return;
-
-  const size_t bucket_count = 1024u;
-  struct pkg_node **new_buckets = (struct pkg_node **)calloc(bucket_count, sizeof(*new_buckets));
-  if (!new_buckets) {
-    fclose(fp);
-    return;
-  }
-
-  char line[1024];
-  bool ok = true;
-  while (fgets(line, sizeof(line), fp)) {
-    char *sp = strchr(line, ' ');
-    if (!sp) continue;
-    size_t pkg_len = (size_t)(sp - line);
-    if (pkg_len == 0) continue;
-
-    char *end = NULL;
-    unsigned long uid_val = strtoul(sp + 1, &end, 10);
-    if (end == sp + 1 || uid_val < 10000ul || uid_val >= 20000ul) continue;
-
-    struct pkg_node *node = (struct pkg_node *)malloc(sizeof(*node) + pkg_len + 1u);
-    if (!node) {
-      ok = false;
-      break;
-    }
-    memcpy(node->pkg, line, pkg_len);
-    node->pkg[pkg_len] = '\0';
-    node->len = pkg_len;
-    node->app_id = (uint32_t)uid_val;
-
-    size_t bidx = (size_t)node->app_id & (bucket_count - 1u);
-    node->next = new_buckets[bidx];
-    new_buckets[bidx] = node;
-  }
-  fclose(fp);
-
-  if (!ok) {
-    free_pkg_buckets(new_buckets, bucket_count);
-    return;
-  }
-
-  free_pkg_buckets(g_pkg_cache.buckets, g_pkg_cache.bucket_count);
-  g_pkg_cache.buckets = new_buckets;
-  g_pkg_cache.bucket_count = bucket_count;
-  g_pkg_cache.loaded = true;
-  g_pkg_cache.sig = sig;
 }
 
 static bool load_scope_rows(struct sqlite3 *db, const char *sql, bool has_user_id,
@@ -392,43 +409,104 @@ static bool load_scope_rows(struct sqlite3 *db, const char *sql, bool has_user_i
   return ok && rc == LSPD_SQLITE_DONE;
 }
 
-static void refresh_cache_if_needed(time_t now_sec) {
-  if (g_cache.last_check_sec != 0 &&
-      now_sec >= g_cache.last_check_sec &&
-      (now_sec - g_cache.last_check_sec) < LSPD_STAT_INTERVAL_SEC) {
-    return;
+static struct pkg_table *build_pkg_table_if_changed(bool *changed_out) {
+  *changed_out = false;
+
+  struct file_sig sig;
+  read_file_sig(PACKAGES_LIST_PATH, &sig);
+
+  if (sig_equal(&sig, &g_last_pkg_sig)) {
+    return NULL;
   }
-  g_cache.last_check_sec = now_sec;
+
+  if (!sig.exists) {
+    g_last_pkg_sig = sig;
+    *changed_out = true;
+    return NULL; /* signals cleared/unavailable */
+  }
+
+  FILE *fp = fopen(PACKAGES_LIST_PATH, "r");
+  if (!fp) return NULL;
+
+  const size_t bucket_count = 1024u;
+  struct pkg_node **new_buckets = (struct pkg_node **)calloc(bucket_count, sizeof(*new_buckets));
+  if (!new_buckets) {
+    fclose(fp);
+    return NULL;
+  }
+
+  char line[1024];
+  bool ok = true;
+  while (fgets(line, sizeof(line), fp)) {
+    char *sp = strchr(line, ' ');
+    if (!sp) continue;
+    size_t pkg_len = (size_t)(sp - line);
+    if (pkg_len == 0) continue;
+
+    char *end = NULL;
+    unsigned long uid_val = strtoul(sp + 1, &end, 10);
+    if (end == sp + 1 || uid_val < 10000ul || uid_val >= 20000ul) continue;
+
+    struct pkg_node *node = (struct pkg_node *)malloc(sizeof(*node) + pkg_len + 1u);
+    if (!node) {
+      ok = false;
+      break;
+    }
+    memcpy(node->pkg, line, pkg_len);
+    node->pkg[pkg_len] = '\0';
+    node->len = pkg_len;
+    node->app_id = (uint32_t)uid_val;
+
+    size_t bidx = (size_t)node->app_id & (bucket_count - 1u);
+    node->next = new_buckets[bidx];
+    new_buckets[bidx] = node;
+  }
+  fclose(fp);
+
+  if (!ok) {
+    free_pkg_buckets(new_buckets, bucket_count);
+    return NULL;
+  }
+
+  struct pkg_table *t = (struct pkg_table *)calloc(1, sizeof(*t));
+  if (!t) {
+    free_pkg_buckets(new_buckets, bucket_count);
+    return NULL;
+  }
+
+  t->buckets = new_buckets;
+  t->bucket_count = bucket_count;
+  t->loaded = true;
+  t->refcnt = 1u;
+  g_last_pkg_sig = sig;
+  *changed_out = true;
+  return t;
+}
+
+static struct scope_table *build_scope_table_if_changed(bool *changed_out) {
+  *changed_out = false;
 
   struct file_sig db_sig, wal_sig;
   read_file_sig(LSPD_DB_PATH, &db_sig);
   read_file_sig(LSPD_WAL_PATH, &wal_sig);
 
+  if (sig_equal(&db_sig, &g_last_db_sig) && sig_equal(&wal_sig, &g_last_wal_sig)) {
+    return NULL;
+  }
+
   if (!db_sig.exists) {
-    if (g_cache.loaded) {
-      free_table(g_cache.slots, g_cache.cap);
-      g_cache.slots = NULL;
-      g_cache.cap = 0;
-      g_cache.count = 0;
-      g_cache.loaded = false;
-    }
-    g_cache.db_sig = db_sig;
-    g_cache.wal_sig = wal_sig;
-    return;
+    g_last_db_sig = db_sig;
+    g_last_wal_sig = wal_sig;
+    *changed_out = true;
+    return NULL; /* signals cleared/unavailable */
   }
 
-  if (g_cache.loaded &&
-      sig_equal(&db_sig, &g_cache.db_sig) &&
-      sig_equal(&wal_sig, &g_cache.wal_sig)) {
-    return;
-  }
-
-  if (!ensure_sqlite_api()) return;
+  if (!ensure_sqlite_api()) return NULL;
 
   struct sqlite3 *db = NULL;
   if (g_sqlite.open_v2(LSPD_DB_PATH, &db, LSPD_SQLITE_OPEN_READONLY, NULL) != LSPD_SQLITE_OK || !db) {
     if (db) g_sqlite.close_db(db);
-    return;
+    return NULL;
   }
   g_sqlite.busy_timeout(db, 50);
 
@@ -439,7 +517,7 @@ static void refresh_cache_if_needed(time_t now_sec) {
 
   bool ok = load_scope_rows(db, LSPD_SCOPE_SQL_V2, true, &new_slots, &new_cap, &new_count);
   if (!ok) {
-    free_table(new_slots, new_cap);
+    free_scope_slots(new_slots, new_cap);
     new_slots = NULL;
     new_cap = 0;
     new_count = 0;
@@ -448,13 +526,15 @@ static void refresh_cache_if_needed(time_t now_sec) {
   }
 
   if (!ok) {
-    if (now_sec - g_cache.last_warn_sec >= 30 || g_cache.last_warn_sec == 0) {
-      g_cache.last_warn_sec = now_sec;
+    struct timespec now;
+    time_t now_sec = (clock_gettime(CLOCK_MONOTONIC, &now) == 0) ? now.tv_sec : 0;
+    if (now_sec - g_last_warn_sec >= 30 || g_last_warn_sec == 0) {
+      g_last_warn_sec = now_sec;
       LOGW("lsposed_scope: failed to query scope db: %s", g_sqlite.errmsg(db));
     }
     g_sqlite.close_db(db);
-    free_table(new_slots, new_cap);
-    return;
+    free_scope_slots(new_slots, new_cap);
+    return NULL;
   }
 
   /* Also whitelist enabled LSPosed module packages so module processes remain injected. */
@@ -463,26 +543,256 @@ static void refresh_cache_if_needed(time_t now_sec) {
 
   g_sqlite.close_db(db);
 
-  free_table(g_cache.slots, g_cache.cap);
-  g_cache.slots = new_slots;
-  g_cache.cap = new_cap;
-  g_cache.count = new_count;
-  g_cache.loaded = true;
-  g_cache.db_sig = db_sig;
-  g_cache.wal_sig = wal_sig;
+  struct scope_table *t = (struct scope_table *)calloc(1, sizeof(*t));
+  if (!t) {
+    free_scope_slots(new_slots, new_cap);
+    return NULL;
+  }
+
+  t->slots = new_slots;
+  t->cap = new_cap;
+  t->count = new_count;
+  t->loaded = true;
+  t->refcnt = 1u;
+  g_last_db_sig = db_sig;
+  g_last_wal_sig = wal_sig;
+  *changed_out = true;
   LOGI("lsposed_scope: loaded %zu active entries (schema=%s)",
        new_count, used_legacy ? "legacy" : "v2");
+  return t;
 }
 
-static bool is_pkg_allowed(const char *pkg, size_t pkg_len, uint32_t user_id) {
+static void bg_refresh_once(void) {
+  bool scope_changed = false;
+  bool pkg_changed = false;
+
+  struct scope_table *new_scope = build_scope_table_if_changed(&scope_changed);
+  struct pkg_table *new_pkg = build_pkg_table_if_changed(&pkg_changed);
+
+  if (!scope_changed && !pkg_changed) {
+    return;
+  }
+
+  struct lsposed_snapshot *cur = snapshot_acquire();
+  struct lsposed_snapshot *next = (struct lsposed_snapshot *)calloc(1, sizeof(*next));
+  if (!next) {
+    scope_table_release(new_scope);
+    pkg_table_release(new_pkg);
+    snapshot_release(cur);
+    return;
+  }
+
+  if (scope_changed) {
+    next->scope = new_scope;
+  } else if (cur && cur->scope) {
+    scope_table_retain(cur->scope);
+    next->scope = cur->scope;
+  }
+
+  if (pkg_changed) {
+    next->pkg = new_pkg;
+  } else if (cur && cur->pkg) {
+    pkg_table_retain(cur->pkg);
+    next->pkg = cur->pkg;
+  }
+
+  next->refcnt = 1u;
+  next->generation = g_next_gen++;
+
+  snapshot_publish(next);
+  snapshot_release(cur);
+}
+
+static bool drain_inotify(int ifd, int *wd_lspd, int *wd_sys) {
+  char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+  bool relevant = false;
+
+  for (;;) {
+    ssize_t n = read(ifd, buf, sizeof(buf));
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      break;
+    }
+
+    const char *p = buf;
+    while (p < buf + n) {
+      const struct inotify_event *ev = (const struct inotify_event *)p;
+      if (ev->len > 0) {
+        if (*wd_lspd >= 0 && ev->wd == *wd_lspd) {
+          if (strncmp(ev->name, "modules_config.db", 17) == 0) {
+            relevant = true;
+          }
+        } else if (*wd_sys >= 0 && ev->wd == *wd_sys) {
+          if (strncmp(ev->name, "packages.list", 13) == 0) {
+            relevant = true;
+          }
+        }
+      }
+      if ((ev->mask & (IN_IGNORED | IN_DELETE_SELF)) != 0) {
+        if (*wd_lspd >= 0 && ev->wd == *wd_lspd) {
+          *wd_lspd = -1;
+        }
+        if (*wd_sys >= 0 && ev->wd == *wd_sys) {
+          *wd_sys = -1;
+        }
+        relevant = true;
+      }
+      p += sizeof(*ev) + ev->len;
+    }
+  }
+
+  return relevant;
+}
+
+static void *bg_refresh_thread(void *arg) {
+  (void)arg;
+
+  /* Initial load / warmup */
+  bg_refresh_once();
+
+  pthread_mutex_lock(&g_warmup_lock);
+  g_warmup_done = true;
+  pthread_cond_broadcast(&g_warmup_cond);
+  pthread_mutex_unlock(&g_warmup_lock);
+
+  int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  int wd_lspd = -1;
+  int wd_sys = -1;
+  const uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF;
+
+  if (ifd >= 0) {
+    wd_lspd = inotify_add_watch(ifd, LSPD_CONFIG_DIR, mask);
+    wd_sys = inotify_add_watch(ifd, SYSTEM_DIR, mask);
+  }
+
+  bool pending_refresh = false;
+  while (!__atomic_load_n(&g_bg_stop, __ATOMIC_ACQUIRE)) {
+    struct pollfd pfds[2];
+    nfds_t nfds = 0;
+    int wake_idx = -1;
+    int inotify_idx = -1;
+
+    if (g_wake_pipe[0] >= 0) {
+      wake_idx = (int)nfds;
+      pfds[nfds].fd = g_wake_pipe[0];
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+    if (ifd >= 0) {
+      inotify_idx = (int)nfds;
+      pfds[nfds].fd = ifd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
+
+    int timeout_ms = pending_refresh ? LSPD_DEBOUNCE_MS : LSPD_FALLBACK_INTERVAL_MS;
+    int rc = poll(pfds, nfds, timeout_ms);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+
+    if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0) {
+      char drain[64];
+      (void)read(g_wake_pipe[0], drain, sizeof(drain));
+      if (__atomic_load_n(&g_bg_stop, __ATOMIC_ACQUIRE)) break;
+    }
+
+    if (inotify_idx >= 0 && (pfds[inotify_idx].revents & POLLIN) != 0) {
+      if (drain_inotify(ifd, &wd_lspd, &wd_sys)) {
+        pending_refresh = true;
+      }
+      continue;
+    }
+
+    /* Timeout reached: either debounce expired or 30s fallback check */
+    if (ifd >= 0) {
+      if (wd_lspd < 0) wd_lspd = inotify_add_watch(ifd, LSPD_CONFIG_DIR, mask);
+      if (wd_sys < 0) wd_sys = inotify_add_watch(ifd, SYSTEM_DIR, mask);
+    }
+
+    pending_refresh = false;
+    bg_refresh_once();
+  }
+
+  if (ifd >= 0) close(ifd);
+  return NULL;
+}
+
+void lsposed_scope_start(void) {
+  if (g_bg_started) return;
+
+  if (pipe2(g_wake_pipe, O_NONBLOCK | O_CLOEXEC) == -1) {
+    g_wake_pipe[0] = -1;
+    g_wake_pipe[1] = -1;
+  }
+
+  pthread_once(&g_warmup_init_once, warmup_cond_init);
+  __atomic_store_n(&g_bg_stop, false, __ATOMIC_RELEASE);
+  pthread_mutex_lock(&g_warmup_lock);
+  g_warmup_done = false;
+  pthread_mutex_unlock(&g_warmup_lock);
+
+  if (pthread_create(&g_bg_thread, NULL, bg_refresh_thread, NULL) != 0) {
+    LOGW("lsposed_scope: failed to start background refresh thread");
+    if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);
+    if (g_wake_pipe[1] >= 0) close(g_wake_pipe[1]);
+    g_wake_pipe[0] = -1;
+    g_wake_pipe[1] = -1;
+    return;
+  }
+  g_bg_started = true;
+
+  /* Brief warmup wait so early processes avoid cold-start parsing. */
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+    long nsec = ts.tv_nsec + (long)LSPD_WARMUP_WAIT_MS * 1000000L;
+    ts.tv_sec += nsec / 1000000000L;
+    ts.tv_nsec = nsec % 1000000000L;
+    pthread_mutex_lock(&g_warmup_lock);
+    while (!g_warmup_done) {
+      if (pthread_cond_timedwait(&g_warmup_cond, &g_warmup_lock, &ts) == ETIMEDOUT) {
+        break;
+      }
+    }
+    pthread_mutex_unlock(&g_warmup_lock);
+  }
+}
+
+void lsposed_scope_stop(void) {
+  if (g_bg_started) {
+    __atomic_store_n(&g_bg_stop, true, __ATOMIC_RELEASE);
+    if (g_wake_pipe[1] >= 0) {
+      char b = 1;
+      (void)write(g_wake_pipe[1], &b, 1);
+    }
+    pthread_join(g_bg_thread, NULL);
+    g_bg_started = false;
+  }
+
+  if (g_wake_pipe[0] >= 0) {
+    close(g_wake_pipe[0]);
+    g_wake_pipe[0] = -1;
+  }
+  if (g_wake_pipe[1] >= 0) {
+    close(g_wake_pipe[1]);
+    g_wake_pipe[1] = -1;
+  }
+
+  snapshot_publish(NULL);
+}
+
+static bool is_pkg_allowed(const struct scope_table *scope, const char *pkg, size_t pkg_len, uint32_t user_id) {
   if (pkg_len == (sizeof(LSPD_MANAGER_PKG) - 1u) &&
       memcmp(pkg, LSPD_MANAGER_PKG, pkg_len) == 0) {
     return true;
   }
-  if (table_contains(&g_cache, pkg, pkg_len, LSPD_ANY_USER)) {
+  if (table_contains(scope, pkg, pkg_len, LSPD_ANY_USER)) {
     return true;
   }
-  return table_contains(&g_cache, pkg, pkg_len, user_id);
+  return table_contains(scope, pkg, pkg_len, user_id);
 }
 
 bool lsposed_should_skip_process(uint32_t uid, const char *process) {
@@ -495,48 +805,56 @@ bool lsposed_should_skip_process(uint32_t uid, const char *process) {
   size_t prefix_len = colon ? (size_t)(colon - process) : strlen(process);
   if (prefix_len == 0) return false;
 
-  time_t now_sec = 0;
-  struct timespec now;
-  if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-    now_sec = now.tv_sec;
+  struct lsposed_snapshot *snap = snapshot_acquire();
+  if (!snap || !snap->scope || !snap->scope->loaded) {
+    snapshot_release(snap);
+    return false;
   }
-
-  refresh_cache_if_needed(now_sec);
-  if (!g_cache.loaded) return false;
 
   uint32_t user_id = uid / LSPD_UID_STRIDE;
+  bool skip = false;
 
-  refresh_pkg_cache_if_needed(now_sec);
-  if (!g_pkg_cache.loaded || !g_pkg_cache.buckets || g_pkg_cache.bucket_count == 0) {
+  const struct pkg_table *pkg = snap->pkg;
+  if (!pkg || !pkg->loaded || !pkg->buckets || pkg->bucket_count == 0) {
     /* Fall back to exact process prefix when packages.list is unavailable. */
-    return !is_pkg_allowed(process, prefix_len, user_id);
+    skip = !is_pkg_allowed(snap->scope, process, prefix_len, user_id);
+    snapshot_release(snap);
+    return skip;
   }
 
-  size_t bidx = (size_t)app_id & (g_pkg_cache.bucket_count - 1u);
+  size_t bidx = (size_t)app_id & (pkg->bucket_count - 1u);
   size_t pkg_count = 0;
   bool any_allowed = false;
+  bool exact_matched = false;
 
-  for (const struct pkg_node *node = g_pkg_cache.buckets[bidx]; node; node = node->next) {
+  for (const struct pkg_node *node = pkg->buckets[bidx]; node; node = node->next) {
     if (node->app_id != app_id) continue;
 
     /* Exact match on process prefix avoids leaking scope across shared-UID packages. */
     if (node->len == prefix_len && memcmp(node->pkg, process, prefix_len) == 0) {
-      return !is_pkg_allowed(node->pkg, node->len, user_id);
+      skip = !is_pkg_allowed(snap->scope, node->pkg, node->len, user_id);
+      exact_matched = true;
+      break;
     }
 
     pkg_count++;
-    if (!any_allowed && is_pkg_allowed(node->pkg, node->len, user_id)) {
+    if (!any_allowed && is_pkg_allowed(snap->scope, node->pkg, node->len, user_id)) {
       any_allowed = true;
     }
   }
 
-  /* Custom android:process name without a matching package prefix:
-   * - Single-package UID: exact decision for that package.
-   * - Shared UID: ambiguous, so skip only if none of its packages are allowed. */
-  if (pkg_count > 0u) {
-    return !any_allowed;
+  if (!exact_matched) {
+    /* Custom android:process name without a matching package prefix:
+     * - Single-package UID: exact decision for that package.
+     * - Shared UID: ambiguous, so skip only if none of its packages are allowed. */
+    if (pkg_count > 0u) {
+      skip = !any_allowed;
+    } else {
+      /* app_id not found in packages.list: fail open. */
+      skip = false;
+    }
   }
 
-  /* app_id not found in packages.list: fail open. */
-  return false;
+  snapshot_release(snap);
+  return skip;
 }

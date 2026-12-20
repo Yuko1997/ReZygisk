@@ -5,6 +5,8 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
@@ -197,7 +199,7 @@ int unix_listener_from_path(const char *restrict path) {
     return -1;
   }
 
-  if (listen(socket_fd, 2) == -1) {
+  if (listen(socket_fd, 128) == -1) {
     LOGE("listen: %s", strerror(errno));
 
     close(socket_fd);
@@ -287,14 +289,48 @@ int read_fd(int fd) {
   return sendfd;
 }
 
-#define write_func(type)                    \
-  ssize_t write_## type(int fd, type val) { \
-    return write(fd, &val, sizeof(type));   \
+static ssize_t write_loop(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t total = 0;
+  while (total < len) {
+    ssize_t n = write(fd, p + total, len - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) {
+      return (ssize_t)total;
+    }
+    total += (size_t)n;
+  }
+  return (ssize_t)total;
+}
+
+static ssize_t read_loop(int fd, void *buf, size_t len) {
+  uint8_t *p = (uint8_t *)buf;
+  size_t total = 0;
+  while (total < len) {
+    ssize_t n = read(fd, p + total, len - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) {
+      return (ssize_t)total;
+    }
+    total += (size_t)n;
+  }
+  return (ssize_t)total;
+}
+
+#define write_func(type)                         \
+  ssize_t write_## type(int fd, type val) {      \
+    return write_loop(fd, &val, sizeof(type));   \
   }
 
-#define read_func(type)                     \
-  ssize_t read_## type(int fd, type *val) { \
-    return read(fd, val, sizeof(type));     \
+#define read_func(type)                          \
+  ssize_t read_## type(int fd, type *val) {      \
+    return read_loop(fd, val, sizeof(type));     \
   }
 
 write_func(size_t)
@@ -308,15 +344,15 @@ read_func(uint8_t)
 
 ssize_t write_string(int fd, const char *restrict str) {
   size_t str_len = strlen(str);
-  ssize_t written_bytes = write(fd, &str_len, sizeof(size_t));
-  if (written_bytes != sizeof(size_t)) {
+  ssize_t written_bytes = write_loop(fd, &str_len, sizeof(size_t));
+  if (written_bytes != (ssize_t)sizeof(size_t)) {
     LOGE("Failed to write string length: Not all bytes were written (%zd != %zu).", written_bytes, sizeof(size_t));
 
     return -1;
   }
 
-  written_bytes = write(fd, str, str_len);
-  if ((size_t)written_bytes != str_len) {
+  written_bytes = write_loop(fd, str, str_len);
+  if (written_bytes < 0 || (size_t)written_bytes != str_len) {
     LOGE("Failed to write string: Not all bytes were written.");
 
     return -1;
@@ -326,8 +362,10 @@ ssize_t write_string(int fd, const char *restrict str) {
 }
 
 ssize_t read_string(int fd, char *restrict buf, size_t buf_size) {
+  if (buf_size == 0) return -1;
+
   size_t str_len = 0;
-  ssize_t read_bytes = read(fd, &str_len, sizeof(size_t));
+  ssize_t read_bytes = read_loop(fd, &str_len, sizeof(size_t));
   if (read_bytes != (ssize_t)sizeof(size_t)) {
     LOGE("Failed to read string length: Not all bytes were read (%zd != %zu).", read_bytes, sizeof(size_t));
 
@@ -340,14 +378,14 @@ ssize_t read_string(int fd, char *restrict buf, size_t buf_size) {
     return -1;
   }
 
-  read_bytes = read(fd, buf, str_len);
-  if (read_bytes != (ssize_t)str_len) {
+  read_bytes = read_loop(fd, buf, str_len);
+  if (read_bytes < 0 || (size_t)read_bytes != str_len) {
     LOGE("Failed to read string: Promised bytes doesn't exist (%zd != %zu).", read_bytes, str_len);
 
     return -1;
   }
 
-  if (str_len > 0) buf[str_len] = '\0';
+  buf[str_len] = '\0';
 
   return read_bytes;
 }
@@ -382,17 +420,25 @@ bool exec_command(char *restrict buf, size_t len, const char *restrict file, con
     */
     execv(file, (char *const *)argv);
 
-    LOGE("execv failed: %s", strerror(errno));
     _exit(1);
   } else {
     close(link[1]);
 
-    ssize_t nbytes = read(link[0], buf, len);
-    if (nbytes > 0) buf[nbytes - 1] = '\0';
-    /* INFO: If something went wrong, at least we must ensure it is NULL-terminated */
-    else buf[0] = '\0';
+    ssize_t nbytes = -1;
+    if (len > 0) {
+      do {
+        nbytes = read(link[0], buf, len);
+      } while (nbytes == -1 && errno == EINTR);
+      if (nbytes > 0) {
+        size_t idx = (size_t)nbytes - 1u;
+        buf[idx] = '\0';
+      } else {
+        /* INFO: If something went wrong, at least we must ensure it is NULL-terminated */
+        buf[0] = '\0';
+      }
+    }
 
-    wait(NULL);
+    while (waitpid(pid, NULL, 0) == -1 && errno == EINTR) {}
 
     close(link[0]);
   }
@@ -419,39 +465,17 @@ bool check_unix_socket(int fd, bool block) {
 
 /* INFO: Cannot use restrict here as execv does not have restrict */
 int non_blocking_execv(const char *restrict file, char *const argv[]) {
-  int link[2];
-  pid_t pid;
-
-  if (pipe(link) == -1) {
-    LOGE("pipe: %s", strerror(errno));
-
-    return -1;
-  }
-
-  if ((pid = fork()) == -1) {
-    LOGE("fork: %s", strerror(errno));
-
-    close(link[0]);
-    close(link[1]);
-
+  pid_t pid = fork();
+  if (pid == -1) {
     return -1;
   }
 
   if (pid == 0) {
-    dup2(link[1], STDOUT_FILENO);
-    close(link[0]);
-    close(link[1]);
-
     execv(file, argv);
-
     _exit(1);
-  } else {
-    close(link[1]);
-
-    return link[0];
   }
 
-  return -1;
+  return 0;
 }
 
 void stringify_root_impl_name(struct root_impl impl, char *restrict output) {
@@ -733,17 +757,106 @@ bool umount_root(struct root_impl impl) {
   return true;
 }
 
+static ssize_t read_uint8_timeout(int fd, uint8_t *out, int timeout_ms) {
+  struct pollfd pfd = {
+    .fd = fd,
+    .events = POLLIN,
+    .revents = 0
+  };
+  int rc;
+  do {
+    rc = poll(&pfd, 1, timeout_ms);
+  } while (rc == -1 && errno == EINTR);
+  if (rc <= 0) {
+    if (rc == 0) errno = ETIMEDOUT;
+    return -1;
+  }
+  return read_loop(fd, out, sizeof(*out));
+}
+
 int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl impl) {
+  static pthread_mutex_t mns_lock = PTHREAD_MUTEX_INITIALIZER;
   static int clean_namespace_fd = -1;
   static int mounted_namespace_fd = -1;
+  const int handshake_timeout_ms = 5000;
 
-  if (mns_state == Clean && clean_namespace_fd != -1) return clean_namespace_fd;
-  if (mns_state == Mounted && mounted_namespace_fd != -1) return mounted_namespace_fd;
+  pthread_mutex_lock(&mns_lock);
+
+  if (mns_state == Clean && clean_namespace_fd != -1) {
+    int fd = clean_namespace_fd;
+    pthread_mutex_unlock(&mns_lock);
+    return fd;
+  }
+  if (mns_state == Mounted && mounted_namespace_fd != -1) {
+    int fd = mounted_namespace_fd;
+    pthread_mutex_unlock(&mns_lock);
+    return fd;
+  }
+
+  /* Prepare target mnt ns fd and unmount target list BEFORE fork()
+     so the child process stays strictly async-signal-safe. */
+  char target_ns_path[PATH_MAX];
+  snprintf(target_ns_path, sizeof(target_ns_path), "/proc/%d/ns/mnt", pid);
+  int target_ns_fd = open(target_ns_path, O_RDONLY | O_CLOEXEC);
+  if (target_ns_fd == -1) {
+    LOGE("Failed to open %s: %s", target_ns_path, strerror(errno));
+    pthread_mutex_unlock(&mns_lock);
+    return -1;
+  }
+
+  struct mountinfos mounts = { 0 };
+  const char **umount_targets = NULL;
+  size_t umount_count = 0;
+
+  if (mns_state == Clean) {
+    char pid_str[16];
+    snprintf(pid_str, sizeof(pid_str), "%d", pid);
+    if (!parse_mountinfo(pid_str, &mounts)) {
+      LOGE("Failed to parse mountinfo for pid %d", pid);
+      close(target_ns_fd);
+      pthread_mutex_unlock(&mns_lock);
+      return -1;
+    }
+
+    const char *source_name = "magisk";
+    if (impl.impl == KernelSU) source_name = "KSU";
+    else if (impl.impl == APatch) source_name = "APatch";
+
+    if (mounts.length > 0) {
+      umount_targets = (const char **)malloc(mounts.length * sizeof(*umount_targets));
+      if (!umount_targets) {
+        LOGE("Failed to allocate umount target list");
+        free_mounts(&mounts);
+        close(target_ns_fd);
+        pthread_mutex_unlock(&mns_lock);
+        return -1;
+      }
+
+      /* Store in reverse order so child only iterates forward calling umount2. */
+      for (size_t i = mounts.length; i > 0; i--) {
+        struct mountinfo m = mounts.mounts[i - 1];
+        bool should_unmount = false;
+        if (strcmp(m.source, source_name) == 0 || (impl.impl == Magisk && strcmp(m.source, "worker") == 0))
+          should_unmount = true;
+        if (strncmp(m.target, "/data/adb/modules", strlen("/data/adb/modules")) == 0)
+          should_unmount = true;
+        if (strncmp(m.root, "/adb/modules/", strlen("/adb/modules/")) == 0)
+          should_unmount = true;
+        if (should_unmount) {
+          umount_targets[umount_count++] = m.target;
+        }
+      }
+    }
+  }
 
   int sockets[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == -1) {
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == -1) {
     LOGE("socketpair: %s", strerror(errno));
 
+    free(umount_targets);
+    if (mns_state == Clean) free_mounts(&mounts);
+    close(target_ns_fd);
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
@@ -756,110 +869,133 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
 
     close(socket_parent);
     close(socket_child);
+    free(umount_targets);
+    if (mns_state == Clean) free_mounts(&mounts);
+    close(target_ns_fd);
 
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
   if (fork_pid == 0) {
+    /* Child process: ONLY async-signal-safe calls allowed here. */
     close(socket_parent);
 
-    if (switch_mount_namespace(pid) == false) {
-      LOGE("Failed to switch mount namespace");
-
-      if (write_uint8_t(socket_child, 0) == -1)
-        LOGE("Failed to write to socket_child: %s", strerror(errno));
-
-      goto finalize_mns_fork;
+    uint8_t ok = 0;
+    if (setns(target_ns_fd, CLONE_NEWNS) == -1) {
+      (void)write_loop(socket_child, &ok, sizeof(ok));
+      close(target_ns_fd);
+      close(socket_child);
+      _exit(0);
     }
+    close(target_ns_fd);
 
     if (mns_state == Clean) {
-      unshare(CLONE_NEWNS);
+      if (unshare(CLONE_NEWNS) == -1) {
+        (void)write_loop(socket_child, &ok, sizeof(ok));
+        close(socket_child);
+        _exit(0);
+      }
 
-      if (!umount_root(impl)) {
-        LOGE("Failed to umount root");
-
-        if (write_uint8_t(socket_child, 0) == -1)
-          LOGE("Failed to write to socket_child: %s", strerror(errno));
-
-        goto finalize_mns_fork;
+      for (size_t i = 0; i < umount_count; i++) {
+        (void)umount2(umount_targets[i], MNT_DETACH);
       }
     }
 
-    if (write_uint8_t(socket_child, 1) == -1) {
-      LOGE("Failed to write to socket_child: %s", strerror(errno));
-
+    ok = 1;
+    if (write_loop(socket_child, &ok, sizeof(ok)) != (ssize_t)sizeof(ok)) {
       close(socket_child);
-
       _exit(1);
     }
 
     uint8_t has_opened = 0;
-    if (read_uint8_t(socket_child, &has_opened) == -1)
-      LOGE("Failed to read from socket_child: %s", strerror(errno));
-
-    finalize_mns_fork:
-      close(socket_child);
-
-      _exit(0);
+    (void)read_loop(socket_child, &has_opened, sizeof(has_opened));
+    close(socket_child);
+    _exit(0);
   }
 
   close(socket_child);
+  close(target_ns_fd);
+  free(umount_targets);
+  if (mns_state == Clean) free_mounts(&mounts);
 
   uint8_t has_succeeded = 0;
-  if (read_uint8_t(socket_parent, &has_succeeded) == -1) {
+  if (read_uint8_timeout(socket_parent, &has_succeeded, handshake_timeout_ms) != (ssize_t)sizeof(has_succeeded)) {
     LOGE("Failed to read from socket_parent: %s", strerror(errno));
 
+    (void)kill(fork_pid, SIGKILL);
     close(socket_parent);
+    while (waitpid(fork_pid, NULL, 0) == -1 && errno == EINTR) {}
 
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
   if (!has_succeeded) {
-    LOGE("Failed to umount root");
+    LOGE("Failed to prepare mount namespace");
 
+    (void)kill(fork_pid, SIGKILL);
     close(socket_parent);
+    while (waitpid(fork_pid, NULL, 0) == -1 && errno == EINTR) {}
 
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
   char ns_path[PATH_MAX];
   snprintf(ns_path, PATH_MAX, "/proc/%d/ns/mnt", fork_pid);
 
-  int ns_fd = open(ns_path, O_RDONLY);
+  int ns_fd = open(ns_path, O_RDONLY | O_CLOEXEC);
   if (ns_fd == -1) {
     LOGE("open: %s", strerror(errno));
 
+    (void)kill(fork_pid, SIGKILL);
     close(socket_parent);
+    while (waitpid(fork_pid, NULL, 0) == -1 && errno == EINTR) {}
 
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
   uint8_t opened_signal = 1;
-  if (write_uint8_t(socket_parent, opened_signal) == -1) {
+  if (write_loop(socket_parent, &opened_signal, sizeof(opened_signal)) != (ssize_t)sizeof(opened_signal)) {
     LOGE("Failed to write to socket_parent: %s", strerror(errno));
 
+    (void)kill(fork_pid, SIGKILL);
     close(ns_fd);
     close(socket_parent);
+    while (waitpid(fork_pid, NULL, 0) == -1 && errno == EINTR) {}
 
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
   if (close(socket_parent) == -1) {
     LOGE("Failed to close socket_parent: %s", strerror(errno));
 
+    (void)kill(fork_pid, SIGKILL);
     close(ns_fd);
+    while (waitpid(fork_pid, NULL, 0) == -1 && errno == EINTR) {}
 
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
-  if (waitpid(fork_pid, NULL, 0) == -1) {
+  pid_t wp;
+  do {
+    wp = waitpid(fork_pid, NULL, 0);
+  } while (wp == -1 && errno == EINTR);
+  if (wp == -1) {
     LOGE("waitpid: %s", strerror(errno));
 
+    close(ns_fd);
+    pthread_mutex_unlock(&mns_lock);
     return -1;
   }
 
   if (mns_state == Clean) clean_namespace_fd = ns_fd;
   else if (mns_state == Mounted) mounted_namespace_fd = ns_fd;
 
+  pthread_mutex_unlock(&mns_lock);
   return ns_fd;
 }

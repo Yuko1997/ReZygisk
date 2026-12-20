@@ -22,6 +22,13 @@
   #define LOG_TAG "zygiskd" LP_SELECT("32", "64")
 #endif
 
+#ifdef DEBUG
+#define LOGD(...)                                               \
+  __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+#else
+#define LOGD(...) ((void)0)
+#endif
+
 #define LOGI(...)                                              \
   __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__); \
   printf(__VA_ARGS__)

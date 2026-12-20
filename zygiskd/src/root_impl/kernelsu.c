@@ -1,5 +1,7 @@
 #include <string.h>
 #include <errno.h>
+#include <pthread.h>
+#include <time.h>
 
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -213,11 +215,22 @@ bool ksu_uid_should_umount(uid_t uid) {
 }
 
 bool ksu_uid_is_manager(uid_t uid) {
-  /* INFO: If the manager UID is set, we can use it to check if the UID
-             is the manager UID, which is more reliable than checking
-             the KSU manager data directory, as spoofed builds of
-             KernelSU Next have different package names.
-  */
+  static pthread_mutex_t mgr_lock = PTHREAD_MUTEX_INITIALIZER;
+  static uid_t cached_mgr_app_id = 0;
+  static time_t cached_at_sec = 0;
+  const time_t ttl_sec = 20;
+
+  struct timespec now;
+  time_t now_sec = (clock_gettime(CLOCK_MONOTONIC, &now) == 0) ? now.tv_sec : 0;
+
+  pthread_mutex_lock(&mgr_lock);
+  if (cached_mgr_app_id != 0 && now_sec >= cached_at_sec && (now_sec - cached_at_sec) < ttl_sec) {
+    bool match = (APP_ID(uid) == cached_mgr_app_id);
+    pthread_mutex_unlock(&mgr_lock);
+    return match;
+  }
+
+  uid_t manager_app_id = 0;
   if (!ksu_uses_new_ksuctl) {
     if (supports_manager_uid_retrieval) {
       int reply_ok = 0;
@@ -225,29 +238,35 @@ bool ksu_uid_is_manager(uid_t uid) {
       uid_t manager_uid = 0;
       prctl(KSU_INSTALL_MAGIC1, CMD_GET_MANAGER_UID, &manager_uid, NULL, &reply_ok);
 
-      return APP_ID(uid) == APP_ID(manager_uid);
+      manager_app_id = APP_ID(manager_uid);
+    } else {
+      uid_t manager_uid = uid_from_pkg(ksu_manager_pkgs[variant]);
+      if (!manager_uid) {
+        LOGE("Failed to retrieve uid for %s", ksu_manager_pkgs[variant]);
+        pthread_mutex_unlock(&mgr_lock);
+        return false;
+      }
+      manager_app_id = manager_uid;
     }
-
-    uid_t manager_uid = uid_from_pkg(ksu_manager_pkgs[variant]);
-    if (!manager_uid) {
-      LOGE("Failed to retrieve uid for %s", ksu_manager_pkgs[variant]);
-
+  } else {
+    /* INFO: If it uses ioctl, it already has support to get manager UID operation */
+    struct ksu_get_manager_uid_cmd cmd;
+    if (ioctl(ksu_fd, KSU_IOCTL_GET_MANAGER_UID, &cmd) == -1) {
+      LOGE("Failed to ioctl KSU_IOCTL_GET_MANAGER_UID: %s\n", strerror(errno));
+      pthread_mutex_unlock(&mgr_lock);
       return false;
     }
 
-    return APP_ID(uid) == manager_uid;
+    /* INFO: KernelSU's IOCTL command already returns the app_id. */
+    manager_app_id = cmd.uid;
   }
 
-  /* INFO: If it uses ioctl, it already has support to get manager UID operation */
-  struct ksu_get_manager_uid_cmd cmd;
-  if (ioctl(ksu_fd, KSU_IOCTL_GET_MANAGER_UID, &cmd) == -1) {
-    LOGE("Failed to ioctl KSU_IOCTL_GET_MANAGER_UID: %s\n", strerror(errno));
-
-    return false;
+  if (manager_app_id != 0) {
+    cached_mgr_app_id = manager_app_id;
+    cached_at_sec = now_sec;
   }
-
-  /* INFO: KernelSU's IOCTL command already returns the app_id. */
-  return APP_ID(uid) == cmd.uid;
+  pthread_mutex_unlock(&mgr_lock);
+  return APP_ID(uid) == manager_app_id;
 }
 
 void ksu_cleanup(void) {
