@@ -342,10 +342,10 @@ static void rz_on_exec_probe(void *data, struct task_struct *task,
 static void rz_on_exit_probe(void *data, struct task_struct *task) {
     (void)data;
 
-    if (!task) return;
+    if (!task || task->pid != task->tgid) return;
     rz_fd_hide_on_exit(task);
 
-    if (!READ_ONCE(rz_lifecycle_enabled) || task->pid != task->tgid) return;
+    if (!READ_ONCE(rz_lifecycle_enabled)) return;
     if (!rz_untrack(task->pid, task->start_boottime)) return;
     if (!READ_ONCE(rz_emit_exit)) return;
 

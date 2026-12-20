@@ -147,18 +147,10 @@ static int __init rz_kernel_init(void) {
         goto err_rollback;
     }
 
-    if (rz_hide_module_enabled) {
-        ret = rz_module_hide_prepare();
-        if (ret) {
-            rz_pr_err("rezygisk_kernel: module hide failed: %d\n", ret);
-            goto err_rollback;
-        }
-    }
-
     /*
-     * Install uid_hide syscall hooks last, after every fallible init step has
-     * succeeded, so err_rollback can never leave a patched sys_call_table entry
-     * behind when do_init_module() frees the module.
+     * Install uid_hide syscall hooks after every other fallible init step so
+     * err_rollback can never leave a patched sys_call_table slot behind when
+     * do_init_module() frees the module.
      */
     ret = rz_uid_hide_init();
     if (ret) {
@@ -170,6 +162,21 @@ static int __init rz_kernel_init(void) {
     } else {
         rz_uid_hide_active = true;
         if (READ_ONCE(rz_uid_hide_enabled)) any = true;
+    }
+
+    /*
+     * Hide the module last, after every subsystem (including uid_hide) has
+     * settled, so err_rollback never runs after THIS_MODULE state/kobject are
+     * altered. If register_module_notifier() fails, warn and stay loaded so
+     * active uid_hide hooks are never torn down on a rollback path.
+     */
+    if (rz_hide_module_enabled) {
+        ret = rz_module_hide_prepare();
+        if (ret) {
+            rz_pr_warn("rezygisk_kernel: module hide failed: %d; staying visible\n",
+                       ret);
+            ret = 0;
+        }
     }
 
     rz_pr_info("rezygisk_kernel: loaded lifecycle=%u mnt_guard=%u fd_hide=%u inject=%u uid_hide=%u\n",

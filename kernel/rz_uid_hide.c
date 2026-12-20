@@ -189,8 +189,12 @@ static unsigned long rz_fixmap_va(unsigned long top, enum fixed_addresses idx) {
 
 static int rz_uid_patch_init(void) {
     unsigned long vmemmap_sym;
+    int ret;
 
     if (rz_patch_ready) return 0;
+
+    ret = rz_compat_uid_init();
+    if (ret) return ret;
 
     rz_text_start = rz_resolve_sym("_stext");
     rz_text_end = rz_resolve_sym("_end");
@@ -309,8 +313,11 @@ static int rz_patch_ro_ptr(unsigned long *slot, unsigned long new_val,
         .err = -EIO,
     };
 
+    int sm_ret;
+
     if (!slot || !rz_patch_ready) return -ENODEV;
-    rz_compat_stop_machine(rz_write_ro_ptr_stopped, &args, NULL);
+    sm_ret = rz_compat_stop_machine(rz_write_ro_ptr_stopped, &args, NULL);
+    if (sm_ret) return sm_ret;
     return args.err;
 }
 

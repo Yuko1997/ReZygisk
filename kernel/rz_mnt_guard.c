@@ -580,6 +580,11 @@ static int rz_uid_add_exempt(uid_t uid) {
         if (entry->uid == uid) goto out;
     }
 
+    if ((u32)atomic_read(&rz_exempt_count) >= RZ_MAX_EXEMPT_UIDS) {
+        ret = -ENOSPC;
+        goto out;
+    }
+
     entry = kmalloc(sizeof(*entry), GFP_KERNEL);
     if (!entry) {
         ret = -ENOMEM;
@@ -1086,7 +1091,7 @@ static int rz_pick_b16_scratch_reg(const struct rz_inline_hook *h) {
     return -1;
 }
 
-static int rz_build_trampoline_b16(struct rz_inline_hook *h) {
+static int rz_build_trampoline_b16(struct rz_inline_hook *h, int *scratch_reg) {
     u32 *code;
     unsigned long code_addr;
     u64 target;
@@ -1102,6 +1107,7 @@ static int rz_build_trampoline_b16(struct rz_inline_hook *h) {
 
     reg = rz_pick_b16_scratch_reg(h);
     if (reg < 0) return -EINVAL;
+    *scratch_reg = reg;
 
     ldr_insn = 0x58000040u | (u32)reg;
     ret_insn = 0xd65f0000u | ((u32)reg << 5);
@@ -1255,11 +1261,16 @@ static int rz_install_inline_hook(struct rz_inline_hook *h,
 
     if (!b16_possible) return -EINVAL;
 
-    ret = rz_build_trampoline_b16(h);
-    if (ret) return ret;
+    {
+        int scratch_reg = 16;
 
-    h->patch_insns[0] = 0x58000050u; /* ldr x16, #8 */
-    h->patch_insns[1] = 0xd61f0200u; /* br x16 */
+        ret = rz_build_trampoline_b16(h, &scratch_reg);
+        if (ret) return ret;
+
+        /* Keep patch-site scratch register aligned with trampoline (BTI-C allows x16/x17). */
+        h->patch_insns[0] = 0x58000040u | (u32)scratch_reg;        /* ldr xN, #8 */
+        h->patch_insns[1] = 0xd61f0000u | ((u32)scratch_reg << 5); /* br xN */
+    }
     target = (u64)hook_fn;
     memcpy(&h->patch_insns[2], &target, sizeof(target));
     h->patch_words = RZ_PATCH_LDR16;
@@ -2764,6 +2775,12 @@ static noinline int __nocfi rz_guard_setuid_lsm(struct cred *new,
 
     rz_inflight_inc();
     ret = rz_call_orig_setuid(new, old, flags);
+    /*
+     * Run synchronously before commit_creds() so old_cred still holds
+     * CAP_SYS_ADMIN for ksys_unshare(CLONE_NEWNS): required for isolating
+     * init_mnt_ns children (e.g. Android 17 zygote_next) and compacting
+     * mount IDs after unmount to avoid mountinfo gaps.
+     */
     if (likely(ret == 0) && rz_unmount_mode == RZ_UMOUNT_SETUID_TW &&
         READ_ONCE(rz_normalize) && READ_ONCE(rz_policy_synced) &&
         likely(flags != LSM_SETID_FS) && new && old) {
@@ -2816,6 +2833,8 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
     struct rz_show_mountinfo_inst *inst =
         (struct rz_show_mountinfo_inst *)ri->data;
     struct seq_file *m;
+    struct proc_mounts *pm;
+    struct mnt_namespace *target_ns;
     unsigned int gap_count;
     uid_t uid;
     u64 bench_t0;
@@ -2830,8 +2849,18 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
         return 1;
     }
 
-    if (!current->nsproxy ||
-        READ_ONCE(current->nsproxy->mnt_ns) == READ_ONCE(rz_native_mnt_ns)) {
+    m = (struct seq_file *)regs->regs[0];
+    if (!m) {
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        return 1;
+    }
+
+    pm = (struct proc_mounts *)READ_ONCE(m->private);
+    target_ns = pm ? READ_ONCE(pm->ns)
+                   : (current->nsproxy ? READ_ONCE(current->nsproxy->mnt_ns)
+                                       : NULL);
+    if (!target_ns || target_ns == READ_ONCE(rz_native_mnt_ns)) {
         RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
         RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
         return 1;
@@ -2842,13 +2871,6 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
           (uid >= READ_ONCE(rz_unmount_min_uid) &&
            (uid % 100000u) >= RZ_DEFAULT_MIN_UID)) ||
         rz_uid_is_exempt(uid)) {
-        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
-        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
-        return 1;
-    }
-
-    m = (struct seq_file *)regs->regs[0];
-    if (!m) {
         RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
         RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
         return 1;
@@ -3126,7 +3148,7 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
     uid_t last_uid;
     char last_comm[TASK_COMM_LEN];
 
-    if (!rz_mnt_guard_enabled) return -ENODEV;
+    if (!READ_ONCE(rz_active)) return -ENODEV;
 
     takeover = (rz_unmount_mode == RZ_UMOUNT_SETUID_TW) &&
                READ_ONCE(rz_policy_synced) && READ_ONCE(rz_normalize) &&
@@ -3297,7 +3319,7 @@ int rz_mnt_guard_handle_cmd(char *cmd) {
     unsigned int uid_val;
     int ret;
 
-    if (!rz_mnt_guard_enabled) return -ENODEV;
+    if (!READ_ONCE(rz_active)) return -ENODEV;
 
     if (!strncmp(cmd, "exempt ", 7)) {
         if (kstrtouint(cmd + 7, 10, &uid_val)) return -EINVAL;

@@ -179,6 +179,11 @@ static int rz_ctl_fd_release(struct inode *inode, struct file *file) {
     (void)inode;
     (void)file;
 
+    /*
+     * LOCKDOWN disarms the prctl kprobe while a daemon holds a control FD for
+     * zero steady-state probe overhead. When the last control FD closes (e.g.
+     * daemon crash/restart), re-arm the handshake probe so it can reconnect.
+     */
     if (atomic_dec_and_test(&rz_ctl_open_fds) && !READ_ONCE(rz_ctl_stopping))
         schedule_work(&rz_ctl_rearm_work);
 
@@ -197,6 +202,7 @@ static long rz_ctl_fd_ioctl(struct file *file, unsigned int cmd,
     if (!uid_eq(current_uid(), GLOBAL_ROOT_UID)) return -EPERM;
 
     if (cmd == RZ_CTL_IOCTL_LOCKDOWN) {
+        /* Disarm prctl kprobe for this session; re-armed when the last FD closes. */
         mutex_lock(&rz_ctl_probe_lock);
         rz_ctl_disarm_probe_locked();
         mutex_unlock(&rz_ctl_probe_lock);
@@ -233,25 +239,32 @@ static long rz_ctl_fd_ioctl(struct file *file, unsigned int cmd,
         ret = rz_ctl_dispatch_cmd(req.target, &req);
         break;
     case RZ_CTL_IOCTL_INJECT_ARM: {
-        struct rz_inject_req ireq;
+        struct rz_inject_req *ireq;
 
-        if (!req.buf_ptr || req.buf_len != sizeof(ireq)) {
+        if (!req.buf_ptr || req.buf_len != sizeof(*ireq)) {
             ret = -EINVAL;
             break;
         }
-        if (copy_from_user(&ireq, (const void __user *)(uintptr_t)req.buf_ptr,
-                           sizeof(ireq))) {
+        ireq = kmalloc(sizeof(*ireq), GFP_KERNEL);
+        if (!ireq) {
+            ret = -ENOMEM;
+            break;
+        }
+        if (copy_from_user(ireq, (const void __user *)(uintptr_t)req.buf_ptr,
+                           sizeof(*ireq))) {
+            kfree(ireq);
             ret = -EFAULT;
             break;
         }
-        ireq.lib_path[sizeof(ireq.lib_path) - 1] = '\0';
-        ireq.tmp_path[sizeof(ireq.tmp_path) - 1] = '\0';
-        ret = rz_inject_arm(&ireq);
+        ireq->lib_path[sizeof(ireq->lib_path) - 1] = '\0';
+        ireq->tmp_path[sizeof(ireq->tmp_path) - 1] = '\0';
+        ret = rz_inject_arm(ireq);
         if (ret == 0 &&
-            copy_to_user((void __user *)(uintptr_t)req.buf_ptr, &ireq,
-                         sizeof(ireq))) {
+            copy_to_user((void __user *)(uintptr_t)req.buf_ptr, ireq,
+                         sizeof(*ireq))) {
             ret = -EFAULT;
         }
+        kfree(ireq);
         break;
     }
     case RZ_CTL_IOCTL_P2_READ: {
@@ -306,7 +319,7 @@ static void rz_ctl_handshake_task_work(struct callback_head *work) {
     struct rz_ctl_handshake_work *tw =
         container_of(work, struct rz_ctl_handshake_work, work);
     struct rz_ctl_handshake hs;
-    int fd;
+    int fd = -1;
 
     if (READ_ONCE(rz_ctl_stopping)) goto out_free;
 
@@ -341,8 +354,9 @@ static void rz_ctl_handshake_task_work(struct callback_head *work) {
     }
 
 out_write:
-    if (copy_to_user(tw->uhs, &hs, sizeof(hs))) {
-        /* Best effort */
+    if (copy_to_user(tw->uhs, &hs, sizeof(hs)) && fd >= 0) {
+        /* Reclaim the newly installed FD so a failed handshake never leaks it. */
+        rz_compat_close_fd(fd);
     }
 out_free:
     kfree(tw);
@@ -408,6 +422,9 @@ int rz_ctl_init(void) {
     int ret;
 
     if (rz_ctl_active) return 0;
+
+    ret = rz_compat_ctl_init();
+    if (ret) return ret;
 
     rz_ctl_tw_add = (rz_ctl_tw_add_fn)rz_kallsyms_lookup("task_work_add");
     if (!rz_ctl_tw_add) {

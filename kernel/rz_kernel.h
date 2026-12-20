@@ -81,14 +81,13 @@ int rz_compat_lifecycle_init(void);
 void rz_compat_tracepoint_synchronize_unregister(void);
 int rz_compat_mnt_init(void);
 int rz_compat_fd_init(void);
+int rz_compat_uid_init(void);
+int rz_compat_ctl_init(void);
+int rz_compat_close_fd(int fd);
 int rz_compat_anon_inode_getfd(const char *name,
                                const struct file_operations *fops, void *priv,
                                int flags);
 int rz_compat_copy_from_kernel_nofault(void *dst, const void *src, size_t size);
-int rz_compat_copy_from_user_nofault(void *dst, const void __user *src,
-                                     size_t size);
-int rz_compat_copy_to_user_nofault(void __user *dst, const void *src,
-                                   size_t size);
 char *rz_compat_dentry_path_raw(struct dentry *dentry, char *buf, int buflen);
 const struct cred *rz_compat_get_task_cred(struct task_struct *task);
 void rz_compat_put_cred(const struct cred *cred);

@@ -5,18 +5,20 @@
  * Uses struct pid * + start_boottime generation check, TWA_SIGNAL task_work
  * (with TWA_RESUME fallback), disk PT_LOAD segment mapping via vm_mmap +
  * EL0 IFUNC resolution + PR_SET_VMA_ANON_NAME disguise + BTI-safe ret x16,
- * and P2 physical page-table readback with MT_NORMAL PTE validation.
+ * and P2 remote readback via get_user_pages_remote() + kmap_local_page().
  */
 
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/highmem.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -26,9 +28,8 @@
 #include <linux/string.h>
 #include <linux/task_work.h>
 #include <linux/uaccess.h>
-#include <linux/vmalloc.h>
+#include <linux/version.h>
 #include <asm/barrier.h>
-#include <asm/pgtable.h>
 #include <asm/ptrace.h>
 #include <asm/sigcontext.h>
 #include <asm/sysreg.h>
@@ -142,81 +143,71 @@ static void rz_unmap_ctx_put(struct rz_unmap_ctx *ctx) {
 }
 
 #if defined(__aarch64__)
-static inline phys_addr_t rz_inj_ttbr_to_phys(u64 ttbr) {
-    phys_addr_t phys = ttbr & GENMASK_ULL(47, PAGE_SHIFT);
+static inline unsigned int rz_dcache_line_size(void) {
+    u64 ctr = read_sysreg(ctr_el0);
 
-    phys |= (ttbr & GENMASK_ULL(5, 2)) << 46;
-    return phys;
+    return 4u << ((ctr >> 16) & 0xfu);
 }
 
-static pte_t *rz_inj_get_kernel_pte(unsigned long vaddr) {
-    u64 ttbr1 = read_sysreg(ttbr1_el1);
-    pgd_t *pgd_base = (pgd_t *)phys_to_virt(rz_inj_ttbr_to_phys(ttbr1));
-    pgd_t *pgd = pgd_base + pgd_index(vaddr);
-    p4d_t *p4d;
-    pud_t *pud;
-    pmd_t *pmd;
-
-    if (pgd_none(*pgd) || pgd_bad(*pgd)) return NULL;
-    p4d = p4d_offset(pgd, vaddr);
-    if (p4d_none(*p4d) || p4d_bad(*p4d)) return NULL;
-    pud = pud_offset(p4d, vaddr);
-    if (pud_none(*pud) || pud_leaf(*pud) || pud_bad(*pud)) return NULL;
-    pmd = pmd_offset(pud, vaddr);
-    if (pmd_none(*pmd) || pmd_leaf(*pmd) || pmd_bad(*pmd)) return NULL;
-    return pte_offset_kernel(pmd, vaddr);
+static long rz_gup_remote_single(struct mm_struct *mm, unsigned long addr,
+                                 unsigned int gup_flags, struct page **page) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
+    return get_user_pages_remote(mm, addr, 1, gup_flags, page, NULL, NULL);
+#else
+    return get_user_pages_remote(mm, addr, 1, gup_flags, page, NULL);
+#endif
 }
 
-static int rz_inj_user_va_to_pa(struct mm_struct *mm, unsigned long vaddr,
-                                phys_addr_t *pa_out) {
-    pgd_t *pgd;
-    p4d_t *p4d;
-    pud_t *pud;
-    pmd_t *pmd;
-    pte_t *ptep;
-    pte_t pte;
-    unsigned long pfn;
+static int rz_inject_validate_layout(const struct rz_inject_ctx *ctx) {
+    u64 vaddr_end;
+    u32 i;
+    u32 ifunc_count = 0;
 
-    if (!mm || !mm->pgd) return -EINVAL;
+    if (!ctx->segs || ctx->segs_count == 0 ||
+        ctx->segs_count > RZ_INJECT_MAX_SEGS || !ctx->map_size)
+        return -EINVAL;
+    if ((ctx->min_vaddr & ~PAGE_MASK) || (ctx->map_size & ~PAGE_MASK))
+        return -EINVAL;
+    if (check_add_overflow(ctx->min_vaddr, ctx->map_size, &vaddr_end))
+        return -EOVERFLOW;
+    if (ctx->entry_offset < ctx->min_vaddr || ctx->entry_offset >= vaddr_end)
+        return -EINVAL;
 
-    mmap_read_lock(mm);
-    pgd = pgd_offset(mm, vaddr);
-    if (pgd_none(*pgd) || pgd_bad(*pgd)) goto err_fault;
-    p4d = p4d_offset(pgd, vaddr);
-    if (p4d_none(*p4d) || p4d_bad(*p4d)) goto err_fault;
-    pud = pud_offset(p4d, vaddr);
-    if (pud_none(*pud)) goto err_fault;
-    if (pud_leaf(*pud)) {
-        pfn = pud_pfn(*pud) + ((vaddr & ~PUD_MASK) >> PAGE_SHIFT);
-        if (!pfn_valid(pfn)) goto err_fault;
-        *pa_out = (pud_pfn(*pud) << PAGE_SHIFT) | (vaddr & ~PUD_MASK);
-        mmap_read_unlock(mm);
-        return 0;
+    for (i = 0; i < ctx->segs_count; i++) {
+        const struct rz_inject_seg *seg = &ctx->segs[i];
+        u64 seg_end;
+        u64 file_end_off;
+
+        if (seg->filesz > seg->memsz) return -EINVAL;
+        if (seg->vaddr < ctx->min_vaddr) return -EINVAL;
+        if (check_add_overflow(seg->vaddr, seg->memsz, &seg_end))
+            return -EOVERFLOW;
+        if (seg_end > vaddr_end) return -EINVAL;
+        if (check_add_overflow(seg->offset, seg->filesz, &file_end_off))
+            return -EOVERFLOW;
+        if (seg->prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) return -EINVAL;
     }
-    if (pud_bad(*pud)) goto err_fault;
-    pmd = pmd_offset(pud, vaddr);
-    if (pmd_none(*pmd)) goto err_fault;
-    if (pmd_leaf(*pmd)) {
-        pfn = pmd_pfn(*pmd) + ((vaddr & ~PMD_MASK) >> PAGE_SHIFT);
-        if (!pfn_valid(pfn)) goto err_fault;
-        *pa_out = (pmd_pfn(*pmd) << PAGE_SHIFT) | (vaddr & ~PMD_MASK);
-        mmap_read_unlock(mm);
-        return 0;
+
+    if (ctx->relocs_count > 0) {
+        if (!ctx->relocs) return -EINVAL;
+        for (i = 0; i < ctx->relocs_count; i++) {
+            const struct rz_inject_reloc *r = &ctx->relocs[i];
+            u64 rel_end;
+
+            if (r->r_offset < ctx->min_vaddr) return -EINVAL;
+            if (check_add_overflow(r->r_offset, (u64)sizeof(u64), &rel_end))
+                return -EOVERFLOW;
+            if (rel_end > vaddr_end) return -EINVAL;
+            if (r->kind == RZ_RELOC_IRELATIVE) {
+                if (++ifunc_count > RZ_INJECT_MAX_IFUNCS) return -ENOSPC;
+            } else if (r->kind != RZ_RELOC_RELATIVE &&
+                       r->kind != RZ_RELOC_ABS64) {
+                return -EINVAL;
+            }
+        }
     }
-    if (pmd_bad(*pmd)) goto err_fault;
-    ptep = pte_offset_kernel(pmd, vaddr);
-    if (!ptep) goto err_fault;
-    pte = READ_ONCE(*ptep);
-    if (!pte_present(pte)) goto err_fault;
-    pfn = pte_pfn(pte);
-    if (!pfn_valid(pfn)) goto err_fault;
-    *pa_out = (pfn << PAGE_SHIFT) | (vaddr & ~PAGE_MASK);
-    mmap_read_unlock(mm);
+
     return 0;
-
-err_fault:
-    mmap_read_unlock(mm);
-    return -EFAULT;
 }
 
 static int __nocfi rz_inj_call_tw_add(struct task_struct *t,
@@ -298,9 +289,8 @@ static int rz_map_segments_in_task(struct rz_inject_ctx *ctx, u8 *page_buf,
     u32 i;
     int ret = 0;
 
-    if (!ctx->segs || ctx->segs_count == 0 ||
-        ctx->segs_count > RZ_INJECT_MAX_SEGS || !ctx->map_size)
-        return -EINVAL;
+    ret = rz_inject_validate_layout(ctx);
+    if (ret) return ret;
 
     filp = rz_inj_call_filp_open(ctx->lib_path, O_RDONLY, 0);
     if (IS_ERR(filp)) return (int)PTR_ERR(filp);
@@ -414,8 +404,10 @@ static int rz_map_segments_in_task(struct rz_inject_ctx *ctx, u8 *page_buf,
         unsigned long seg_page_end = PAGE_ALIGN(seg_end);
 
         if (seg_page_end > seg_page) {
-            ret = rz_inj_call_mprotect(seg_page, seg_page_end - seg_page,
-                                       seg->prot);
+            unsigned long prot =
+                (unsigned long)(seg->prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
+
+            ret = rz_inj_call_mprotect(seg_page, seg_page_end - seg_page, prot);
             if (ret) goto err_unmap;
         }
     }
@@ -563,7 +555,7 @@ static void rz_inj_tw_cb(struct callback_head *head) {
     insns[idx] = rz_arm64_ldr_lit(0, idx * 4, 0x300); idx++; /* PR_SET_VMA */
     insns[idx++] = 0xaa1f03e1; /* mov x1, xzr (PR_SET_VMA_ANON_NAME) */
     insns[idx] = rz_arm64_ldr_lit(2, idx * 4, 0x308); idx++; /* map_addr */
-    insns[idx++] = 0xd2840003; /* mov x3, #8192 (2 * PAGE_SIZE) */
+    insns[idx] = rz_arm64_ldr_lit(3, idx * 4, 0x360); idx++; /* RZ_TRAMP_PAGES * PAGE_SIZE */
     insns[idx] = rz_arm64_ldr_lit(4, idx * 4, 0x310); idx++; /* vma_name */
     insns[idx++] = RZ_ARM64_SVC_0;
 
@@ -615,7 +607,7 @@ static void rz_inj_tw_cb(struct callback_head *head) {
         insns[idx] = rz_arm64_ldr_lit(1, idx * 4, 0x330); idx++;  /* "entry_dlopen" */
         insns[idx] = rz_arm64_ldr_lit(16, idx * 4, 0x338); idx++; /* dlsym */
         insns[idx++] = 0xd63f0200; /* blr x16 */
-        insns[idx++] = 0xf9000a70; /* str x0, [x19, #16] */
+        insns[idx++] = 0xf9000a60; /* str x0, [x19, #16] */
         cbz2_idx = idx++;
 
         /* entry_dlopen(handle, dlclose_addr, 0) */
@@ -667,6 +659,7 @@ static void rz_inj_tw_cb(struct callback_head *head) {
     *(u64 *)(page_buf + 0x350) = (u64)map_addr + fpsimd_off;
     *(u64 *)(page_buf + 0x358) = ((u64)sizeof(struct fpsimd_context) << 32) |
                                  (u64)FPSIMD_MAGIC;
+    *(u64 *)(page_buf + 0x360) = (u64)RZ_TRAMP_PAGES * PAGE_SIZE;
 
     strscpy((char *)(page_buf + 0x380), "dalvik-jit-code-cache", 64);
     strscpy((char *)(page_buf + 0x3c0), "entry_dlopen", 32);
@@ -684,13 +677,38 @@ static void rz_inj_tw_cb(struct callback_head *head) {
     }
     kfree(page_buf);
 
-    /* Ensure D-cache is clean to PoU and I-cache invalidated across all CPUs. */
+    /*
+     * Pin the trampoline code page and clean D-cache to PoU via its kernel
+     * linear alias (safe under CONFIG_ARM64_PAN), stepping by hardware
+     * CTR_EL0.DminLine, then invalidate I-cache across the ISH domain.
+     */
     {
-        unsigned long addr;
+        struct page *tramp_page = NULL;
+        long pinned;
 
-        for (addr = map_addr; addr < map_addr + 0x300; addr += 64)
-            asm volatile("dc cvau, %0" :: "r"(addr) : "memory");
-        asm volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
+        mmap_read_lock(current->mm);
+        pinned = rz_gup_remote_single(current->mm, map_addr, 0, &tramp_page);
+        mmap_read_unlock(current->mm);
+        if (pinned != 1 || !tramp_page) {
+            if (remote_base) rz_inj_call_vm_munmap(remote_base, ctx->map_size);
+            rz_inj_call_vm_munmap(map_addr, RZ_TRAMP_PAGES * PAGE_SIZE);
+            ctx->err = (pinned < 0) ? (int)pinned : -EFAULT;
+            complete(&ctx->done);
+            goto out_drop;
+        }
+        {
+            unsigned long kaddr = (unsigned long)kmap_local_page(tramp_page);
+            unsigned long line = rz_dcache_line_size();
+            unsigned long start = round_down(kaddr, line);
+            unsigned long end = round_up(kaddr + 0x300, line);
+            unsigned long addr;
+
+            for (addr = start; addr < end; addr += line)
+                asm volatile("dc cvau, %0" :: "r"(addr) : "memory");
+            asm volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
+            kunmap_local((void *)kaddr);
+            put_page(tramp_page);
+        }
     }
 
     regs->pstate &= ~(3ULL << 10); /* Clear PSTATE.BTYPE before trampoline jump */
@@ -831,6 +849,12 @@ int rz_inject_arm(struct rz_inject_req *req) {
                 return -EFAULT;
             }
         }
+        rc = rz_inject_validate_layout(ctx);
+        if (rc) {
+            rz_free_ctx(ctx);
+            put_task_struct(task);
+            return rc;
+        }
     }
 
     init_task_work(&ctx->work, rz_inj_tw_cb);
@@ -967,14 +991,11 @@ int rz_inject_p2_read(const struct rz_p2_read_req *req) {
     struct pid *pid_struct;
     struct task_struct *task;
     struct mm_struct *mm;
-    phys_addr_t pa = 0;
-    void *jump_page;
-    pte_t *jump_ptep;
-    pte_t orig_pte;
-    pteval_t new_val;
+    struct page *page = NULL;
+    void *kaddr;
+    long pinned;
     unsigned long off;
     u8 kbuf[128];
-    int rc;
 
     if (!READ_ONCE(rz_inject_active)) return -ENODEV;
     if (!req || req->pid <= 0 || !req->remote_va || !req->out_buf ||
@@ -1002,43 +1023,17 @@ int rz_inject_p2_read(const struct rz_p2_read_req *req) {
     put_task_struct(task);
     if (!mm) return -EINVAL;
 
-    rc = rz_inj_user_va_to_pa(mm, (unsigned long)req->remote_va, &pa);
+    mmap_read_lock(mm);
+    pinned = rz_gup_remote_single(mm, (unsigned long)req->remote_va,
+                                  FOLL_FORCE, &page);
+    mmap_read_unlock(mm);
     mmput(mm);
-    if (rc) return rc;
+    if (pinned != 1 || !page) return (pinned < 0) ? (int)pinned : -EFAULT;
 
-    jump_page = vmalloc(PAGE_SIZE);
-    if (!jump_page) return -ENOMEM;
-
-    jump_ptep = rz_inj_get_kernel_pte((unsigned long)jump_page);
-    if (!jump_ptep || !pte_present(*jump_ptep)) {
-        vfree(jump_page);
-        return -EFAULT;
-    }
-
-    {
-        unsigned long tlbi_arg =
-            ((unsigned long)jump_page >> 12) & GENMASK_ULL(43, 0);
-
-        orig_pte = *jump_ptep;
-        new_val = (pte_val(orig_pte) & ~(PTE_ADDR_MASK | PTE_ATTRINDX_MASK)) |
-                  __phys_to_pte_val(pa & PAGE_MASK) | PTE_ATTRINDX(MT_NORMAL);
-
-        set_pte(jump_ptep, __pte(new_val));
-        dsb(ishst);
-        asm volatile("tlbi vaae1is, %0" :: "r"(tlbi_arg));
-        dsb(ish);
-        isb();
-
-        memcpy(kbuf, (u8 *)jump_page + off, req->len);
-
-        set_pte(jump_ptep, orig_pte);
-        dsb(ishst);
-        asm volatile("tlbi vaae1is, %0" :: "r"(tlbi_arg));
-        dsb(ish);
-        isb();
-    }
-
-    vfree(jump_page);
+    kaddr = kmap_local_page(page);
+    memcpy(kbuf, (const u8 *)kaddr + off, req->len);
+    kunmap_local(kaddr);
+    put_page(page);
 
     if (copy_to_user((void __user *)(uintptr_t)req->out_buf, kbuf, req->len))
         return -EFAULT;

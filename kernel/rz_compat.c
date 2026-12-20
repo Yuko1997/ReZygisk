@@ -24,10 +24,8 @@
 typedef int (*rz_anon_inode_getfd_fn)(const char *,
                                       const struct file_operations *, void *,
                                       int);
+typedef int (*rz_close_fd_fn)(unsigned int);
 typedef long (*rz_copy_from_kernel_nofault_fn)(void *, const void *, size_t);
-typedef long (*rz_copy_from_user_nofault_fn)(void *, const void __user *,
-                                             size_t);
-typedef long (*rz_copy_to_user_nofault_fn)(void __user *, const void *, size_t);
 typedef char *(*rz_dentry_path_raw_fn)(struct dentry *, char *, int);
 typedef const struct cred *(*rz_get_task_cred_fn)(struct task_struct *);
 typedef void (*rz_put_cred_fn)(struct cred *);
@@ -37,10 +35,9 @@ typedef int (*rz_stop_machine_fn)(int (*)(void *), void *,
                                   const struct cpumask *);
 
 static unsigned long rz_anon_inode_getfd_addr;
+static unsigned long rz_close_fd_addr;
 static unsigned long rz_tracepoint_srcu_addr;
 static unsigned long rz_copy_from_kernel_nofault_addr;
-static unsigned long rz_copy_from_user_nofault_addr;
-static unsigned long rz_copy_to_user_nofault_addr;
 static unsigned long rz_dentry_path_raw_addr;
 static unsigned long rz_get_task_cred_addr;
 static unsigned long rz_put_cred_addr;
@@ -104,6 +101,31 @@ int rz_compat_fd_init(void) {
     return rz_compat_require(&rz_sock_from_file_addr, "sock_from_file");
 }
 
+int rz_compat_uid_init(void) {
+    int ret;
+
+    ret = rz_compat_require(&rz_copy_from_kernel_nofault_addr,
+                            "copy_from_kernel_nofault");
+    if (ret) return ret;
+    return rz_compat_require(&rz_stop_machine_addr, "stop_machine");
+}
+
+int rz_compat_ctl_init(void) {
+    return rz_compat_require(&rz_close_fd_addr, "close_fd");
+}
+
+static int __nocfi rz_call_close_fd(unsigned long fn_addr, unsigned int fd) {
+    return ((rz_close_fd_fn)fn_addr)(fd);
+}
+
+int rz_compat_close_fd(int fd) {
+    unsigned long fn_addr = READ_ONCE(rz_close_fd_addr);
+
+    if (fd < 0) return -EBADF;
+    if (!fn_addr) return -ENOENT;
+    return rz_call_close_fd(fn_addr, (unsigned int)fd);
+}
+
 static int __nocfi rz_call_anon_inode_getfd(unsigned long fn_addr,
                                             const char *name,
                                             const struct file_operations *fops,
@@ -136,46 +158,6 @@ int rz_compat_copy_from_kernel_nofault(void *dst, const void *src,
 
     if (!fn_addr) return -ENOENT;
     return (int)rz_call_copy_from_kernel_nofault(fn_addr, dst, src, size);
-}
-
-static long __nocfi rz_call_copy_from_user_nofault(unsigned long fn_addr,
-                                                   void *dst,
-                                                   const void __user *src,
-                                                   size_t size) {
-    return ((rz_copy_from_user_nofault_fn)fn_addr)(dst, src, size);
-}
-
-int rz_compat_copy_from_user_nofault(void *dst, const void __user *src,
-                                     size_t size) {
-    unsigned long fn_addr = READ_ONCE(rz_copy_from_user_nofault_addr);
-
-    if (!fn_addr) {
-        if (rz_compat_require(&rz_copy_from_user_nofault_addr,
-                              "copy_from_user_nofault"))
-            return -ENOENT;
-        fn_addr = READ_ONCE(rz_copy_from_user_nofault_addr);
-    }
-    return (int)rz_call_copy_from_user_nofault(fn_addr, dst, src, size);
-}
-
-static long __nocfi rz_call_copy_to_user_nofault(unsigned long fn_addr,
-                                                 void __user *dst,
-                                                 const void *src, size_t size) {
-    return ((rz_copy_to_user_nofault_fn)fn_addr)(dst, src, size);
-}
-
-int rz_compat_copy_to_user_nofault(void __user *dst, const void *src,
-                                   size_t size) {
-    unsigned long fn_addr = READ_ONCE(rz_copy_to_user_nofault_addr);
-
-    if (!dst || !src || !size) return -EINVAL;
-    if (!fn_addr) {
-        if (rz_compat_require(&rz_copy_to_user_nofault_addr,
-                              "copy_to_user_nofault"))
-            return -ENOENT;
-        fn_addr = READ_ONCE(rz_copy_to_user_nofault_addr);
-    }
-    return (int)rz_call_copy_to_user_nofault(fn_addr, dst, src, size);
 }
 
 static char *__nocfi rz_call_dentry_path_raw(unsigned long fn_addr,
