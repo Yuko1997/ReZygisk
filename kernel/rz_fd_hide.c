@@ -29,13 +29,15 @@
 #include <linux/workqueue.h>
 #include <net/sock.h>
 
+#include "include/rz_bench_stats.h"
 #include "rz_kernel.h"
 
-#define RZ_FD_MAXACTIVE     512
-#define RZ_FD_MAX_RULES     512
-#define RZ_FD_HT_BITS       6
-#define RZ_FD_PUT_RING_SIZE 512
-#define RZ_FD_GC_INTERVAL   (5 * HZ)
+#define RZ_FD_MAXACTIVE      512
+#define RZ_FD_MAX_RULES      512
+#define RZ_FD_HT_BITS        9 /* 512 buckets */
+#define RZ_FD_PUT_RING_SIZE  512
+#define RZ_FD_EXIT_RING_SIZE 256
+#define RZ_FD_GC_INTERVAL    (30 * HZ)
 
 struct rz_fd_rule {
     struct hlist_node hnode;
@@ -74,10 +76,18 @@ static struct work_struct rz_fd_put_work;
 static struct delayed_work rz_fd_gc_work;
 static struct work_struct rz_fd_sync_probe_work;
 
+static pid_t rz_fd_exit_ring[RZ_FD_EXIT_RING_SIZE];
+static unsigned int rz_fd_exit_head;
+static unsigned int rz_fd_exit_tail;
+static unsigned int rz_fd_exit_count;
+static DEFINE_SPINLOCK(rz_fd_exit_lock);
+static struct work_struct rz_fd_exit_work;
+
 static atomic_t rz_fd_rule_count = ATOMIC_INIT(0);
 static atomic64_t rz_fd_hidden = ATOMIC64_INIT(0);
 static atomic64_t rz_fd_sanitized = ATOMIC64_INIT(0);
 static atomic64_t rz_fd_put_dropped = ATOMIC64_INIT(0);
+RZ_BENCH_DEFINE(rz_fd_bench);
 static DEFINE_MUTEX(rz_fd_probe_lock);
 static bool rz_fd_active;
 static bool rz_fd_probe_active;
@@ -225,11 +235,80 @@ static void rz_fd_gc_work_fn(struct work_struct *work) {
         schedule_delayed_work(&rz_fd_gc_work, RZ_FD_GC_INTERVAL);
 }
 
+static void rz_fd_exit_work_fn(struct work_struct *work) {
+    pid_t batch[32];
+    unsigned int n, i;
+    unsigned long flags;
+
+    (void)work;
+    if (!READ_ONCE(rz_fd_active)) return;
+
+    for (;;) {
+        n = 0;
+        spin_lock_irqsave(&rz_fd_exit_lock, flags);
+        while (rz_fd_exit_count > 0 && n < ARRAY_SIZE(batch)) {
+            batch[n++] = rz_fd_exit_ring[rz_fd_exit_tail];
+            rz_fd_exit_tail = (rz_fd_exit_tail + 1) % RZ_FD_EXIT_RING_SIZE;
+            rz_fd_exit_count--;
+        }
+        spin_unlock_irqrestore(&rz_fd_exit_lock, flags);
+
+        if (n == 0) break;
+        if (atomic_read(&rz_fd_rule_count) == 0) continue;
+
+        spin_lock_irqsave(&rz_fd_lock, flags);
+        for (i = 0; i < n; i++) {
+            struct rz_fd_rule *rule;
+            struct hlist_node *tmp;
+            pid_t tgid = batch[i];
+
+            hash_for_each_possible_safe(rz_fd_ht, rule, tmp, hnode,
+                                        (u32)tgid) {
+                bool alive = false;
+
+                if (rule->tgid != tgid) continue;
+                rcu_read_lock();
+                if (rule->tgid_pid) {
+                    struct task_struct *t =
+                        pid_task(rule->tgid_pid, PIDTYPE_PID);
+
+                    if (t && !(READ_ONCE(t->flags) & PF_EXITING) &&
+                        READ_ONCE(t->exit_state) == 0)
+                        alive = true;
+                }
+                rcu_read_unlock();
+                if (!alive) rz_fd_retire_rule_locked(rule);
+            }
+        }
+        spin_unlock_irqrestore(&rz_fd_lock, flags);
+    }
+}
+
 void rz_fd_hide_on_exit(struct task_struct *task) {
+    unsigned long flags;
+    bool overflow = false;
+    pid_t tgid;
+
     if (!READ_ONCE(rz_fd_active) || !task) return;
     if (atomic_read(&rz_fd_rule_count) == 0) return;
 
-    mod_delayed_work(system_wq, &rz_fd_gc_work, msecs_to_jiffies(100));
+    tgid = task->tgid;
+    if (tgid <= 0) return;
+
+    spin_lock_irqsave(&rz_fd_exit_lock, flags);
+    if (rz_fd_exit_count < RZ_FD_EXIT_RING_SIZE) {
+        rz_fd_exit_ring[rz_fd_exit_head] = tgid;
+        rz_fd_exit_head = (rz_fd_exit_head + 1) % RZ_FD_EXIT_RING_SIZE;
+        rz_fd_exit_count++;
+    } else {
+        overflow = true;
+    }
+    spin_unlock_irqrestore(&rz_fd_exit_lock, flags);
+
+    if (overflow)
+        mod_delayed_work(system_wq, &rz_fd_gc_work, msecs_to_jiffies(100));
+    else
+        schedule_work(&rz_fd_exit_work);
 }
 
 static int rz_fd_sanitize_peercred(pid_t tgid, unsigned int fd) {
@@ -432,42 +511,94 @@ static void rz_fd_clear_all(void) {
     rz_fd_sync_probe_state();
 }
 
+static inline bool rz_fd_parse_uint_name(const char *s, unsigned int len,
+                                         unsigned int *out) {
+    unsigned int val = 0;
+    unsigned int i;
+
+    if (!s || len == 0 || len > 10) return false;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+
+        if (c < '0' || c > '9') return false;
+        if (val > (UINT_MAX - (unsigned int)(c - '0')) / 10u) return false;
+        val = val * 10u + (unsigned int)(c - '0');
+    }
+    *out = val;
+    return true;
+}
+
 static int rz_fd_link_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     struct dentry *dentry = (struct dentry *)regs->regs[0];
     struct path *path = (struct path *)regs->regs[1];
     struct rz_fd_probe_inst *inst = (struct rz_fd_probe_inst *)ri->data;
     struct dentry *dir_fd, *dir_pid, *dir_parent;
     struct rz_fd_rule *rule;
+    const unsigned char *fd_name, *pid_name, *dir_name;
+    unsigned int fd_len, pid_len, dir_len;
     unsigned int fd = 0;
+    unsigned int tgid_u = 0;
     int tgid = 0;
+    u64 bench_t0;
+    bool do_sample;
+
+    RZ_BENCH_SAMPLE_START(rz_fd_bench, bench_t0, do_sample);
 
     inst->hide = false;
     inst->path = NULL;
 
     if (!READ_ONCE(rz_fd_hide_enabled) ||
-        atomic_read(&rz_fd_rule_count) == 0 || !dentry || !path)
+        atomic_read(&rz_fd_rule_count) == 0 || !dentry || !path) {
+        RZ_BENCH_INC(rz_fd_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_fd_bench, bench_t0, do_sample);
         return 1;
-
-    if (kstrtouint(dentry->d_name.name, 10, &fd)) return 1;
+    }
 
     rcu_read_lock();
     dir_fd = READ_ONCE(dentry->d_parent);
-    dir_pid = dir_fd ? READ_ONCE(dir_fd->d_parent) : NULL;
-    if (!dir_fd || !dir_pid || strcmp(dir_fd->d_name.name, "fd") != 0 ||
-        kstrtoint(dir_pid->d_name.name, 10, &tgid) || tgid <= 0) {
-        rcu_read_unlock();
-        return 1;
-    }
+    if (!dir_fd) goto out_miss;
+    dir_name = READ_ONCE(dir_fd->d_name.name);
+    dir_len = READ_ONCE(dir_fd->d_name.len);
+    if (!dir_name || dir_len != 2 || memcmp(dir_name, "fd", 2) != 0)
+        goto out_miss;
+
+    dir_pid = READ_ONCE(dir_fd->d_parent);
+    if (!dir_pid) goto out_miss;
+
+    fd_name = READ_ONCE(dentry->d_name.name);
+    fd_len = READ_ONCE(dentry->d_name.len);
+    if (!rz_fd_parse_uint_name((const char *)fd_name, fd_len, &fd))
+        goto out_miss;
+
+    pid_name = READ_ONCE(dir_pid->d_name.name);
+    pid_len = READ_ONCE(dir_pid->d_name.len);
+    if (!rz_fd_parse_uint_name((const char *)pid_name, pid_len, &tgid_u) ||
+        tgid_u == 0 || tgid_u > (unsigned int)INT_MAX)
+        goto out_miss;
+    tgid = (int)tgid_u;
 
     dir_parent = READ_ONCE(dir_pid->d_parent);
-    if (dir_parent && strcmp(dir_parent->d_name.name, "task") == 0) {
-        struct dentry *dir_tgid = READ_ONCE(dir_parent->d_parent);
-        int real_tgid = 0;
+    if (dir_parent) {
+        const unsigned char *p_name = READ_ONCE(dir_parent->d_name.name);
+        unsigned int p_len = READ_ONCE(dir_parent->d_name.len);
 
-        if (dir_tgid && !kstrtoint(dir_tgid->d_name.name, 10, &real_tgid) &&
-            real_tgid > 0)
-            tgid = real_tgid;
+        if (p_name && p_len == 4 && memcmp(p_name, "task", 4) == 0) {
+            struct dentry *dir_tgid = READ_ONCE(dir_parent->d_parent);
+
+            if (dir_tgid) {
+                const unsigned char *t_name = READ_ONCE(dir_tgid->d_name.name);
+                unsigned int t_len = READ_ONCE(dir_tgid->d_name.len);
+                unsigned int real_tgid_u = 0;
+
+                if (rz_fd_parse_uint_name((const char *)t_name, t_len,
+                                          &real_tgid_u) &&
+                    real_tgid_u > 0 && real_tgid_u <= (unsigned int)INT_MAX)
+                    tgid = (int)real_tgid_u;
+            }
+        }
     }
+
+    RZ_BENCH_INC(rz_fd_bench, slow_hits);
 
     hash_for_each_possible_rcu(rz_fd_ht, rule, hnode, (u32)tgid) {
         if (rule->tgid == tgid && rule->fd == fd && rule->tgid_pid &&
@@ -475,10 +606,18 @@ static int rz_fd_link_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
             inst->hide = true;
             inst->path = path;
             rcu_read_unlock();
+            RZ_BENCH_SAMPLE_END(rz_fd_bench, bench_t0, do_sample);
             return 0;
         }
     }
     rcu_read_unlock();
+    RZ_BENCH_SAMPLE_END(rz_fd_bench, bench_t0, do_sample);
+    return 1;
+
+out_miss:
+    rcu_read_unlock();
+    RZ_BENCH_INC(rz_fd_bench, fast_exits);
+    RZ_BENCH_SAMPLE_END(rz_fd_bench, bench_t0, do_sample);
     return 1;
 }
 
@@ -532,6 +671,7 @@ int rz_fd_hide_format_status(struct rz_strbuf *sb) {
     rz_sb_printf(sb, "nmissed=%d\n",
                  rz_fd_probe_active ? rz_fd_link_probe.nmissed : 0);
     rz_sb_printf(sb, "abi=1\n");
+    RZ_BENCH_FORMAT(sb, "fd_hide", rz_fd_bench);
     return 0;
 }
 
@@ -607,10 +747,14 @@ int rz_fd_hide_init(void) {
     INIT_WORK(&rz_fd_free_work, rz_fd_free_work_fn);
     INIT_WORK(&rz_fd_put_work, rz_fd_put_work_fn);
     INIT_WORK(&rz_fd_sync_probe_work, rz_fd_sync_probe_work_fn);
+    INIT_WORK(&rz_fd_exit_work, rz_fd_exit_work_fn);
     INIT_DELAYED_WORK(&rz_fd_gc_work, rz_fd_gc_work_fn);
     rz_fd_put_head = 0;
     rz_fd_put_tail = 0;
     rz_fd_put_count = 0;
+    rz_fd_exit_head = 0;
+    rz_fd_exit_tail = 0;
+    rz_fd_exit_count = 0;
 
     WRITE_ONCE(rz_fd_active, true);
     rz_pr_info("rezygisk_fd_hide: loaded (lazy proc_fd_link probe)\n");
@@ -629,6 +773,7 @@ void rz_fd_hide_exit(void) {
     mutex_unlock(&rz_fd_probe_lock);
 
     flush_work(&rz_fd_put_work);
+    cancel_work_sync(&rz_fd_exit_work);
     cancel_delayed_work_sync(&rz_fd_gc_work);
 
     rz_fd_clear_all();

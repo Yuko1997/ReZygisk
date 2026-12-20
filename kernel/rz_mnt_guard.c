@@ -36,6 +36,7 @@
 #include <linux/mutex.h>
 #include <linux/nsproxy.h>
 #include <linux/path.h>
+#include <linux/percpu.h>
 #include <linux/pid_namespace.h>
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
@@ -65,6 +66,7 @@
 
 #include <mount.h>
 
+#include "include/rz_bench_stats.h"
 #include "rz_kernel.h"
 
 #define RZ_GUARD_ABI              1u
@@ -280,8 +282,43 @@ static bool rz_policy_synced;
 static bool rz_setuid_kprobe_active;
 static bool rz_setuid_inline_active;
 
-static atomic_t rz_inflight = ATOMIC_INIT(0);
+static DEFINE_PER_CPU(u64, rz_inflight_inc_pcpu);
+static DEFINE_PER_CPU(u64, rz_inflight_dec_pcpu);
 static atomic_t rz_tw_inflight = ATOMIC_INIT(0);
+RZ_BENCH_DEFINE(rz_mnt_show_bench);
+
+static inline void rz_inflight_inc(void) {
+    this_cpu_inc(rz_inflight_inc_pcpu);
+}
+
+static inline void rz_inflight_dec(void) {
+    /*
+     * Ensure this caller's prior inc is visible before its matching dec so a
+     * reader summing decs -> smp_rmb() -> incs can never observe a dec without
+     * also counting the corresponding inc.
+     */
+    smp_wmb();
+    this_cpu_inc(rz_inflight_dec_pcpu);
+}
+
+/*
+ * Sum monotonic per-CPU inc/dec counters without false-zero risk:
+ * Read all decs first, issue smp_rmb(), then read all incs. Paired with
+ * smp_wmb() in rz_inflight_dec(), every dec counted in `decs` has its matching
+ * inc strictly visible in `incs`, guaranteeing `incs >= decs` and never
+ * missing an in-flight caller.
+ */
+static inline long rz_inflight_sum(void) {
+    u64 decs = 0, incs = 0;
+    int cpu;
+
+    for_each_possible_cpu(cpu)
+        decs += READ_ONCE(*per_cpu_ptr(&rz_inflight_dec_pcpu, cpu));
+    smp_rmb();
+    for_each_possible_cpu(cpu)
+        incs += READ_ONCE(*per_cpu_ptr(&rz_inflight_inc_pcpu, cpu));
+    return (incs > decs) ? (long)(incs - decs) : 0L;
+}
 static atomic64_t rz_calls = ATOMIC64_INIT(0);
 static atomic64_t rz_namespaces = ATOMIC64_INIT(0);
 static atomic64_t rz_guarded_namespaces = ATOMIC64_INIT(0);
@@ -298,45 +335,71 @@ static unsigned int rz_native_ns_failures_streak;
 static int rz_native_root_group_id;
 
 #define RZ_MAX_GAP_IDS 16
+
+struct rz_gap_ids_snap {
+    struct rcu_head rcu;
+    unsigned int count;
+    int ids[RZ_MAX_GAP_IDS];
+};
+
 static DEFINE_SPINLOCK(rz_gap_ids_lock);
-static int rz_gap_ids[RZ_MAX_GAP_IDS];
-static unsigned int rz_gap_id_count;
+static struct rz_gap_ids_snap __rcu *rz_gap_ids_ptr;
 
 static void rz_record_gap_id(int gid) {
     unsigned long flags;
-    unsigned int i, pos;
+    struct rz_gap_ids_snap *old_snap, *new_snap;
+    unsigned int i, pos, count;
 
     if (gid <= 1) return;
 
     spin_lock_irqsave(&rz_gap_ids_lock, flags);
-    for (i = 0; i < rz_gap_id_count; i++) {
-        if (rz_gap_ids[i] == gid) {
+    old_snap = rcu_dereference_protected(rz_gap_ids_ptr,
+                                         lockdep_is_held(&rz_gap_ids_lock));
+    count = old_snap ? old_snap->count : 0;
+    for (i = 0; i < count; i++) {
+        if (old_snap->ids[i] == gid) {
             spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
             return;
         }
     }
-    if (rz_gap_id_count >= RZ_MAX_GAP_IDS) {
+    if (count >= RZ_MAX_GAP_IDS) {
         spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
         return;
     }
-    pos = rz_gap_id_count;
-    while (pos > 0 && rz_gap_ids[pos - 1] > gid) {
-        rz_gap_ids[pos] = rz_gap_ids[pos - 1];
+
+    new_snap = kzalloc(sizeof(*new_snap), GFP_ATOMIC);
+    if (!new_snap) {
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        return;
+    }
+    if (old_snap && count > 0)
+        memcpy(new_snap->ids, old_snap->ids, count * sizeof(new_snap->ids[0]));
+
+    pos = count;
+    while (pos > 0 && new_snap->ids[pos - 1] > gid) {
+        new_snap->ids[pos] = new_snap->ids[pos - 1];
         pos--;
     }
-    rz_gap_ids[pos] = gid;
-    rz_gap_id_count++;
+    new_snap->ids[pos] = gid;
+    new_snap->count = count + 1;
+
+    rcu_assign_pointer(rz_gap_ids_ptr, new_snap);
     spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+
+    if (old_snap) kfree_rcu(old_snap, rcu);
 }
 
 static unsigned int rz_snapshot_gap_ids(int *out, unsigned int max_out) {
-    unsigned long flags;
-    unsigned int count, i;
+    const struct rz_gap_ids_snap *snap;
+    unsigned int count = 0;
 
-    spin_lock_irqsave(&rz_gap_ids_lock, flags);
-    count = min(rz_gap_id_count, max_out);
-    for (i = 0; i < count; i++) out[i] = rz_gap_ids[i];
-    spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+    rcu_read_lock();
+    snap = rcu_dereference(rz_gap_ids_ptr);
+    if (snap && snap->count > 0) {
+        count = min(snap->count, max_out);
+        memcpy(out, snap->ids, count * sizeof(out[0]));
+    }
+    rcu_read_unlock();
     return count;
 }
 
@@ -2376,7 +2439,7 @@ static noinline struct mnt_namespace *__nocfi rz_guard_copy_mnt_ns(
     struct user_namespace *user_ns, struct fs_struct *new_fs) {
     struct mnt_namespace *new_ns;
 
-    atomic_inc(&rz_inflight);
+    rz_inflight_inc();
     if ((flags & CLONE_NEWNS) && !in_atomic() && READ_ONCE(rz_normalize) &&
         !READ_ONCE(rz_native_mnt_ns) && !READ_ONCE(rz_native_ns_attempted) &&
         (!rz_syms.init_nsproxy || ns == rz_syms.init_nsproxy->mnt_ns) &&
@@ -2402,7 +2465,7 @@ static noinline struct mnt_namespace *__nocfi rz_guard_copy_mnt_ns(
         }
     }
 
-    atomic_dec(&rz_inflight);
+    rz_inflight_dec();
     return new_ns;
 }
 
@@ -2699,7 +2762,7 @@ static noinline int __nocfi rz_guard_setuid_lsm(struct cred *new,
                                                 int flags) {
     int ret;
 
-    atomic_inc(&rz_inflight);
+    rz_inflight_inc();
     ret = rz_call_orig_setuid(new, old, flags);
     if (likely(ret == 0) && rz_unmount_mode == RZ_UMOUNT_SETUID_TW &&
         READ_ONCE(rz_normalize) && READ_ONCE(rz_policy_synced) &&
@@ -2714,7 +2777,7 @@ static noinline int __nocfi rz_guard_setuid_lsm(struct cred *new,
                 rz_unmount_current_ns(true);
         }
     }
-    atomic_dec(&rz_inflight);
+    rz_inflight_dec();
     return ret;
 }
 
@@ -2755,23 +2818,23 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
     struct seq_file *m;
     unsigned int gap_count;
     uid_t uid;
+    u64 bench_t0;
+    bool do_sample;
+
+    RZ_BENCH_SAMPLE_START(rz_mnt_show_bench, bench_t0, do_sample);
 
     if (!READ_ONCE(rz_mountinfo_remap) || !READ_ONCE(rz_normalize) ||
         !READ_ONCE(rz_policy_synced)) {
-        inst->skip = true;
-        return 0;
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        return 1;
     }
 
-    gap_count = rz_snapshot_gap_ids(inst->gap_ids, RZ_MAX_GAP_IDS);
-    if (gap_count == 0) {
-        inst->skip = true;
-        return 0;
-    }
-
-    if (current->nsproxy &&
+    if (!current->nsproxy ||
         READ_ONCE(current->nsproxy->mnt_ns) == READ_ONCE(rz_native_mnt_ns)) {
-        inst->skip = true;
-        return 0;
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        return 1;
     }
 
     uid = from_kuid_munged(&init_user_ns, current_uid());
@@ -2779,20 +2842,31 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
           (uid >= READ_ONCE(rz_unmount_min_uid) &&
            (uid % 100000u) >= RZ_DEFAULT_MIN_UID)) ||
         rz_uid_is_exempt(uid)) {
-        inst->skip = true;
-        return 0;
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        return 1;
     }
 
     m = (struct seq_file *)regs->regs[0];
     if (!m) {
-        inst->skip = true;
-        return 0;
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        return 1;
+    }
+
+    gap_count = rz_snapshot_gap_ids(inst->gap_ids, RZ_MAX_GAP_IDS);
+    if (gap_count == 0) {
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        return 1;
     }
 
     inst->m = m;
     inst->start_pos = m->count;
     inst->gap_count = gap_count;
     inst->skip = false;
+    RZ_BENCH_INC(rz_mnt_show_bench, slow_hits);
+    RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
     return 0;
 }
 
@@ -3150,7 +3224,7 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
                  atomic64_read(&rz_deferred_timeouts));
     rz_sb_printf(sb, "deferred_dropped=%llu\n",
                  atomic64_read(&rz_deferred_dropped));
-    rz_sb_printf(sb, "inflight=%d\n", atomic_read(&rz_inflight));
+    rz_sb_printf(sb, "inflight=%ld\n", rz_inflight_sum());
     rz_sb_printf(sb, "tw_inflight=%d\n", atomic_read(&rz_tw_inflight));
 
     spin_lock_irqsave(&rz_last_lock, flags);
@@ -3215,6 +3289,7 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
     rz_sb_printf(sb, "ioac_resets=%llu\n",
                  atomic64_read(&rz_ioac_resets));
     rz_sb_printf(sb, "abi=%u\n", RZ_GUARD_ABI);
+    RZ_BENCH_FORMAT(sb, "mnt_show", rz_mnt_show_bench);
     return 0;
 }
 
@@ -3415,12 +3490,17 @@ void rz_mnt_guard_exit(void) {
     smp_wmb();
 
     if (had_hooks) {
+        /*
+         * Wait for any CPU that entered a hook trampoline prior to patch
+         * restoration to publish its rz_inflight_inc() before draining.
+         */
+        synchronize_rcu();
         for (i = 0; i < RZ_PATCH_TIMEOUT_MS; i++) {
-            if (!atomic_read(&rz_inflight) && !atomic_read(&rz_tw_inflight))
+            if (rz_inflight_sum() == 0 && !atomic_read(&rz_tw_inflight))
                 break;
             msleep(1);
         }
-        if (atomic_read(&rz_inflight) || atomic_read(&rz_tw_inflight)) {
+        if (rz_inflight_sum() != 0 || atomic_read(&rz_tw_inflight)) {
             rz_pr_err("rezygisk_mnt_guard: in-flight calls remain; reboot required\n");
             WRITE_ONCE(rz_reboot_required, true);
             rz_state_error = true;
@@ -3435,8 +3515,17 @@ void rz_mnt_guard_exit(void) {
         rz_pending_work_initialized = false;
     }
     if (!inflight_left) {
+        struct rz_gap_ids_snap *old_gap;
+        unsigned long flags;
+
         rz_flush_pending_ns();
         rz_uid_clear_exempt();
+        spin_lock_irqsave(&rz_gap_ids_lock, flags);
+        old_gap = rcu_dereference_protected(rz_gap_ids_ptr,
+                                            lockdep_is_held(&rz_gap_ids_lock));
+        rcu_assign_pointer(rz_gap_ids_ptr, NULL);
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        if (old_gap) kfree_rcu(old_gap, rcu);
         mutex_lock(&rz_native_ns_lock);
         WRITE_ONCE(rz_native_root_mnt, NULL);
         WRITE_ONCE(rz_native_root_group_id, 0);

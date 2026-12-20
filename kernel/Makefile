@@ -17,6 +17,10 @@ ifeq ($(RZ_STEALTH),1)
 ccflags-y += -DRZ_STEALTH=1
 endif
 
+ifeq ($(RZ_BENCH_STATS),1)
+ccflags-y += -DRZ_BENCH_STATS=1
+endif
+
 all:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 

@@ -19,21 +19,26 @@
 #include <linux/atomic.h>
 #include <linux/cred.h>
 #include <linux/errno.h>
+#include <linux/hash.h>
 #include <linux/ioprio.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/log2.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/percpu.h>
+#include <linux/rcupdate.h>
 #include <linux/resource.h>
-#include <linux/rwlock.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/stop_machine.h>
 #include <linux/string.h>
 #include <linux/uidgid.h>
 #include <linux/version.h>
+#include <linux/workqueue.h>
 
+#include "include/rz_bench_stats.h"
 #include "rz_kernel.h"
 
 #define RZ_UID_HIDE_ABI         1u
@@ -78,18 +83,43 @@ struct rz_patch_ptr_args {
     int err;
 };
 
+struct rz_uid_u32_table {
+    u32 *keys;
+    unsigned int mask;
+    u8 bits;
+};
+
+struct rz_uid_u64_table {
+    u64 *keys;
+    unsigned int mask;
+    u8 bits;
+};
+
+struct rz_uid_rule_index {
+    struct rcu_head rcu;
+    struct work_struct free_work;
+    bool wildcard_all;
+    unsigned int rule_count;
+    struct rz_uid_u32_table wildcard_target; /* target == 0, key = caller_uid */
+    struct rz_uid_u32_table wildcard_caller; /* caller == 0, key = target_uid */
+    struct rz_uid_u64_table exact;           /* key = (caller << 32) | target */
+};
+
 static DEFINE_MUTEX(rz_uid_hide_lock);
-static DEFINE_RWLOCK(rz_uid_rules_lock);
 
 static struct rz_uid_rule *rz_rules;
 static unsigned int rz_rules_count;
+static bool rz_rules_dirty;
+static struct rz_uid_rule_index __rcu *rz_rules_index;
+static struct workqueue_struct *rz_uid_free_wq;
 static bool rz_uid_policy_synced;
 static bool rz_uid_hooks_active;
 static bool rz_uid_reboot_required;
 static bool rz_uid_module_pinned;
 static atomic_t rz_uid_last_err = ATOMIC_INIT(0);
-static atomic64_t rz_uid_queries = ATOMIC64_INIT(0);
-static atomic64_t rz_uid_hits = ATOMIC64_INIT(0);
+static DEFINE_PER_CPU(u64, rz_uid_queries);
+static DEFINE_PER_CPU(u64, rz_uid_hits);
+RZ_BENCH_DEFINE(rz_uid_bench);
 
 static unsigned long rz_text_start;
 static unsigned long rz_text_end;
@@ -284,36 +314,271 @@ static int rz_patch_ro_ptr(unsigned long *slot, unsigned long new_val,
     return args.err;
 }
 
-static bool rz_uid_should_hide(uid_t caller_uid, uid_t target_uid) {
-    unsigned int i;
-    bool hit = false;
+static inline unsigned int rz_uid_table_slots(unsigned int count) {
+    unsigned int want = count * 2u;
 
-    if (!READ_ONCE(rz_uid_hide_enabled) || !READ_ONCE(rz_uid_policy_synced))
-        return false;
+    if (want < 16u) want = 16u;
+    return roundup_pow_of_two(want);
+}
+
+static inline u64 rz_uid_pack_pair(uid_t caller_uid, uid_t target_uid) {
+    return ((u64)caller_uid << 32) | (u64)target_uid;
+}
+
+static int rz_uid_u32_table_insert(struct rz_uid_u32_table *tbl, u32 key) {
+    unsigned int slot = hash_32(key, tbl->bits);
+    unsigned int step;
+
+    for (step = 0; step <= tbl->mask; step++) {
+        unsigned int idx = (slot + step) & tbl->mask;
+        u32 cur = tbl->keys[idx];
+
+        if (cur == 0) {
+            tbl->keys[idx] = key;
+            return 0;
+        }
+        if (cur == key) return 0;
+    }
+    return -ENOSPC;
+}
+
+static bool rz_uid_u32_table_contains(const struct rz_uid_u32_table *tbl,
+                                      u32 key) {
+    unsigned int slot;
+    unsigned int step;
+
+    if (!tbl->keys) return false;
+    slot = hash_32(key, tbl->bits);
+    for (step = 0; step <= tbl->mask; step++) {
+        unsigned int idx = (slot + step) & tbl->mask;
+        u32 cur = tbl->keys[idx];
+
+        if (cur == 0) return false;
+        if (cur == key) return true;
+    }
+    return false;
+}
+
+static int rz_uid_u64_table_insert(struct rz_uid_u64_table *tbl, u64 key) {
+    unsigned int slot = hash_64(key, tbl->bits);
+    unsigned int step;
+
+    for (step = 0; step <= tbl->mask; step++) {
+        unsigned int idx = (slot + step) & tbl->mask;
+        u64 cur = tbl->keys[idx];
+
+        if (cur == 0) {
+            tbl->keys[idx] = key;
+            return 0;
+        }
+        if (cur == key) return 0;
+    }
+    return -ENOSPC;
+}
+
+static bool rz_uid_u64_table_contains(const struct rz_uid_u64_table *tbl,
+                                      u64 key) {
+    unsigned int slot;
+    unsigned int step;
+
+    if (!tbl->keys) return false;
+    slot = hash_64(key, tbl->bits);
+    for (step = 0; step <= tbl->mask; step++) {
+        unsigned int idx = (slot + step) & tbl->mask;
+        u64 cur = tbl->keys[idx];
+
+        if (cur == 0) return false;
+        if (cur == key) return true;
+    }
+    return false;
+}
+
+static void rz_uid_index_free_now(struct rz_uid_rule_index *idx) {
+    if (!idx) return;
+    kvfree(idx->wildcard_target.keys);
+    kvfree(idx->wildcard_caller.keys);
+    kvfree(idx->exact.keys);
+    kfree(idx);
+}
+
+static void rz_uid_index_free_work(struct work_struct *work) {
+    struct rz_uid_rule_index *idx =
+        container_of(work, struct rz_uid_rule_index, free_work);
+
+    rz_uid_index_free_now(idx);
+}
+
+static void rz_uid_index_rcu_cb(struct rcu_head *rcu) {
+    struct rz_uid_rule_index *idx =
+        container_of(rcu, struct rz_uid_rule_index, rcu);
+
+    INIT_WORK(&idx->free_work, rz_uid_index_free_work);
+    if (rz_uid_free_wq)
+        queue_work(rz_uid_free_wq, &idx->free_work);
+    else
+        schedule_work(&idx->free_work);
+}
+
+static void rz_uid_index_free_rcu(struct rz_uid_rule_index *idx) {
+    if (!idx) return;
+    call_rcu(&idx->rcu, rz_uid_index_rcu_cb);
+}
+
+static struct rz_uid_rule_index *rz_uid_build_index_locked(void) {
+    struct rz_uid_rule_index *idx;
+    unsigned int n_wt = 0, n_wc = 0, n_ex = 0;
+    unsigned int i;
+    int err = 0;
+
+    idx = kzalloc(sizeof(*idx), GFP_KERNEL);
+    if (!idx) return ERR_PTR(-ENOMEM);
+
+    idx->rule_count = rz_rules_count;
+    for (i = 0; i < rz_rules_count; i++) {
+        uid_t c = rz_rules[i].caller_uid;
+        uid_t t = rz_rules[i].target_uid;
+
+        if (c == 0 && t == 0)
+            idx->wildcard_all = true;
+        else if (t == 0)
+            n_wt++;
+        else if (c == 0)
+            n_wc++;
+        else
+            n_ex++;
+    }
+
+    if (n_wt > 0) {
+        unsigned int slots = rz_uid_table_slots(n_wt);
+
+        idx->wildcard_target.keys =
+            kvcalloc(slots, sizeof(*idx->wildcard_target.keys), GFP_KERNEL);
+        if (!idx->wildcard_target.keys) {
+            err = -ENOMEM;
+            goto err_free;
+        }
+        idx->wildcard_target.mask = slots - 1u;
+        idx->wildcard_target.bits = (u8)ilog2(slots);
+    }
+
+    if (n_wc > 0) {
+        unsigned int slots = rz_uid_table_slots(n_wc);
+
+        idx->wildcard_caller.keys =
+            kvcalloc(slots, sizeof(*idx->wildcard_caller.keys), GFP_KERNEL);
+        if (!idx->wildcard_caller.keys) {
+            err = -ENOMEM;
+            goto err_free;
+        }
+        idx->wildcard_caller.mask = slots - 1u;
+        idx->wildcard_caller.bits = (u8)ilog2(slots);
+    }
+
+    if (n_ex > 0) {
+        unsigned int slots = rz_uid_table_slots(n_ex);
+
+        idx->exact.keys = kvcalloc(slots, sizeof(*idx->exact.keys), GFP_KERNEL);
+        if (!idx->exact.keys) {
+            err = -ENOMEM;
+            goto err_free;
+        }
+        idx->exact.mask = slots - 1u;
+        idx->exact.bits = (u8)ilog2(slots);
+    }
+
+    for (i = 0; i < rz_rules_count; i++) {
+        uid_t c = rz_rules[i].caller_uid;
+        uid_t t = rz_rules[i].target_uid;
+
+        if (c == 0 && t == 0)
+            continue;
+        else if (t == 0)
+            err = rz_uid_u32_table_insert(&idx->wildcard_target, c);
+        else if (c == 0)
+            err = rz_uid_u32_table_insert(&idx->wildcard_caller, t);
+        else
+            err = rz_uid_u64_table_insert(&idx->exact, rz_uid_pack_pair(c, t));
+        if (err) goto err_free;
+    }
+
+    return idx;
+
+err_free:
+    rz_uid_index_free_now(idx);
+    return ERR_PTR(err);
+}
+
+static int rz_uid_publish_index_locked(void) {
+    struct rz_uid_rule_index *new_idx = NULL;
+    struct rz_uid_rule_index *old_idx;
+
+    if (rz_rules_count > 0) {
+        new_idx = rz_uid_build_index_locked();
+        if (IS_ERR(new_idx)) return PTR_ERR(new_idx);
+    }
+
+    old_idx = rcu_dereference_protected(rz_rules_index,
+                                        lockdep_is_held(&rz_uid_hide_lock));
+    rcu_assign_pointer(rz_rules_index, new_idx);
+    rz_rules_dirty = false;
+    rz_uid_index_free_rcu(old_idx);
+    return 0;
+}
+
+static inline bool rz_uid_rule_index_match(const struct rz_uid_rule_index *idx,
+                                           uid_t caller_uid, uid_t target_uid) {
+    if (idx->wildcard_all) return true;
+    if (idx->wildcard_target.keys &&
+        rz_uid_u32_table_contains(&idx->wildcard_target, caller_uid))
+        return true;
+    if (idx->wildcard_caller.keys &&
+        rz_uid_u32_table_contains(&idx->wildcard_caller, target_uid))
+        return true;
+    if (idx->exact.keys &&
+        rz_uid_u64_table_contains(&idx->exact,
+                                  rz_uid_pack_pair(caller_uid, target_uid)))
+        return true;
+    return false;
+}
+
+static bool rz_uid_should_hide(uid_t caller_uid, uid_t target_uid) {
+    const struct rz_uid_rule_index *idx;
+    bool hit = false;
+    u64 bench_t0;
+    bool do_sample;
+
+    RZ_BENCH_SAMPLE_START(rz_uid_bench, bench_t0, do_sample);
+
+    if (!READ_ONCE(rz_uid_hide_enabled) || !READ_ONCE(rz_uid_policy_synced)) {
+        RZ_BENCH_INC(rz_uid_bench, fast_exits);
+        goto out;
+    }
 
     /* Never hide a caller's own UID from itself. */
-    if (target_uid == caller_uid) return false;
+    if (target_uid == caller_uid) {
+        RZ_BENCH_INC(rz_uid_bench, fast_exits);
+        goto out;
+    }
 
     /* Fast path: only filter ordinary app UIDs (10000..19999 per user). */
     if ((target_uid % RZ_USER_UID_STRIDE) < 10000u ||
-        (target_uid % RZ_USER_UID_STRIDE) >= 20000u)
-        return false;
-
-    atomic64_inc(&rz_uid_queries);
-
-    read_lock(&rz_uid_rules_lock);
-    for (i = 0; i < rz_rules_count; i++) {
-        if ((rz_rules[i].target_uid == 0 ||
-             rz_rules[i].target_uid == target_uid) &&
-            (rz_rules[i].caller_uid == 0 ||
-             rz_rules[i].caller_uid == caller_uid)) {
-            hit = true;
-            break;
-        }
+        (target_uid % RZ_USER_UID_STRIDE) >= 20000u) {
+        RZ_BENCH_INC(rz_uid_bench, fast_exits);
+        goto out;
     }
-    read_unlock(&rz_uid_rules_lock);
 
-    if (hit) atomic64_inc(&rz_uid_hits);
+    this_cpu_inc(rz_uid_queries);
+    RZ_BENCH_INC(rz_uid_bench, slow_hits);
+
+    rcu_read_lock();
+    idx = rcu_dereference(rz_rules_index);
+    if (idx) hit = rz_uid_rule_index_match(idx, caller_uid, target_uid);
+    rcu_read_unlock();
+
+    if (hit) this_cpu_inc(rz_uid_hits);
+
+out:
+    RZ_BENCH_SAMPLE_END(rz_uid_bench, bench_t0, do_sample);
     return hit;
 }
 
@@ -614,6 +879,13 @@ int rz_uid_hide_init(void) {
     rz_rules = kvcalloc(RZ_UID_HIDE_MAX_RULES, sizeof(*rz_rules), GFP_KERNEL);
     if (!rz_rules) return -ENOMEM;
 
+    rz_uid_free_wq = alloc_workqueue("rz_uid_rcu", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+    if (!rz_uid_free_wq) {
+        kvfree(rz_rules);
+        rz_rules = NULL;
+        return -ENOMEM;
+    }
+
     mutex_lock(&rz_uid_hide_lock);
     if (READ_ONCE(rz_uid_hide_enabled)) {
         int err = rz_uid_install_hooks_locked();
@@ -638,6 +910,8 @@ int rz_uid_hide_init(void) {
             }
             rz_pr_warn("rezygisk_uid_hide: failed to install hooks: %d\n", err);
             mutex_unlock(&rz_uid_hide_lock);
+            destroy_workqueue(rz_uid_free_wq);
+            rz_uid_free_wq = NULL;
             kvfree(rz_rules);
             rz_rules = NULL;
             return err;
@@ -652,12 +926,21 @@ int rz_uid_hide_init(void) {
 }
 
 void rz_uid_hide_exit(void) {
+    struct rz_uid_rule_index *old_idx;
     int err;
 
     mutex_lock(&rz_uid_hide_lock);
     WRITE_ONCE(rz_uid_hide_enabled, false);
     WRITE_ONCE(rz_uid_policy_synced, false);
     err = rz_uid_remove_hooks_locked();
+    if (!err) {
+        old_idx = rcu_dereference_protected(rz_rules_index,
+                                            lockdep_is_held(&rz_uid_hide_lock));
+        rcu_assign_pointer(rz_rules_index, NULL);
+        rz_rules_count = 0;
+        rz_rules_dirty = false;
+        rz_uid_index_free_rcu(old_idx);
+    }
     mutex_unlock(&rz_uid_hide_lock);
 
     if (err) {
@@ -667,18 +950,43 @@ void rz_uid_hide_exit(void) {
         return;
     }
 
-    write_lock(&rz_uid_rules_lock);
-    rz_rules_count = 0;
-    write_unlock(&rz_uid_rules_lock);
+    rcu_barrier();
+    if (rz_uid_free_wq) {
+        flush_workqueue(rz_uid_free_wq);
+        destroy_workqueue(rz_uid_free_wq);
+        rz_uid_free_wq = NULL;
+    }
 
     kvfree(rz_rules);
     rz_rules = NULL;
+}
+
+static void rz_uid_sum_counters(u64 *queries, u64 *hits) {
+    u64 q = 0, h = 0;
+    int cpu;
+
+    for_each_possible_cpu(cpu) {
+        q += READ_ONCE(*per_cpu_ptr(&rz_uid_queries, cpu));
+        h += READ_ONCE(*per_cpu_ptr(&rz_uid_hits, cpu));
+    }
+    *queries = q;
+    *hits = h;
+}
+
+static void rz_uid_reset_counters(void) {
+    int cpu;
+
+    for_each_possible_cpu(cpu) {
+        WRITE_ONCE(*per_cpu_ptr(&rz_uid_queries, cpu), 0);
+        WRITE_ONCE(*per_cpu_ptr(&rz_uid_hits, cpu), 0);
+    }
 }
 
 int rz_uid_hide_format_status(struct rz_strbuf *sb) {
     unsigned int i;
     unsigned int n64 = 0, n32 = 0;
     unsigned int rcount;
+    u64 queries = 0, hits = 0;
 
     mutex_lock(&rz_uid_hide_lock);
     for (i = 0; i < ARRAY_SIZE(rz_hooks64); i++) {
@@ -689,11 +997,10 @@ int rz_uid_hide_format_status(struct rz_strbuf *sb) {
         if (rz_hooks32[i].installed) n32++;
     }
 #endif
+    rcount = rz_rules_count;
     mutex_unlock(&rz_uid_hide_lock);
 
-    read_lock(&rz_uid_rules_lock);
-    rcount = rz_rules_count;
-    read_unlock(&rz_uid_rules_lock);
+    rz_uid_sum_counters(&queries, &hits);
 
     rz_sb_printf(sb, "state=loaded\n");
     rz_sb_printf(sb, "enabled=%u\n", READ_ONCE(rz_uid_hide_enabled) ? 1 : 0);
@@ -703,10 +1010,11 @@ int rz_uid_hide_format_status(struct rz_strbuf *sb) {
     rz_sb_printf(sb, "compat_hooks=%u\n", n32);
     rz_sb_printf(sb, "policy_synced=%u\n", READ_ONCE(rz_uid_policy_synced) ? 1 : 0);
     rz_sb_printf(sb, "rules=%u\n", rcount);
-    rz_sb_printf(sb, "queries=%llu\n", atomic64_read(&rz_uid_queries));
-    rz_sb_printf(sb, "hits=%llu\n", atomic64_read(&rz_uid_hits));
+    rz_sb_printf(sb, "queries=%llu\n", (unsigned long long)queries);
+    rz_sb_printf(sb, "hits=%llu\n", (unsigned long long)hits);
     rz_sb_printf(sb, "last_error=%d\n", atomic_read(&rz_uid_last_err));
     rz_sb_printf(sb, "abi=%u\n", RZ_UID_HIDE_ABI);
+    RZ_BENCH_FORMAT(sb, "uid_hide", rz_uid_bench);
     return 0;
 }
 
@@ -727,17 +1035,33 @@ int rz_uid_hide_handle_cmd(char *cmd) {
         mutex_unlock(&rz_uid_hide_lock);
         return 0;
     } else if (!strcmp(cmd, "clear")) {
+        struct rz_uid_rule_index *old_idx;
+
+        mutex_lock(&rz_uid_hide_lock);
         WRITE_ONCE(rz_uid_policy_synced, false);
-        write_lock(&rz_uid_rules_lock);
         rz_rules_count = 0;
-        write_unlock(&rz_uid_rules_lock);
+        rz_rules_dirty = true;
+        old_idx = rcu_dereference_protected(rz_rules_index,
+                                            lockdep_is_held(&rz_uid_hide_lock));
+        rcu_assign_pointer(rz_rules_index, NULL);
+        rz_uid_index_free_rcu(old_idx);
+        mutex_unlock(&rz_uid_hide_lock);
         return 0;
     } else if (!strcmp(cmd, "commit")) {
-        WRITE_ONCE(rz_uid_policy_synced, true);
-        return 0;
+        int err = 0;
+
+        mutex_lock(&rz_uid_hide_lock);
+        if (rz_rules_dirty ||
+            (rz_rules_count > 0 &&
+             !rcu_dereference_protected(rz_rules_index,
+                                        lockdep_is_held(&rz_uid_hide_lock)))) {
+            err = rz_uid_publish_index_locked();
+        }
+        if (!err) WRITE_ONCE(rz_uid_policy_synced, true);
+        mutex_unlock(&rz_uid_hide_lock);
+        return err;
     } else if (!strcmp(cmd, "reset_stats")) {
-        atomic64_set(&rz_uid_queries, 0);
-        atomic64_set(&rz_uid_hits, 0);
+        rz_uid_reset_counters();
         atomic_set(&rz_uid_last_err, 0);
         return 0;
     } else if (!strncmp(cmd, "add ", 4)) {
@@ -746,9 +1070,14 @@ int rz_uid_hide_handle_cmd(char *cmd) {
 
         if (sscanf(cmd + 4, "%u %u", &caller_u, &target_u) != 2)
             return -EINVAL;
-        write_lock(&rz_uid_rules_lock);
+        mutex_lock(&rz_uid_hide_lock);
         ret = rz_uid_add_rule_locked((uid_t)caller_u, (uid_t)target_u);
-        write_unlock(&rz_uid_rules_lock);
+        if (!ret) {
+            rz_rules_dirty = true;
+            if (READ_ONCE(rz_uid_policy_synced))
+                ret = rz_uid_publish_index_locked();
+        }
+        mutex_unlock(&rz_uid_hide_lock);
         return ret;
     } else if (!strncmp(cmd, "add_multi ", 10)) {
         char *p = cmd + 10;
@@ -761,19 +1090,31 @@ int rz_uid_hide_handle_cmd(char *cmd) {
         *sp++ = '\0';
         if (kstrtouint(p, 10, &caller_u)) return -EINVAL;
 
-        write_lock(&rz_uid_rules_lock);
-        while ((tok = strsep(&sp, ",")) != NULL) {
-            unsigned int target_u = 0;
+        mutex_lock(&rz_uid_hide_lock);
+        {
+            unsigned int old_count = rz_rules_count;
 
-            if (!*tok) continue;
-            if (kstrtouint(tok, 10, &target_u)) {
-                ret = -EINVAL;
-                break;
+            while ((tok = strsep(&sp, ",")) != NULL) {
+                unsigned int target_u = 0;
+
+                if (!*tok) continue;
+                if (kstrtouint(tok, 10, &target_u)) {
+                    ret = -EINVAL;
+                    break;
+                }
+                ret = rz_uid_add_rule_locked((uid_t)caller_u, (uid_t)target_u);
+                if (ret) break;
             }
-            ret = rz_uid_add_rule_locked((uid_t)caller_u, (uid_t)target_u);
-            if (ret) break;
+            if (ret) {
+                /* Roll back partial batch so rules_count stays atomic. */
+                rz_rules_count = old_count;
+            } else if (rz_rules_count != old_count) {
+                rz_rules_dirty = true;
+                if (READ_ONCE(rz_uid_policy_synced))
+                    ret = rz_uid_publish_index_locked();
+            }
         }
-        write_unlock(&rz_uid_rules_lock);
+        mutex_unlock(&rz_uid_hide_lock);
         return ret;
     }
 

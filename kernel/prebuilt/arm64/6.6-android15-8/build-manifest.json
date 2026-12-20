@@ -14,8 +14,8 @@
     "config_sha256":  "2D57894E4ECD2910D1E2696669C9D01D04C0D7D7F97B6E76893E2A7A8C7B0143",
     "symvers_sha256":  "034952D1A18F8458FB6D2764982CB77CE78319DEBBFC2AECFC7287917E78FCDF",
     "toolchain":  "Ubuntu clang version 18.1.8 (++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144)",
-    "ko_size":  230784,
-    "ko_sha256":  "93848C94A4CC96D91CA828F92A7CCC7B48A17F841D2D886A4C89ED8DC3118C39",
+    "ko_size":  305344,
+    "ko_sha256":  "CCCE4DB48C0FBF16C6B7FE7F62797C46E519E431C7D8872AEB29AE8659BA382C",
     "module_layout_crc":  "0x4E276F37",
     "hook_forms":  [
                        "b4",
@@ -35,8 +35,8 @@
     "notice_sha256":  "013C5EC981A7E1952905DD9BA49885A61EFB92C2AFDBB45B4D7B9D06C285FF89",
     "modules":  {
                     "rezygisk_kernel.ko":  {
-                                               "size":  230784,
-                                               "sha256":  "93848C94A4CC96D91CA828F92A7CCC7B48A17F841D2D886A4C89ED8DC3118C39"
+                                               "size":  305344,
+                                               "sha256":  "CCCE4DB48C0FBF16C6B7FE7F62797C46E519E431C7D8872AEB29AE8659BA382C"
                                            }
                 }
 }

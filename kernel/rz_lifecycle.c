@@ -34,6 +34,7 @@
 #include <trace/events/sched.h>
 
 #include "include/rezygisk_lifecycle_uapi.h"
+#include "include/rz_bench_stats.h"
 #include "rz_kernel.h"
 
 #define RZ_LIFE_MAX_EVENTS  256
@@ -79,6 +80,14 @@ static bool rz_track_zygote_forks;
 module_param_named(track_zygote_forks, rz_track_zygote_forks, bool, 0600);
 MODULE_PARM_DESC(track_zygote_forks,
                  "Also report forks from tracked zygote pids (default: false)");
+
+static bool rz_emit_exit = true;
+module_param_named(emit_exit, rz_emit_exit, bool, 0600);
+MODULE_PARM_DESC(emit_exit,
+                 "Emit EXIT events for tracked zygote pids (default: true)");
+
+RZ_BENCH_DEFINE(rz_life_fork_bench);
+RZ_BENCH_DEFINE(rz_life_exec_bench);
 
 static_assert(sizeof(struct rz_lifecycle_event) == RZ_LIFECYCLE_EVENT_SIZE,
               "lifecycle event ABI size mismatch");
@@ -142,6 +151,18 @@ static bool rz_untrack(pid_t pid, u64 start_boottime) {
     return removed;
 }
 
+static inline bool rz_comm_is_stub_zygote(const char *comm) {
+    /*
+     * "stub_zygote" is 11 chars and task->comm is at most 15 chars (+ NUL),
+     * so a match can only start at index 0..4. Reject non-matching comms early
+     * without scanning the full string.
+     */
+    if (comm[0] != 's' && comm[1] != 's' && comm[2] != 's' &&
+        comm[3] != 's' && comm[4] != 's')
+        return false;
+    return strstr(comm, "stub_zygote") != NULL;
+}
+
 static bool rz_parent_is_zygote_spawner(struct task_struct *task) {
     struct task_struct *parent;
     bool match = false;
@@ -149,54 +170,46 @@ static bool rz_parent_is_zygote_spawner(struct task_struct *task) {
     rcu_read_lock();
     parent = rcu_dereference(task->real_parent);
     if (parent)
-        match = (parent->tgid == 1) ||
-                (strstr(parent->comm, "stub_zygote") != NULL);
+        match = (parent->tgid == 1) || rz_comm_is_stub_zygote(parent->comm);
     rcu_read_unlock();
     return match;
 }
 
 static bool rz_is_zygote_exec(struct task_struct *task, const char *filename) {
+    size_t len;
+
     if (!filename) return false;
-    if (!strncmp(filename, "/system/bin/zygote", 18)) return true;
-    if (strstr(filename, "stub_zygote")) return true;
-    if (strstr(filename, "app_zygote")) return true;
-    if (!strcmp(filename, "/system_ext/bin/tango_translator")) return true;
-    if (!strncmp(filename, "/system/bin/app_process", 23) &&
+    len = strlen(filename);
+    if (len < 10) return false;
+    if (len >= 18 && !memcmp(filename, "/system/bin/zygote", 18)) return true;
+    if (len >= 23 && !memcmp(filename, "/system/bin/app_process", 23) &&
         rz_parent_is_zygote_spawner(task))
         return true;
+    if (len == 32 && !memcmp(filename, "/system_ext/bin/tango_translator", 32))
+        return true;
+    if (memchr(filename, '_', len)) {
+        if (strstr(filename, "stub_zygote")) return true;
+        if (strstr(filename, "app_zygote")) return true;
+    }
     return false;
 }
 
 static void rz_emit(u16 type, struct task_struct *task,
                     struct task_struct *parent, u32 old_pid,
                     const char *filename) {
-    struct rz_lifecycle_event event = {};
+    struct rz_lifecycle_event *slot;
     const struct cred *cred;
+    u32 uid = 0, gid = 0;
+    u64 ts_ns = ktime_get_ns();
     unsigned long flags;
-
-    event.magic = RZ_LIFECYCLE_ABI_MAGIC;
-    event.version = RZ_LIFECYCLE_ABI_VERSION;
-    event.type = type;
-    event.ts_ns = ktime_get_ns();
-    event.start_boottime = task->start_boottime;
-    event.pid = task->pid;
-    event.tgid = task->tgid;
-    event.ppid = parent ? parent->tgid : 0;
-    event.old_pid = old_pid;
-    memcpy(event.comm, task->comm, TASK_COMM_LEN);
-    event.comm[RZ_LIFECYCLE_COMM_LEN - 1] = '\0';
-    if (parent) {
-        memcpy(event.parent_comm, parent->comm, TASK_COMM_LEN);
-        event.parent_comm[RZ_LIFECYCLE_COMM_LEN - 1] = '\0';
-    }
-    if (filename) strscpy(event.filename, filename, sizeof(event.filename));
+    bool was_empty;
 
     if (type != RZ_LIFECYCLE_EVENT_EXIT) {
         rcu_read_lock();
         cred = __task_cred(task);
         if (cred) {
-            event.uid = __kuid_val(cred->uid);
-            event.gid = __kgid_val(cred->gid);
+            uid = __kuid_val(cred->uid);
+            gid = __kgid_val(cred->gid);
         }
         rcu_read_unlock();
     }
@@ -211,26 +224,78 @@ static void rz_emit(u16 type, struct task_struct *task,
         WRITE_ONCE(rz_count, rz_count - 1);
         atomic64_inc(&rz_dropped);
     }
-    event.seq = ++rz_seq;
-    rz_ring[rz_head] = event;
+
+    /*
+     * Write directly into the ring slot to avoid a 344-byte stack memset +
+     * copy. Every numeric field is explicitly written; when reusing a slot
+     * after ring wraparound, clear any non-empty previous parent_comm or
+     * filename so stale trailing bytes never leak across events.
+     */
+    slot = &rz_ring[rz_head];
+    slot->magic = RZ_LIFECYCLE_ABI_MAGIC;
+    slot->version = RZ_LIFECYCLE_ABI_VERSION;
+    slot->type = type;
+    slot->seq = ++rz_seq;
+    slot->reserved = 0;
+    slot->ts_ns = ts_ns;
+    slot->start_boottime = task->start_boottime;
+    slot->pid = task->pid;
+    slot->tgid = task->tgid;
+    slot->ppid = parent ? parent->tgid : 0;
+    slot->old_pid = old_pid;
+    slot->uid = uid;
+    slot->gid = gid;
+    memcpy(slot->comm, task->comm, TASK_COMM_LEN);
+    slot->comm[RZ_LIFECYCLE_COMM_LEN - 1] = '\0';
+    if (parent) {
+        memcpy(slot->parent_comm, parent->comm, TASK_COMM_LEN);
+        slot->parent_comm[RZ_LIFECYCLE_COMM_LEN - 1] = '\0';
+    } else if (slot->parent_comm[0] != '\0') {
+        memset(slot->parent_comm, 0, sizeof(slot->parent_comm));
+    }
+    if (filename) {
+        if (slot->filename[0] != '\0')
+            memset(slot->filename, 0, sizeof(slot->filename));
+        strscpy(slot->filename, filename, sizeof(slot->filename));
+    } else if (slot->filename[0] != '\0') {
+        memset(slot->filename, 0, sizeof(slot->filename));
+    }
+
+    was_empty = (rz_count == 0);
     rz_head = (rz_head + 1) % RZ_LIFE_MAX_EVENTS;
     WRITE_ONCE(rz_count, rz_count + 1);
     spin_unlock_irqrestore(&rz_ring_lock, flags);
 
-    wake_up_interruptible(&rz_wait);
+    /*
+     * Wakeup coalescing contract:
+     * Only wake readers on the 0 -> 1 transition. Readers in rz_event_read()
+     * drain the ring under rz_ring_lock and re-check READ_ONCE(rz_count) != 0
+     * inside wait_event_interruptible()'s prepare_to_wait barrier (and
+     * rz_event_poll() registers the waitqueue before checking rz_has_events()).
+     * The spin_unlock release above ensures the incremented rz_count is visible
+     * before wake_up_interruptible() observes waitqueue sleepers.
+     */
+    if (was_empty) wake_up_interruptible(&rz_wait);
 }
 
 static void rz_on_fork_probe(void *data, struct task_struct *parent,
                              struct task_struct *child) {
     bool lifecycle_parent;
+    u64 bench_t0;
+    bool do_sample;
 
     (void)data;
 
-    if (!READ_ONCE(rz_lifecycle_enabled)) return;
-    if (child->pid != child->tgid) return;
+    RZ_BENCH_SAMPLE_START(rz_life_fork_bench, bench_t0, do_sample);
+
+    if (!READ_ONCE(rz_lifecycle_enabled) || child->pid != child->tgid) {
+        RZ_BENCH_INC(rz_life_fork_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_life_fork_bench, bench_t0, do_sample);
+        return;
+    }
 
     lifecycle_parent =
-        (parent->tgid == 1) || (strstr(parent->comm, "stub_zygote") != NULL);
+        (parent->tgid == 1) || rz_comm_is_stub_zygote(parent->comm);
     if (!lifecycle_parent && READ_ONCE(rz_track_zygote_forks)) {
         unsigned long flags;
 
@@ -239,24 +304,39 @@ static void rz_on_fork_probe(void *data, struct task_struct *parent,
             rz_is_tracked_locked(parent->pid, parent->start_boottime);
         spin_unlock_irqrestore(&rz_tracked_lock, flags);
     }
-    if (!lifecycle_parent) return;
+    if (!lifecycle_parent) {
+        RZ_BENCH_INC(rz_life_fork_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_life_fork_bench, bench_t0, do_sample);
+        return;
+    }
 
+    RZ_BENCH_INC(rz_life_fork_bench, slow_hits);
     rz_emit(RZ_LIFECYCLE_EVENT_FORK, child, parent, 0, NULL);
     atomic64_inc(&rz_fork_events);
+    RZ_BENCH_SAMPLE_END(rz_life_fork_bench, bench_t0, do_sample);
 }
 
 static void rz_on_exec_probe(void *data, struct task_struct *task,
                              pid_t old_pid, struct linux_binprm *bprm) {
     const char *filename = bprm ? bprm->filename : NULL;
+    u64 bench_t0;
+    bool do_sample;
 
     (void)data;
 
-    if (!READ_ONCE(rz_lifecycle_enabled) || !rz_is_zygote_exec(task, filename))
-        return;
+    RZ_BENCH_SAMPLE_START(rz_life_exec_bench, bench_t0, do_sample);
 
+    if (!READ_ONCE(rz_lifecycle_enabled) || !rz_is_zygote_exec(task, filename)) {
+        RZ_BENCH_INC(rz_life_exec_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_life_exec_bench, bench_t0, do_sample);
+        return;
+    }
+
+    RZ_BENCH_INC(rz_life_exec_bench, slow_hits);
     rz_track(task->pid, task->start_boottime);
     rz_emit(RZ_LIFECYCLE_EVENT_EXEC, task, NULL, (u32)old_pid, filename);
     atomic64_inc(&rz_exec_events);
+    RZ_BENCH_SAMPLE_END(rz_life_exec_bench, bench_t0, do_sample);
 }
 
 static void rz_on_exit_probe(void *data, struct task_struct *task) {
@@ -267,6 +347,7 @@ static void rz_on_exit_probe(void *data, struct task_struct *task) {
 
     if (!READ_ONCE(rz_lifecycle_enabled) || task->pid != task->tgid) return;
     if (!rz_untrack(task->pid, task->start_boottime)) return;
+    if (!READ_ONCE(rz_emit_exit)) return;
 
     rz_emit(RZ_LIFECYCLE_EVENT_EXIT, task, NULL, 0, NULL);
     atomic64_inc(&rz_exit_events);
@@ -420,6 +501,10 @@ int rz_lifecycle_handle_cmd(char *cmd) {
         WRITE_ONCE(rz_lifecycle_enabled, true);
     } else if (!strcmp(cmd, "off")) {
         WRITE_ONCE(rz_lifecycle_enabled, false);
+    } else if (!strcmp(cmd, "emit_exit=1")) {
+        WRITE_ONCE(rz_emit_exit, true);
+    } else if (!strcmp(cmd, "emit_exit=0")) {
+        WRITE_ONCE(rz_emit_exit, false);
     } else if (!strcmp(cmd, "clear")) {
         unsigned long flags;
 
@@ -510,6 +595,7 @@ int rz_lifecycle_format_status(struct rz_strbuf *sb) {
                  atomic_read(&rz_lifecycle_reader_open));
     rz_sb_printf(sb, "track_zygote_forks=%u\n",
                  READ_ONCE(rz_track_zygote_forks) ? 1 : 0);
+    rz_sb_printf(sb, "emit_exit=%u\n", READ_ONCE(rz_emit_exit) ? 1 : 0);
     rz_sb_printf(sb, "exit_hook=%s\n",
                  rz_exit_uses_process_exit ? "sched_process_exit"
                                            : (rz_exit_tp ? "sched_process_free"
@@ -526,6 +612,8 @@ int rz_lifecycle_format_status(struct rz_strbuf *sb) {
     if (tracked_total > tracked_count)
         rz_sb_printf(sb, "tracked_truncated=1\n");
     rz_sb_printf(sb, "abi=1\n");
+    RZ_BENCH_FORMAT(sb, "life_fork", rz_life_fork_bench);
+    RZ_BENCH_FORMAT(sb, "life_exec", rz_life_exec_bench);
     return 0;
 }
 
