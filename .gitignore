@@ -1,0 +1,14 @@
+# This branch carries tools/ and nothing else. Anything added at the top level
+# stays out of history unless it is whitelisted below.
+/*
+!/.gitignore
+!/tools/
+
+# Build artifacts from manual runs, in case one lands outside out/.
+*.apk
+*.idsig
+*.jks
+
+# Build output is ignored per tool:
+#   tools/detector_demo/.gitignore
+#   tools/ioprobe/.gitignore
