@@ -50,6 +50,9 @@ static const char *scope_of(const struct rzd_ctx *ctx) {
     if (ctx->module_hits > 0) return "INJECTED_NATIVE";
     if (ctx->java_injected) return "INJECTED_JAVA";
     if (ctx->dex_in_memory) return "INJECTED_DEX";
+    if (ctx->yuki_matched) return "YUKI_RUNTIME";
+    if (ctx->nya_loader) return "NYA_LOADER_TRACE";
+    if (ctx->nya_environment) return "NYA_ENVIRONMENT";
     return "OUT_OF_SCOPE";
 }
 
@@ -127,7 +130,7 @@ static void collect_java(struct rzd_ctx *ctx, const char *report) {
 }
 
 static const char *verdict_of(unsigned int score) {
-    if (score >= 100) return "REZYGISK_PRESENT";
+    if (score >= 100) return "HIGH_RISK";
     if (score >= 40) return "SUSPICIOUS";
     if (score >= 10) return "HINTS_ONLY";
     return "CLEAN";
@@ -251,8 +254,8 @@ static char *build_report(struct rzd_ctx *ctx, int deep) {
     out = calloc(cap, 1);
     if (!out) return NULL;
 
-    score = score_of(ctx);
     global_score = global_score_of(ctx);
+    score = score_of(ctx) - global_score;
     off += (size_t)snprintf(out + off, cap - off,
                             "RZDET v4 uid=%u pid=%d ppid=%d stage=%s scope=%s "
                             "module_hits=%d java_injected=%d dex_in_memory=%d "
@@ -330,6 +333,9 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
     if (out_path) path = (*env)->GetStringUTFChars(env, out_path, NULL);
     if (java_report) java = (*env)->GetStringUTFChars(env, java_report, NULL);
 
+    rzd_history(&ctx);
+    rzd_probe_family(&ctx);
+    rzd_probe_nya(&ctx);
     selftest(&ctx, path, deep);
     run_all(&ctx, deep);
     if (java) collect_java(&ctx, java);
@@ -370,5 +376,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     cls = (*env)->FindClass(env, "dev/rz/detector/MainActivity");
     if (!cls) return JNI_ERR;
     if ((*env)->RegisterNatives(env, cls, methods, 1) != 0) return JNI_ERR;
+    rzd_start_family();
+    rzd_history_init();
     return JNI_VERSION_1_6;
 }

@@ -103,7 +103,7 @@ public class MainActivity extends Activity {
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        root.addView(label("ReZygisk 检测器", 15, DIM, Typeface.DEFAULT, Typeface.NORMAL));
+        root.addView(label("Zygisk 检测器", 15, DIM, Typeface.DEFAULT, Typeface.NORMAL));
         headline = label("采集中…", 34, DIM, Typeface.DEFAULT, Typeface.BOLD);
         headline.setPadding(0, dp(6), 0, dp(10));
         root.addView(headline);
@@ -307,20 +307,25 @@ public class MainActivity extends Activity {
                 verdict = field(line, "self_verdict=");
                 selfPoints = intField(line, "self_score=");
                 globalPoints = intField(line, "global_score=");
-            } else if (line.startsWith("[DECISIVE]") || line.startsWith("[STRONG]")) {
+            } else if (line.startsWith("[DECISIVE]") || line.startsWith("[STRONG]")
+                    || line.startsWith("[WEAK] zygisk.marker:")) {
                 hits.add(line);
             }
         }
 
         if (quick) quickPoints = selfPoints;
 
-        if ("REZYGISK_PRESENT".equals(verdict)) {
+        if ("HIGH_RISK".equals(verdict)) {
             headline.setTextColor(BAD);
             headline.setText("检测到注入");
-        } else if ("SUSPICIOUS".equals(verdict)) {
+        } else if ("NYA_LOADER_TRACE".equals(scope) || "NYA_ENVIRONMENT".equals(scope)) {
+            headline.setTextColor(WARN);
+            headline.setText("NYA_LOADER_TRACE".equals(scope)
+                    ? "发现 NyaZygisk 加载痕迹" : "发现 NyaZygisk 环境");
+        } else if ("SUSPICIOUS".equals(verdict) || globalPoints >= 40) {
             headline.setTextColor(WARN);
             headline.setText("可疑迹象");
-        } else if ("HINTS_ONLY".equals(verdict)) {
+        } else if ("HINTS_ONLY".equals(verdict) || globalPoints >= 10) {
             headline.setTextColor(WARN);
             headline.setText("存在线索");
         } else if (quick) {
@@ -348,8 +353,8 @@ public class MainActivity extends Activity {
 
         if (hits.isEmpty()) {
             keys.setTextColor(DIM);
-            keys.setText(quick ? "快速阶段暂无可判定条目，全部为 INFO 级观测。"
-                    : "没有决定性判据，命中项全部为 INFO 级观测。");
+            keys.setText(quick ? "快速阶段暂无强判据。"
+                    : "没有强判据，详细观测见报告。");
         } else {
             StringBuilder sb = new StringBuilder();
 

@@ -361,6 +361,14 @@ static void probe_fds(struct rzd_ctx *ctx) {
         if (rzd_readlink(path, link, sizeof(link)) <= 0) continue;
         fds++;
 
+        if (!strcmp(link, "anon_inode:yukizygisk-bootstrap") ||
+            !strcmp(link, "anon_inode:[yukizygisk_exit]")) {
+            rzd_add(ctx, "zygisk.fd", RZD_STRONG, "YukiZygisk descriptor %s -> %s",
+                    ent->d_name, link);
+            sus++;
+            note_hit(ctx);
+            continue;
+        }
         if (strstr(link, "anon_inode") || strstr(link, "socket:") ||
             strstr(link, "pipe:") || strstr(link, "/dev/"))
             continue;

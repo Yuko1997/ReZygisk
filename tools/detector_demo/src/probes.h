@@ -65,6 +65,9 @@ struct rzd_ctx {
     int java_injected;
     int dex_in_memory;
     int zygisk_hits;
+    bool yuki_matched;
+    bool nya_loader;
+    bool nya_environment;
     int lsposed_hits;
     int memory_hits;
     int zygote_hits;
@@ -104,6 +107,11 @@ const struct rzd_map *rzd_map_lookup(const struct rzd_map *list, size_t n,
                                      uintptr_t addr);
 bool rzd_map_line_parse(const char *line, struct rzd_map *map);
 
+void rzd_history_init(void);
+void rzd_history(struct rzd_ctx *ctx);
+void rzd_probe_nya(struct rzd_ctx *ctx);
+void rzd_start_family(void);
+void rzd_probe_family(struct rzd_ctx *ctx);
 void rzd_probe_kernel(struct rzd_ctx *ctx);
 void rzd_probe_unix(struct rzd_ctx *ctx);
 void rzd_probe_self(struct rzd_ctx *ctx);
