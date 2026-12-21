@@ -58,25 +58,26 @@ struct rzd_birth {
 };
 
 /*
- * Counted on this device over fifteen launches of one build in two install
- * states. With the loader off the birth thread faulted 1684 to 1816 pages and
- * arrived 32 to 47 times; with a single module loaded it faulted 1753 to 1955
- * pages and arrived 46 to 59 times. Reinstalling the same build moved the
- * loader-off fault count up by 120 pages without the zygote changing, which put
- * that band inside the loaded one, so the fault count alone stopped separating
- * the two states. The arrival count kept them apart instead: the six loader-off
- * launches that cleared the fault gate arrived 32 to 35 times and blocked 29 to
- * 32 times, while every loaded launch arrived 43 times or more.
+ * Counted on this device across twenty launches of four builds in two install
+ * states. The loader-off launches faulted 1676 to 1859 pages and arrived 32 to
+ * 51 times; the launches with one module loaded faulted 1753 to 2135 pages and
+ * arrived 43 to 87 times. The two counters move against each other inside a
+ * single state, so neither separates the states alone: eight consecutive
+ * launches of one build produced a loader-off sample at 51 arrivals and 47
+ * blocks, above the lowest loaded sample at 45 arrivals and 43 blocks, while
+ * that loaded sample faulted 52 pages more than the loader-off one.
  *
- * Neither counter covers both install states on its own. Each state is excluded
- * by one of the three: before the reinstall the fault count stays below the
- * gate, after it the arrival count stays below the floor. A verdict therefore
- * needs all of them, and none of them decides alone.
+ * The fault count is the gate and the two schedule counters carry the verdict
+ * above it. Every loader-off launch that arrived or blocked above the floors
+ * below faulted fewer than 1755 pages, including the two first-launch-after-boot
+ * samples of an earlier build that arrived 84 and 109 times at 1676 to 1711
+ * pages. Above the gate both schedule counters have to clear their floors,
+ * because clearing either one alone lands inside the other state's spread.
  */
 #define RZD_BIRTH_FAULTS_STRONG 1755u
 #define RZD_BIRTH_FAULTS_ALONE 1900u
-#define RZD_BIRTH_RUNS_FLOOR 52u
-#define RZD_BIRTH_YIELDS_STRONG 48u
+#define RZD_BIRTH_RUNS_FLOOR 44u
+#define RZD_BIRTH_YIELDS_STRONG 40u
 /*
  * The witnesses price three different kinds of work. The fault count carries
  * the loader's bulk: pages it touched to decide the child's scope and to run
@@ -85,27 +86,15 @@ struct rzd_birth {
  * cpu back to the zygote while it learns who the child is, while a cold cache
  * faults pages in a tight loop and keeps it. voluntary_ctxt_switches counts the
  * times this task entered the scheduler on its own, so it prices blocking waits
- * and not preemption: loader off read 29 to 45 across these launches, loader on
- * 40 to 52.
+ * and not preemption: loader off read 29 to 47 across these launches, loader on
+ * 40 to 73.
  *
  * The plain exec the probe forks prices this boot's own cold-cache state, so the
  * birth count divided by it sheds the part of the band that belongs to the boot:
- * loader off read 3614 to 3692 per mille before the reinstall and 3847 to 4002
- * after it, loader on read 3787 to 4187. That ratio separates the two groups
- * inside one install state and stops separating them across two, so it is a
- * witness and never a gate; it decides only where the arrival floor already
- * cleared.
+ * loader off read 3614 to 4056 per mille and loader on 3787 to 4187. That ratio
+ * separates the two groups inside one install state and stops separating them
+ * across two, so it stays in the detail line and never decides.
  */
-/*
- * A launch that misses the strong pair still lands as a hint. The weak floors
- * sit above every loader-off sample of both install states, including the 1704
- * page launch that arrived 50 times and blocked 46 times on a quiet boot: that
- * one clears any floor built from scheduling alone, so the fault count has to
- * clear 1755 before the other two are consulted.
- */
-#define RZD_BIRTH_FAULTS_WEAK 1755u
-#define RZD_BIRTH_RUNS_FLOOR_WEAK 44u
-#define RZD_BIRTH_YIELDS_WEAK 40u
 
 /*
  * The same counters, read from the earliest Java hook instead of from
@@ -610,15 +599,27 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
                 "memory inside this process before the detector started",
                 birth.task_minflt, ratio_x1000, birth.sched_count,
                 birth.yield_count);
-    else if (birth.task_minflt >= RZD_BIRTH_FAULTS_WEAK &&
-             birth.sched_count >= RZD_BIRTH_RUNS_FLOOR_WEAK &&
-             birth.status_err == 0 &&
-             birth.yield_count >= RZD_BIRTH_YIELDS_WEAK)
-        rzd_add(ctx, "timing.birth", RZD_WEAK,
-                "this thread faulted %lu pages, was scheduled in %lu times and "
-                "blocked %lu time(s) before its first line, above what a plain "
-                "zygote hand-over costs here but short of a decisive set",
-                birth.task_minflt, birth.sched_count, birth.yield_count);
+    /*
+     * The two counts trade against each other on this machine: a launch that
+     * faults a cold cache arrives few times, and a launch the system keeps
+     * interrupting faults fewer pages. A loader-off launch therefore lands
+     * inside the loaded band on one count whenever it clears the other, and a
+     * reading this close to the gate cannot be separated from a loaded one.
+     * Saying so costs one line and keeps a quiet verdict from reading as proof.
+     */
+    else if (birth.task_minflt + 64ul >= RZD_BIRTH_FAULTS_STRONG &&
+             birth.sched_count >= RZD_BIRTH_RUNS_FLOOR &&
+             birth.status_err == 0)
+        rzd_add(ctx, "timing.margin", RZD_INFO,
+                "this launch faulted %lu page(s), %lu short of the gate, while "
+                "already arriving %lu times and blocking %lu time(s); the two "
+                "counts move against each other here, so a launch this close to "
+                "the gate reads the same as a loaded one on this machine",
+                birth.task_minflt,
+                RZD_BIRTH_FAULTS_STRONG > birth.task_minflt
+                    ? RZD_BIRTH_FAULTS_STRONG - birth.task_minflt
+                    : 0ul,
+                birth.sched_count, birth.yield_count);
 }
 
 int rzd_birth_selftest(unsigned long long *cpu_ns, unsigned long long *us) {
