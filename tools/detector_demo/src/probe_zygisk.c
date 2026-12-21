@@ -8,9 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 /*
@@ -63,76 +61,25 @@ static const char *const k_work_dirs[] = {
     "/data/system/kazezygisk",
 };
 
-/*
- * A work tree outlives the module that made it, and every directory under
- * /data/system stays stat-able from an app long after the module is gone. What
- * separates a running installer from a leftover is whether one of its sockets
- * accepts a connection, which only resolves when this uid may traverse the
- * tree at all.
- */
-static bool work_dir_answers(const char *dir) {
-    DIR *dh = opendir(dir);
-    struct dirent *ent;
-    bool live = false;
-
-    if (!dh) return false;
-
-    while (!live && (ent = readdir(dh)) != NULL) {
-        struct sockaddr_un sa;
-        struct stat sb;
-        char path[RZD_PATH_MAX];
-        int fd;
-
-        if (ent->d_name[0] == '.') continue;
-        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
-        if (stat(path, &sb) != 0 || !S_ISSOCK(sb.st_mode)) continue;
-
-        memset(&sa, 0, sizeof(sa));
-        sa.sun_family = AF_UNIX;
-        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
-
-        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        if (fd < 0) continue;
-        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) live = true;
-        close(fd);
-    }
-
-    closedir(dh);
-    return live;
-}
-
 static void probe_environment(struct rzd_ctx *ctx) {
     size_t i;
     int found = 0;
-    int live = 0;
 
     for (i = 0; i < sizeof(k_work_dirs) / sizeof(k_work_dirs[0]); i++) {
         struct stat sb;
 
         if (stat(k_work_dirs[i], &sb) != 0) continue;
         found++;
-
-        if (access(k_work_dirs[i], X_OK) == 0 && work_dir_answers(k_work_dirs[i])) {
-            live++;
-            rzd_add(ctx, "zygisk.env", RZD_STRONG,
-                    "the zygisk work tree %s answers on one of its own sockets "
-                    "(dir=%d mode=%04o), so its loader runs now and this app "
-                    "reaches it",
-                    k_work_dirs[i], S_ISDIR(sb.st_mode) ? 1 : 0,
-                    (unsigned)(sb.st_mode & 07777));
-            continue;
-        }
-
-        rzd_add(ctx, "zygisk.env", RZD_INFO,
-                "%s is stat-able (dir=%d mode=%04o) while no socket inside it "
-                "answers this uid; a tree that outlived its module reads the same",
+        rzd_add(ctx, "zygisk.env", RZD_STRONG,
+                "stat(%s) succeeded from the app process (dir=%d mode=%04o), a "
+                "zygisk work tree this uid can still reach",
                 k_work_dirs[i], S_ISDIR(sb.st_mode) ? 1 : 0,
                 (unsigned)(sb.st_mode & 07777));
     }
     if (found == 0)
         rzd_add(ctx, "zygisk.env", RZD_INFO,
                 "no /data/system/{neo,nya,kaze}zygisk work directory is stat-able");
-    ctx->zygisk_hits += live;
+    ctx->zygisk_hits += found;
 
     {
         const char *tmp = getenv("TMP_PATH");

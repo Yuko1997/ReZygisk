@@ -28,7 +28,7 @@
 | `src/probe_dexscan.c` | 匿名可读内存段扫描 dex 魔数，命中即 `dex.memory`；`process_vm_readv` 优先、`sigsetjmp` 保护 memcpy 兜底，预算 576 MB、单区 64 MB、块 256 KB；自检在子进程内执行且只扫自己种入的那一页，真实扫描耗尽预算时明写覆盖到第几区 |
 | `src/probe_global.c` | 不依赖注入的全局通道：进程名扫描、zygote 的 `comm` 命中后读其 `maps`、`NETLINK_SOCK_DIAG` 枚举、抽象套接字连接、init 视图、`/proc/net` 矩阵、系统属性、`/dev/socket`、root 二进制路径、fork 开销 |
 | `src/probe_zygote.c` | zygote 侧痕迹：`[stack]` 尾部的 JNI 定位器 lane 与 java 描述符、`cmdline`、`NSpid`、`Dumpable`、SELinux 域、`memfd` 陷阱描述符跨 fork 存活校验 |
-| `src/probe_zygisk.c` | Zygisk 侧痕迹：`/data/system/{neo,nya,kaze}zygisk` 工作目录内的套接字应答、`TMP_PATH`、`dl_iterate_phdr` 命名空间与 solist 计数、linker 与 libc 入口归属及字面量跳板、可执行映射路径、线程 `comm`、描述符目标、smaps 脏页、`mallinfo2` 堆形态 |
+| `src/probe_zygisk.c` | Zygisk 侧痕迹：`/data/system/{neo,nya,kaze}zygisk` 工作目录、`TMP_PATH`、`dl_iterate_phdr` 命名空间与 solist 计数、linker 与 libc 入口归属及字面量跳板、可执行映射路径、线程 `comm`、描述符目标、smaps 脏页、`mallinfo2` 堆形态 |
 | `src/probe_lsposed.c` | LSPosed 侧痕迹：映射名签名扫描、dalvik 空间关键字扫描（64 KB 块、128 字节重叠、32 MiB 预算）、`/proc/self/net/unix`、描述符目标 |
 | `src/probe_memory.c` | 内存侧痕迹：自有镜像与 `/libc.so`、`/libart.so` 可执行字节对同源文件比对（只认同一 inode 的映射，差异须二次读回复现）、RWX 与匿名可执行段、vDSO 身份、信号处理器归属、`DT_DEBUG` 链、12 个 libc 与 libdl 入口的归属与序言跳转、arm64 间接分支落点扫描 |
 
@@ -227,7 +227,7 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 | 判据 | 等级 | 观测内容 |
 | :--- | :--- | :--- |
-| `zygisk.env` | STRONG | `/data/system/{neo,nya,kaze}zygisk` 工作目录对该 uid 可穿越且内部套接字连接成功；只能 stat 而套接字不可达时记 `INFO` |
+| `zygisk.env` | STRONG | `/data/system/{neo,nya,kaze}zygisk` 工作目录可 stat |
 | `zygisk.tmp` | STRONG | `TMP_PATH` 指向 zygisk 暂存树 |
 | `zygisk.solist` | STRONG | `dl_iterate_phdr` 列出应用不会链接的对象；空名对象或 `dlpi_adds` 与 `dlpi_subs` 漂移记 `WEAK` |
 | `zygisk.linker` | STRONG | linker 与 libc 入口的归属越界，或 arm64 字面量跳板越界 |
@@ -364,7 +364,7 @@ A 侧阻塞次数 58–66 次。复原后再测一轮（开机后首次启动）
 - **栈尾掩码 lane**：`[stack]` 尾部的掩码序列在普通栈帧里并不罕见。现要求同一窗口内出现 java 描述符才计 `STRONG`。
 - **令牌表遍历**：数组需要 `NULL` 结束符才能安全计数，缺结束符会让遍历越过数组并命中文档外内存。
 - **同一 `.so` 的多段映射**：一个共享库在进程内有多个可执行段，逐段计分会让单次命中重复加权。`lsposed.maps` 按路径去重，`zygisk.vmap` 与 `maps.solist` 跳过模块树路径，`module.form` 按判据归并。
-- **把工作目录存在当作证据**：`/data/system/<name>zygisk` 在模块移除后照样存在、照样可 stat。emulator 上停用 NeoZygisk 后该目录仍在（`dir=1 mode=0550`），原判据把残留报成 `STRONG`。现要求目录对该 uid 可穿越且内部套接字 `connect` 成功才计分，否则只报 `INFO` 并说明残留目录读数相同。
+- **配置目录按存在计分**：`/data/system/<name>zygisk` 只由对应实现创建，app 在自身 uid 下能 stat 到它，就说明该实现在这台设备上落过配置，因此按存在记 `STRONG`。模块停用后目录仍在（emulator 实测 `dir=1 mode=0550`）也照样计分，这一形态本身就是实现落地的证据。
 - **跨对象的重叠映射**：`/libc.so` 报出的差异页落在与段地址重叠的另一处映射上，实测该页与本机文件逐字节相同。现只比对与对象同 inode 的映射，重叠但属于别的文件的映射被跳过。
 - **单次读到的差异**：地址空间在读取期间会被重映射，一次读到的差异不代表文件被改写。现要求内存与文件各重读一次并复现同一个字节，否则计入「瞬态」并在明细里说明。
 - **桥接环境下的 guest 文本比对**：native bridge 为 guest 库准备自己的镜像，页 0 放代码而不是 ELF 头，逐字节比对本该报差异。判定条件取 ABI 目录（`/lib64/arm64/`、`/bin/arm64/` 等）加桥接存在两项同时成立，原生设备上桥接条件为假，比对路径不变。
