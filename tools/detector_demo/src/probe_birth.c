@@ -14,7 +14,8 @@
 
 /*
  * fork() zeroes the accounting a task owns: sum_exec_runtime in
- * /proc/self/schedstat and both halves of getrusage start at zero in the child.
+ * /proc/self/schedstat, both halves of getrusage and the counters in
+ * /proc/self/status all restart at the values the child inherits at fork.
  * Every cycle the child runs before its own first line therefore sits inside
  * these counters, including work another process inserted into the child right
  * after the fork. A loader that decides per child whether to keep its payload
@@ -31,6 +32,16 @@ struct rzd_birth {
     unsigned long proc_majflt;
     unsigned long task_minflt;
     unsigned long task_majflt;
+    unsigned long long proc_cpu_ns;
+    unsigned long long thr_cpu_ns;
+    unsigned long yield_count;
+    unsigned long preempt_count;
+    unsigned long hwm_kib;
+    unsigned long rss_kib;
+    unsigned long pte_kib;
+    unsigned long age_ms;
+    int status_err;
+    int age_err;
     bool sched_ok;
     bool valid;
 };
@@ -46,8 +57,20 @@ struct rzd_birth {
  */
 #define RZD_BIRTH_RUNS_STRONG 56u
 #define RZD_BIRTH_FAULTS_STRONG 1770u
-#define RZD_BIRTH_RUNS_WEAK 54u
-#define RZD_BIRTH_FAULTS_WEAK 1765u
+#define RZD_BIRTH_RUNS_WEAK 50u
+#define RZD_BIRTH_FAULTS_WEAK 1760u
+/*
+ * voluntary_ctxt_switches counts the times this task went into the scheduler
+ * on its own, so it measures blocking waits and not preemption. Across two
+ * boot generations with the loader on it read 55, 58, 60, 63 and 82, and with
+ * the loader off it read 34, 36 and 41. The first launch after a boot is the
+ * one that separates the two counters: on that launch the loader-off process
+ * was scheduled in 109 times because the boot was still busy, but it blocked
+ * itself only 41 times and the fault count stayed at 1708. A verdict therefore
+ * needs the fault count as a gate and only one of the other two as a witness.
+ */
+#define RZD_BIRTH_YIELDS_STRONG 48u
+#define RZD_BIRTH_YIELDS_WEAK 45u
 
 static struct rzd_birth birth;
 
@@ -76,9 +99,9 @@ static bool read_schedstat(pid_t tid, unsigned long long *cpu,
 }
 
 /*
- * Field 10 and 12 of a task stat are that task's own minor and major faults. The
- * process wide rusage counters also collect every other thread, so the per-task
- * pair is what pairs with a per-task runtime.
+ * Field 10 and 12 of a task stat are that task's own minor and major faults.
+ * The process wide rusage counters also collect every other thread, so the
+ * per-task pair is what pairs with a per-task runtime.
  */
 static void read_task_faults(pid_t tid, unsigned long *minflt,
                              unsigned long *majflt) {
@@ -116,12 +139,129 @@ static unsigned long long cpu_us(const struct rusage *ru) {
            (unsigned long long)ru->ru_stime.tv_usec;
 }
 
+static unsigned long long clock_ns(clockid_t id) {
+    struct timespec ts;
+
+    if (clock_gettime(id, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000000ull +
+           (unsigned long long)ts.tv_nsec;
+}
+
+/*
+ * voluntary_ctxt_switches counts the calls this task made into the scheduler
+ * itself, nonvoluntary_ctxt_switches counts the times the scheduler took the cpu
+ * away, and VmHWM is the peak resident set reached since fork. All three are
+ * zeroed at fork and none of them fall back: a payload that blocked on a reply,
+ * or touched pages and then unmapped them, stays counted in them afterwards.
+ */
+static int read_status(unsigned long *yield, unsigned long *preempt,
+                       unsigned long *hwm, unsigned long *rss,
+                       unsigned long *pte) {
+    char buf[4096];
+    size_t len = 0;
+    const char *p;
+    const char *end;
+    int seen = 0;
+    int rc;
+
+    *yield = 0;
+    *preempt = 0;
+    *hwm = 0;
+    *rss = 0;
+    *pte = 0;
+    rc = rzd_slurp("/proc/self/status", buf, sizeof(buf) - 1, &len);
+    if (rc < 0) return rc;
+    buf[len] = '\0';
+    p = buf;
+    end = buf + len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t span = nl ? (size_t)(nl - p) : (size_t)(end - p);
+
+        if (span > 0 && span < 96) {
+            char line[96];
+            unsigned long val;
+
+            memcpy(line, p, span);
+            line[span] = '\0';
+            if (!strncmp(line, "voluntary_ctxt_switches:", 24) &&
+                sscanf(line + 24, "%lu", &val) == 1) {
+                *yield = val;
+                seen++;
+            } else if (!strncmp(line, "nonvoluntary_ctxt_switches:", 27) &&
+                       sscanf(line + 27, "%lu", &val) == 1) {
+                *preempt = val;
+                seen++;
+            } else if (!strncmp(line, "VmHWM:", 6) &&
+                       sscanf(line + 6, "%lu", &val) == 1) {
+                *hwm = val;
+                seen++;
+            } else if (!strncmp(line, "VmRSS:", 6) &&
+                       sscanf(line + 6, "%lu", &val) == 1) {
+                *rss = val;
+                seen++;
+            } else if (!strncmp(line, "VmPTE:", 6) &&
+                       sscanf(line + 6, "%lu", &val) == 1) {
+                *pte = val;
+                seen++;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return seen >= 5 ? 0 : -EINVAL;
+}
+
+/*
+ * Field 22 of a task stat counts clock ticks since boot, so comparing it with
+ * CLOCK_BOOTTIME yields how long the process has existed. The birth verdict
+ * attributes work to whoever ran inside this process before its first line, and
+ * a process that simply lived longer would reach a higher reading the same way.
+ * Both sides of the comparison have to show the same age for the verdict to hold.
+ */
+static int read_age_ms(unsigned long *out_ms) {
+    char buf[1024];
+    size_t len = 0;
+    char *p;
+    int idx;
+    int rc;
+    unsigned long long start_ticks = 0;
+    unsigned long long boot_ms;
+    unsigned long long age;
+
+    *out_ms = 0;
+    rc = rzd_slurp("/proc/self/stat", buf, sizeof(buf) - 1, &len);
+    if (rc < 0) return rc;
+    buf[len] = '\0';
+    p = strrchr(buf, ')');
+    if (!p) return -EINVAL;
+    p++;
+    for (idx = 3; *p && idx <= 22; idx++) {
+        while (*p == ' ') p++;
+        if (idx == 22) {
+            if (sscanf(p, "%llu", &start_ticks) != 1) return -EINVAL;
+            break;
+        }
+        while (*p && *p != ' ') p++;
+    }
+    if (start_ticks == 0) return -ENODATA;
+
+    boot_ms = clock_ns(CLOCK_BOOTTIME) / 1000000ull;
+    if (boot_ms == 0) return -EIO;
+
+    age = boot_ms > start_ticks * 10ull ? boot_ms - start_ticks * 10ull : 0;
+    *out_ms = (unsigned long)age;
+    return 0;
+}
+
 void rzd_birth_capture(void) {
     struct rusage ru;
 
     memset(&birth, 0, sizeof(birth));
     memset(&ru, 0, sizeof(ru));
 
+    birth.proc_cpu_ns = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+    birth.thr_cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID);
     birth.sched_ok = read_schedstat((pid_t)syscall(SYS_gettid),
                                     &birth.cpu_ns, &birth.delay_ns,
                                     &birth.sched_count);
@@ -136,6 +276,10 @@ void rzd_birth_capture(void) {
     }
     read_task_faults((pid_t)syscall(SYS_gettid), &birth.task_minflt,
                      &birth.task_majflt);
+    birth.status_err = read_status(&birth.yield_count, &birth.preempt_count,
+                                   &birth.hwm_kib, &birth.rss_kib,
+                                   &birth.pte_kib);
+    birth.age_err = read_age_ms(&birth.age_ms);
     birth.valid = birth.valid || birth.sched_ok;
 }
 
@@ -177,6 +321,8 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
     unsigned long control_faults = 0;
     unsigned long long task_per_fault;
     int rc;
+    bool gate;
+    bool witness;
 
     if (!birth.valid) {
         rzd_blocked(ctx, "timing.birth", "/proc/self/schedstat", -ENOENT);
@@ -196,31 +342,50 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
             birth.utime_us, birth.stime_us, birth.proc_minflt, birth.proc_majflt,
             control_ns, control_faults, rc);
 
+    rzd_add(ctx, "timing.birthcpu", RZD_INFO,
+            "this process held %llu ns of cpu on the thread that runs this code "
+            "and %lld ns on its other threads, yielded %lu time(s) and lost the "
+            "cpu %lu time(s) before the first line; peak rss %lu KiB against "
+            "%lu KiB now over %lu KiB of page tables; age %lu ms (status %d, "
+            "age %d)",
+            birth.thr_cpu_ns,
+            (long long)birth.proc_cpu_ns - (long long)birth.thr_cpu_ns,
+            birth.yield_count, birth.preempt_count, birth.hwm_kib,
+            birth.rss_kib, birth.pte_kib, birth.age_ms, birth.status_err,
+            birth.age_err);
+
     /*
-     * A thread that the zygote forks and hands straight to the app is woken a
-     * few dozen times while the framework brings it up, and that count holds
-     * steady across reboots even though the fault count of the same thread moves
-     * by hundreds. Loader code that decides per child whether to keep itself has
-     * to learn the child's identity and scope while the child is running, and
-     * every one of those lookups blocks the thread it runs on. The extra arrivals
-     * outlive the decision that caused them.
+     * Loader code that decides per child whether to keep itself has to learn
+     * the child's identity and scope while the child is running, so it blocks
+     * the thread it runs on and touches pages the app has not reached yet. The
+     * fault count is the gate because it is the one figure that stayed inside
+     * a fifteen page band across two boot generations with the loader off, and
+     * earlier arrivals or blocking waits are only asked to confirm that the
+     * extra faults came from work that was not the app. Either witness will do:
+     * a busy boot inflates the arrival count without inflating the yield count,
+     * and a quiet boot can do the reverse.
      */
-    if (birth.sched_count >= RZD_BIRTH_RUNS_STRONG &&
-        birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG)
+    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG;
+    witness = birth.sched_count >= RZD_BIRTH_RUNS_STRONG ||
+              (birth.status_err == 0 &&
+               birth.yield_count >= RZD_BIRTH_YIELDS_STRONG);
+    if (gate && witness)
         rzd_add(ctx, "timing.birth", RZD_STRONG,
-                "the thread running this code was scheduled in %lu times and "
-                "faulted %lu pages before its first line, and a thread handed "
-                "over by the zygote reaches the app well below both figures, so "
-                "code that is not part of the app blocked and touched memory "
+                "this thread faulted %lu pages, was scheduled in %lu times and "
+                "blocked %lu time(s) before its first line, and a thread the "
+                "zygote hands straight to an app stays below all three here, so "
+                "code that does not belong to the app waited and touched memory "
                 "inside this process before the detector started",
-                birth.sched_count, birth.task_minflt);
-    else if (birth.sched_count >= RZD_BIRTH_RUNS_WEAK &&
-             birth.task_minflt >= RZD_BIRTH_FAULTS_WEAK)
+                birth.task_minflt, birth.sched_count, birth.yield_count);
+    else if (birth.task_minflt >= RZD_BIRTH_FAULTS_WEAK &&
+             birth.sched_count >= RZD_BIRTH_RUNS_WEAK &&
+             (birth.status_err != 0 ||
+              birth.yield_count >= RZD_BIRTH_YIELDS_WEAK))
         rzd_add(ctx, "timing.birth", RZD_WEAK,
-                "the thread running this code was scheduled in %lu times and "
-                "faulted %lu pages before its first line, above what a plain "
-                "zygote hand-over costs here but short of a decisive pair",
-                birth.sched_count, birth.task_minflt);
+                "this thread faulted %lu pages, was scheduled in %lu times and "
+                "blocked %lu time(s) before its first line, above what a plain "
+                "zygote hand-over costs here but short of a decisive set",
+                birth.task_minflt, birth.sched_count, birth.yield_count);
 }
 
 int rzd_birth_selftest(unsigned long long *cpu_ns, unsigned long long *us) {

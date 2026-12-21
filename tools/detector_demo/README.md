@@ -24,7 +24,7 @@
 | `src/probe_mount.c` | `mountinfo` 与 `mounts` 条目交叉校验、全量 statfs 类型校验、peer group 分布、fd 的 `mnt_id` 归因、root 管理器目录挂载与 KSU/APatch source 字符串 |
 | `src/probe_handshake.c` | `prctl` 控制握手、控制套接字连接、`/data/adb` 路径探测、`getpriority` UID 可见性 |
 | `src/probe_timing.c` | `mountinfo` 与 `mounts` 按字节归一化的读取耗时对比 |
-| `src/probe_birth.c` | 出生时钟：在本库载入的那一刻读出生线程的 `schedstat`（在 cpu 时间、可运行等待时间、被调度进来的次数）、按线程计的缺页数与进程级上下文切换次数，以一条 `fork` 加 `execv` 的全新控制进程作同机对照；判据为 `timing.birth`，自检为 `selftest.birth` |
+| `src/probe_birth.c` | 出生时钟：在本库载入的那一刻读出生线程的 `schedstat`、按线程计的缺页数、进程级自愿与非自愿切换次数、`VmHWM`/`VmRSS`/`VmPTE` 与进程年龄，以一条 `fork` 加 `execv` 的全新控制进程作同机对照；判据为 `timing.birth`，明细为 `timing.birthcpu`，自检为 `selftest.birth` |
 | `src/probe_dexscan.c` | 匿名可读内存段扫描 dex 魔数，命中即 `dex.memory`；`process_vm_readv` 优先、`sigsetjmp` 保护 memcpy 兜底，预算 576 MB、单区 64 MB、块 256 KB，自检在子进程内执行 |
 | `src/probe_global.c` | 不依赖注入的全局通道：进程名扫描、zygote 的 `comm` 命中后读其 `maps`、`NETLINK_SOCK_DIAG` 枚举、抽象套接字连接、init 视图、`/proc/net` 矩阵、系统属性、`/dev/socket`、root 二进制路径、fork 开销 |
 | `src/probe_zygote.c` | zygote 侧痕迹：`[stack]` 尾部的 JNI 定位器 lane 与 java 描述符、`cmdline`、`NSpid`、`Dumpable`、SELinux 域、`memfd` 陷阱描述符跨 fork 存活校验 |
@@ -312,28 +312,31 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 | 项 | 内容 |
 | :--- | :--- |
-| 判据 | `timing.birth`：出生线程的本线程次缺页数、被调度进来的次数、进程级自愿上下文切换次数。任一路越过 1770 页、56 次、52 次即 `STRONG`，越过 1755 页、54 次、48 次为 `WEAK`，其余 `INFO` 并给出全部读数 |
+| 判据 | `timing.birth`：出生线程的本线程次缺页数作门，被调度进来的次数与进程级自愿上下文切换次数作旁证。缺页越过 1770 页且旁证任一路越过 56 次或 48 次即 `STRONG`；缺页越过 1760 页、唤醒越过 50 次、阻塞越过 45 次记 `WEAK`；其余 `INFO` 并给出全部读数 |
 | 采样点 | `JNI_OnLoad` 的第一条语句，早于任何探针与任何自检 |
 | 采样路径 | `/proc/self/task/<gettid>/schedstat` 与 `/proc/self/task/<gettid>/stat`。`/proc/self` 指向线程组长，探测线程不是组长时读到的是别人的账 |
 | 控制进程 | `fork` 后立刻 `execv` 到 `/system/bin/sh -c "exit 0"`，用 `wait4` 取 `rusage`。`exec` 重建地址空间，这条路径不经过 zygote，给出的是本机此刻一条干净启动的价格 |
 | 自检 | `selftest.birth` 按墙钟空转 30 ms，要求任务时钟与进程时钟同时前进；读不出增量记 `STRONG`，避免把「读不到」读成「没发生」 |
+| 辅助读数 | 同一时刻读 `CLOCK_PROCESS_CPUTIME_ID` 与 `CLOCK_THREAD_CPUTIME_ID`、`/proc/self/status` 的 `voluntary_ctxt_switches`、`VmHWM`、`VmRSS`、`VmPTE`，并用 `/proc/self/stat` 的 `starttime` 对 `CLOCK_BOOTTIME` 得出进程年龄。这几项只进 `timing.birthcpu` 明细，不计分 |
 
 空转必须跨过多个 tick：调度器在调度点上才把当前片折进计数，短于一个 tick 的空转读出来是零增量。`selftest.birth` 起初正是因此误报，短循环改成 30 ms 墙钟后通过。
 
-三路取或的原因来自实测：判据起初要求唤醒次数与缺页数同时越过空带，一轮开启态样本里唤醒次数掉到 51（关闭态的最大值也是 51）而缺页 1788 页仍在带内，整轮因此漏检。三路计数互相独立，单路抖动不再决定结论。
+门的选取来自实测：缺页数是唯一跨两个开机世代都守在带内的读数，五个干净样本落在 1676–1711 页；唤醒次数在开机后首次启动时会被系统负载推到 84–109 次，与注入态的 53–72 次完全重叠。若让唤醒次数单独决定，首启那几轮直接误报；若让缺页单独决定，一轮开启态样本掉到 1797 页时余量只剩 27 页。缺页守门、任一旁证确认，两种抖动都进不了判据。
 
-**对照实验**：同一台设备，`znctl disable-zygisk` 切换后重启，每次开机连续 `am force-stop` 加 `am start` 采样。A 为 loader 在 zygote 内（`inject_state:1`），B 为 `zygote64` 的 `maps` 内载荷波段为空。
+**对照实验**：同一台设备，`znctl disable-zygisk true` 与 `false` 各切换后重启，每次开机连续 `am force-stop` 加 `am start` 采样。A 为 loader 在 zygote 内（`inject_state:1`、`zygote_states:2`），B 为关闭态（`inject_state:5`、`zygote_states:0`）。共两个开机世代，A 侧 7 轮、B 侧 5 轮，两边各含一轮开机后首次冷启动。
 
-| 状态 | 本线程缺页 | 被调度进来的次数 | 自愿切换 |
-| :--- | :--- | :--- | :--- |
-| A | 1782–2105 | 51–82 | 55–77 |
-| B | 1687–1748 | 32–51 | 30–45 |
+| 状态 | 本线程缺页 | 被调度进来的次数 | 阻塞次数 | 判定 |
+| :--- | :--- | :--- | :--- | :--- |
+| A（7 轮） | 1797–2083 | 53–111 | 52–82 | 7/7 `STRONG`，`self_score=40` |
+| B（5 轮） | 1676–1711 | 35–109 | 33–41 | 5/5 `CLEAN`，`self_score=0` |
 
-缺页数随开机世代漂移 250 余页，B 侧自身也漂 60 页，因此固定页阈值必须靠另两路兜底；唤醒次数与切换次数跨世代稳定。最终二进制复核为 A 侧命中 `timing.birth` 并给出 `self_score=40`、`SUSPICIOUS`，B 侧 `CLEAN`、`self_score=0`，含开机后首次冷启动。
+两组缺页区间不重叠，间隔 86 页；阻塞次数间隔 11 次。被调度次数两组重叠，只做旁证。首启那两轮最能说明分离点：A 侧首启 111 次唤醒 / 1839 页 / 82 次阻塞，B 侧首启 84 次唤醒 / 1676 页 / 39 次阻塞，唤醒次数只差 27 次而缺页与阻塞各自差出一个量级。
 
-代价量级：loader 在每个作用域外的子进程里多约 90 页缺页与 20 余次阻塞唤醒，接触面约 350 KiB；同一线程的 cpu 时间只差 1 ms 以内，落在频率噪声里，所以 cpu 时间不能当判据。
+代价量级：loader 在每个作用域外的子进程里多约 100 到 300 页缺页与 10 到 40 次阻塞唤醒；缺页数随开机世代整体漂移约 250 页，因此页阈值按世代下沿取。同一线程的 cpu 时间、其它线程的 cpu 时间、进程年龄在两组之间完全重叠，均不计分。
 
-上限：这三项统计的是「本进程在载入本库之前做过多少事」，分不清 loader 与平台自身的启动逻辑，因此判 `STRONG` 而不判 `DECISIVE`；页阈值跨机型不可移植，换机型需要重测空带。
+测量过但不作判据的读数：`/proc/self/io` 的 `rchar` 与 `syscr` 在 `untrusted_app` 域下被 SELinux 拒绝（`EACCES`），`/proc/uptime` 同样被拒，年龄改用 `CLOCK_BOOTTIME` 后才可用；`VmPTE` 在 A 侧 1036–1048 KiB、B 侧 1020–1068 KiB，两组重叠且单侧波动达 48 KiB；`VmHWM` 只比当前 `VmRSS` 高 24 KiB，说明载荷的匿名页在 `munmap` 之后没有留下峰值。
+
+上限：这些读数统计的是「本进程在载入本库之前做过多少事」，分不清 loader 与平台自身的启动逻辑，因此判 `STRONG` 而不判 `DECISIVE`；页阈值跨机型不可移植，换机型需要重测空带。
 
 
 以下路径看起来可用，实现或测量后改成了其它形式：
@@ -341,7 +344,8 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 - **全量 fd 的 `mnt_id` 统计**：由 zygote 在进入应用命名空间之前打开的描述符，其 `mnt_id` 属于父命名空间，全量统计会把常规形态读成缺失。现只校验本进程新开的路径描述符。
 - **`mountinfo` 与 `mounts` 的耗时比值**：`mountinfo` 每条记录的解码量本来就高于 `mounts`，比值缺少跨机型可比基线。现只输出测量值，不计分。
 - **另起子进程当计时参照**：从本进程 `fork` 出的子进程继承同一套映射与 hook，用它给本进程的系统调用计时，两者差不出东西。改为读内核在 fork 时就已清零的计数，即 `timing.birth`。
-- **单路阈值**：出生时钟的三路计数各自都会随开机世代漂移，任一路单独设阈值都会既漏检又误报。现三路取或，阈值落在实测空带里。
+- **单路阈值与三路取或**：出生时钟的读数各自都会随开机世代漂移，任一路单独设阈值都会既漏检又误报；三路取或又会被开机后首次启动推高的唤醒次数带偏，那一轮干净样本的唤醒次数是 84 与 109，比注入态的多数轮次还高。现以缺页数守门、唤醒次数与阻塞次数任一路确认，阈值落在实测空带里。
+- **`/proc/self/io` 与 `VmPTE`**：前者在 `untrusted_app` 域下被 SELinux 拒绝，`/proc/uptime` 同样被拒；后者两组重叠且单侧波动达 48 KiB。现只把可读的部分留在 `timing.birthcpu` 明细里，不参与判定。
 - **loader 实例计数**：多个 `PathClassLoader` 实例属常规形态。现按 loader 类型判定，`PathClassLoader`、`DelegateLastClassLoader`、`BootClassLoader` 视为基线。
 - **dex 扫描自检**：自检种入的页会被同进程的扫描命中，报出并不存在的镜像。现把自检放进子进程。
 - **堆内类名统计**：数组类名与 `Proxy` 生成名会被判为不可解析。现剥离数组后缀、排除代理名。

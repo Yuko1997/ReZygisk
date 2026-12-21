@@ -13,7 +13,10 @@
 - 新增 `zygisk.image`：对无路径、可读、不小于 4 KiB 的映射扫描前 64 KiB，命中 `zn_alloc_lob`、`zn_alloc_small_objects`、`zygisk_entry`、`libzygisk.so`、`libzn_loader.so`、`ZNAllocator` 之一即记 `DECISIVE`，并计入 `zygisk_hits`。该判据不依赖模块名与映射名，实测在 zygote64 命中 2 个窗口（`2bfb4b9000 rw-p`、`2bfb4c0000 r-xp`）。
 - 新增 `module.residue`：无路径且不可执行的映射若以 ELF 头起始，记 `STRONG`，用于只清理文本段的实现。
 - 新增 `selftest.anon` 与 `selftest.zygiskimage`：前者种入一块含 ELF 魔数的匿名可执行映射，要求 `module.anon` 能识别并在释放后归零；后者种入含 `zn_alloc_lob` 的动态串表，要求 `zygisk.image` 能读到并在释放后归零。
-- 新增 `timing.birth`：在 `JNI_OnLoad` 第一条语句读出生线程的 `/proc/self/task/<gettid>/schedstat`、按线程计的缺页数与进程级上下文切换次数，以 `fork` 加 `execv` 到 `/system/bin/sh -c "exit 0"` 的全新控制进程作同机对照。任一路越过 1770 页、56 次唤醒、52 次自愿切换记 `STRONG`，越过 1755 页、54 次、48 次记 `WEAK`。`fork` 把这些计数清零，因此 loader 在子进程里做的判断留在计数里，清理动作抹不掉。
+- 新增 `timing.birth`：在 `JNI_OnLoad` 第一条语句读出生线程的 `/proc/self/task/<gettid>/schedstat`、按线程计的缺页数与进程级上下文切换次数，以 `fork` 加 `execv` 到 `/system/bin/sh -c "exit 0"` 的全新控制进程作同机对照。判据为缺页数守门、被调度进来的次数与自愿切换次数任一路确认：缺页越过 1770 页且旁证越过 56 次或 48 次记 `STRONG`，缺页越过 1760 页、唤醒越过 50 次、阻塞越过 45 次记 `WEAK`。`fork` 把这些计数清零，因此 loader 在子进程里做的判断留在计数里，清理动作抹不掉。
+- `timing.birth` 的判据由「三路取或」改为「缺页守门加单路确认」。两个开机世代共 12 轮实测里，干净侧开机后首次启动的唤醒次数达到 84 与 109，高于注入态多数轮次，三路取或会把这两轮判成注入；缺页数在干净侧五个样本落在 1676–1711 页、注入侧 1797–2083 页，是唯一跨世代不重叠的门。
+- 新增 `timing.birthcpu`：同一时刻读 `CLOCK_PROCESS_CPUTIME_ID` 与 `CLOCK_THREAD_CPUTIME_ID`、`/proc/self/status` 的 `voluntary_ctxt_switches`、`VmHWM`、`VmRSS`、`VmPTE`，并用 `/proc/self/stat` 的 `starttime` 对 `CLOCK_BOOTTIME` 算出进程年龄。这些读数只作明细：本线程与其他线程的 cpu 时间、进程年龄在两组之间完全重叠，`VmPTE` 在两组之间重叠且单侧波动达 48 KiB，`VmHWM` 只比当前 `VmRSS` 高 24 KiB。
+- 出生采样不再读 `/proc/self/io`：`rchar`、`syscr` 与 `/proc/uptime` 在 `untrusted_app` 域下均被 SELinux 拒绝（`EACCES`），年龄改用 `CLOCK_BOOTTIME` 后可用。
 - 新增 `selftest.birth`：按墙钟空转 30 ms，要求任务时钟与进程时钟同时前进；读不出增量记 `STRONG`。空转必须跨过多个调度 tick，短于一个 tick 的循环读出来是零增量。
 - 新增 `findings_dropped=` 行：报告条目超出上限时，此前会被静默丢弃，`timing.birth` 的 `STRONG` 曾因此未进入评分。现在超出条数计入该行。
 
@@ -83,14 +86,14 @@
 
 `znctl disable-zygisk` 切换后重启，每次开机连续 `force-stop` 加 `start` 采样。A 为 loader 在 zygote 内，B 为 `zygote64` 的 `maps` 内载荷波段为空。
 
-| 状态 | 本线程缺页 | 被调度进来的次数 | 自愿切换 |
-| :--- | :--- | :--- | :--- |
-| A | 1782–2105 | 51–82 | 55–77 |
-| B | 1687–1748 | 32–51 | 30–45 |
+| 状态 | 本线程缺页 | 被调度进来的次数 | 阻塞次数 | 判定 |
+| :--- | :--- | :--- | :--- | :--- |
+| A（7 轮） | 1797–2083 | 53–111 | 52–82 | 7/7 `STRONG`，`self_score=40` |
+| B（5 轮） | 1676–1711 | 35–109 | 33–41 | 5/5 `CLEAN`，`self_score=0` |
 
-缺页数随开机世代漂移 250 余页，B 侧自身也漂 60 页；唤醒次数与切换次数跨世代稳定。起初判据要求唤醒次数与缺页数同时越过空带，一轮开启态样本里唤醒次数掉到 51（关闭态最大值同为 51）而缺页 1788 页仍在带内，整轮漏检；改为三路取或，单路抖动不再决定结论。最终二进制复核：A 侧命中 `timing.birth` 并给出 `self_score=40`、`SUSPICIOUS`，B 侧 `CLEAN`、`self_score=0`。
+两世代共 12 轮，两边各含一轮开机后首次冷启动。干净侧首启那轮唤醒次数到 84 与 109，高于注入态多数轮次，因此「三路取或」会把它们判成注入；改为缺页数守门、唤醒或阻塞任一路确认后，两轮都保持 `CLEAN`。缺页数在干净侧五个样本里落在 1676–1711 页，注入侧 1797–2083 页，间隔 86 页，是唯一跨世代不重叠的量。
 
-代价量级为每个作用域外子进程多约 90 页缺页与 20 余次阻塞唤醒，约 350 KiB 接触面；cpu 时间差在 1 ms 以内，不可用。判据统计的是「载入本库之前这个进程做过多少事」，分不清 loader 与平台启动逻辑，因此封顶 `STRONG`。
+代价量级为每个作用域外子进程多约 100 到 300 页缺页与 10 到 40 次阻塞唤醒；同一线程的 cpu 时间、其他线程的 cpu 时间与进程年龄在两组之间完全重叠，均不可用。`VmPTE` 在两组之间重叠且单侧波动达 48 KiB，`/proc/self/io` 与 `/proc/uptime` 在 `untrusted_app` 域下被 SELinux 拒绝。判据统计的是「载入本库之前这个进程做过多少事」，分不清 loader 与平台启动逻辑，因此封顶 `STRONG`。
 
 #### 移除的通道
 
