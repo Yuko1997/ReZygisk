@@ -112,6 +112,7 @@ bool rzd_module_tree_path(const char *path);
 bool rzd_restricted_path(const char *path);
 bool rzd_loader_keyword(const char *path);
 bool rzd_framework_keyword(const char *text);
+bool rzd_native_bridge(void);
 uint64_t rzd_now_us(void);
 
 int rzd_read_mountinfo(pid_t pid, struct rzd_mount **out, size_t *out_n);

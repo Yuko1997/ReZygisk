@@ -15,7 +15,7 @@
 | `src/dev/rz/detector/MainActivity.java` | 代码构建界面（状态大标题、阶段提示、关键判据、重新检测按钮），分两段触发检测，分别落盘 `report-quick.txt` 与 `report.txt` |
 | `src/main.c` | `JNI_OnLoad` 动态注册入口、自检、评分、报告输出（logcat tag `RZDET`，并按调用方给定的路径落盘） |
 | `src/probes.h` | 共享上下文结构、发现条目与等级、探针声明；`module_hits` 与四个家族计数定义在此 |
-| `src/util.c` | `/proc` 按行解析、mountinfo 解析、maps 快照、模块树判定谓词、计时原语 |
+| `src/util.c` | `/proc` 按行解析、mountinfo 解析、maps 快照、模块树判定谓词、计时原语、native bridge 识别（`rzd_native_bridge`，按映射表里的桥接名判定本进程是否由桥接执行 guest 指令） |
 | `src/probe_kernel.c` | `/proc/modules`、`/proc/kallsyms`、`/sys/module`、tainted、vmallocinfo、内核环形缓冲 |
 | `src/probe_unix.c` | `/proc/net/unix` 中暴露 root 管理器目录的套接字 |
 | `src/probe_self.c` | `TracerPid`、seccomp、environ、线程名、auxv、SELinux 域、自身 FD |
@@ -24,13 +24,13 @@
 | `src/probe_mount.c` | `mountinfo` 与 `mounts` 条目交叉校验、全量 statfs 类型校验、peer group 分布、fd 的 `mnt_id` 归因、root 管理器目录挂载与 KSU/APatch source 字符串 |
 | `src/probe_handshake.c` | `prctl` 控制握手、控制套接字连接、`/data/adb` 路径探测、`getpriority` UID 可见性 |
 | `src/probe_timing.c` | `mountinfo` 与 `mounts` 按字节归一化的读取耗时对比 |
-| `src/probe_birth.c` | 出生时钟：在本库载入的那一刻读出生线程的 `schedstat`、按线程计的缺页数、进程级自愿与非自愿切换次数、`VmHWM`/`VmRSS`/`VmPTE` 与进程年龄，以一条 `fork` 加 `execv` 的全新控制进程作同机对照；判据为 `timing.birth`，明细为 `timing.birthcpu`，自检为 `selftest.birth` |
-| `src/probe_dexscan.c` | 匿名可读内存段扫描 dex 魔数，命中即 `dex.memory`；`process_vm_readv` 优先、`sigsetjmp` 保护 memcpy 兜底，预算 576 MB、单区 64 MB、块 256 KB，自检在子进程内执行 |
+| `src/probe_birth.c` | 出生时钟：在本库载入的那一刻读出生线程的 `schedstat`、按线程计的缺页数、进程级自愿与非自愿切换次数、`VmHWM`/`VmRSS`/`VmPTE` 与进程年龄，以一条 `fork` 加 `execv` 的全新控制进程作同机对照；判据为 `timing.birth`，明细为 `timing.birthcpu`，自检为 `selftest.birth`；进程由 native bridge 执行时只报读数、不出判定 |
+| `src/probe_dexscan.c` | 匿名可读内存段扫描 dex 魔数，命中即 `dex.memory`；`process_vm_readv` 优先、`sigsetjmp` 保护 memcpy 兜底，预算 576 MB、单区 64 MB、块 256 KB；自检在子进程内执行且只扫自己种入的那一页，真实扫描耗尽预算时明写覆盖到第几区 |
 | `src/probe_global.c` | 不依赖注入的全局通道：进程名扫描、zygote 的 `comm` 命中后读其 `maps`、`NETLINK_SOCK_DIAG` 枚举、抽象套接字连接、init 视图、`/proc/net` 矩阵、系统属性、`/dev/socket`、root 二进制路径、fork 开销 |
 | `src/probe_zygote.c` | zygote 侧痕迹：`[stack]` 尾部的 JNI 定位器 lane 与 java 描述符、`cmdline`、`NSpid`、`Dumpable`、SELinux 域、`memfd` 陷阱描述符跨 fork 存活校验 |
-| `src/probe_zygisk.c` | Zygisk 侧痕迹：`/data/system/{neo,nya,kaze}zygisk` 工作目录、`TMP_PATH`、`dl_iterate_phdr` 命名空间与 solist 计数、linker 与 libc 入口归属及字面量跳板、可执行映射路径、线程 `comm`、描述符目标、smaps 脏页、`mallinfo2` 堆形态 |
+| `src/probe_zygisk.c` | Zygisk 侧痕迹：`/data/system/{neo,nya,kaze}zygisk` 工作目录内的套接字应答、`TMP_PATH`、`dl_iterate_phdr` 命名空间与 solist 计数、linker 与 libc 入口归属及字面量跳板、可执行映射路径、线程 `comm`、描述符目标、smaps 脏页、`mallinfo2` 堆形态 |
 | `src/probe_lsposed.c` | LSPosed 侧痕迹：映射名签名扫描、dalvik 空间关键字扫描（64 KB 块、128 字节重叠、32 MiB 预算）、`/proc/self/net/unix`、描述符目标 |
-| `src/probe_memory.c` | 内存侧痕迹：自有镜像与 `/libc.so`、`/libart.so` 可执行字节对同源文件比对、RWX 与匿名可执行段、vDSO 身份、信号处理器归属、`DT_DEBUG` 链、12 个 libc 与 libdl 入口的归属与序言跳转、arm64 间接分支落点扫描 |
+| `src/probe_memory.c` | 内存侧痕迹：自有镜像与 `/libc.so`、`/libart.so` 可执行字节对同源文件比对（只认同一 inode 的映射，差异须二次读回复现）、RWX 与匿名可执行段、vDSO 身份、信号处理器归属、`DT_DEBUG` 链、12 个 libc 与 libdl 入口的归属与序言跳转、arm64 间接分支落点扫描 |
 
 ## 构建与运行
 
@@ -227,7 +227,7 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 | 判据 | 等级 | 观测内容 |
 | :--- | :--- | :--- |
-| `zygisk.env` | STRONG | `/data/system/{neo,nya,kaze}zygisk` 工作目录可 stat |
+| `zygisk.env` | STRONG | `/data/system/{neo,nya,kaze}zygisk` 工作目录对该 uid 可穿越且内部套接字连接成功；只能 stat 而套接字不可达时记 `INFO` |
 | `zygisk.tmp` | STRONG | `TMP_PATH` 指向 zygisk 暂存树 |
 | `zygisk.solist` | STRONG | `dl_iterate_phdr` 列出应用不会链接的对象；空名对象或 `dlpi_adds` 与 `dlpi_subs` 漂移记 `WEAK` |
 | `zygisk.linker` | STRONG | linker 与 libc 入口的归属越界，或 arm64 字面量跳板越界 |
@@ -257,21 +257,22 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 | 判据 | 等级 | 观测内容 |
 | :--- | :--- | :--- |
 | `mem.maps` | STRONG | RWX 映射或超阈值的匿名可执行段 |
-| `mem.vdso` | STRONG | vDSO 可写，或与 `AT_SYSINFO_EHDR` 不符 |
+| `mem.vdso` | STRONG | `[vdso]` 条数不为 1，或 `[vdso]` 可写；`AT_SYSINFO_EHDR` 指向桥接自带的 vDSO 时记 `INFO`，指向其它地址记 `WEAK` |
 | `mem.signal` | STRONG | `SIGTRAP`、`SIGBUS`、`SIGSEGV`、`SIGILL` 的处理器落在无属主映射 |
 | `mem.hook` | STRONG | libc 与 libdl 入口归属越界，或序言跳转越过可执行镜像 |
 | `mem.jump` | STRONG | arm64 间接分支落入匿名或 memfd 可执行内存 |
-| `mem.text`、`mem.textlibc`、`mem.textart` | STRONG | 可执行字节与同源文件不符 |
+| `mem.text`、`mem.textlibc`、`mem.textart` | STRONG | 同一 inode 的可执行映射里，某个字节两次读回都与文件不同 |
 | `mem.relink` | WEAK | `r_debug` 视图与枚举结果不符；`DT_DEBUG` 缺失时记 `INFO` |
 
-`mem.text` 系列共用同一套比对逻辑：以 pipe 读回自身内存，与打开的同一文件逐块比较，绕开 `/proc/self/mem` 对应用的限制。预算为每个目标 24 MiB，`/libart.so` 只在深度阶段比对。
+`mem.text` 系列共用同一套比对逻辑：以 pipe 读回自身内存，与打开的同一文件逐块比较，绕开 `/proc/self/mem` 对应用的限制。参与比对的映射必须与对象同 inode，仅仅与段地址重叠的邻居映射被跳过，否则比的是别人的字节；首次读到差异后重读内存并重读文件，两侧都复现同一个字节才计分。预算为每个目标 24 MiB，`/libart.so` 只在深度阶段比对；native bridge 进程里的 guest 镜像只报 `INFO`，理由见判据取舍。
 
 ### dex
 
 | 判据 | 等级 | 观测内容 |
 | :--- | :--- | :--- |
 | `dex.memory` | DECISIVE | 匿名内存中存在完整 dex 镜像，给出地址、映射名、`file_size` 与 `class_defs` |
-| `dex.scan` | INFO | 扫描覆盖读数：区数、单区上限与总预算 |
+| `dex.scan` | INFO | 扫描覆盖读数：区数、单区上限与总预算；预算耗尽时明写已扫区数与剩余区数 |
+| `selftest.dex` | STRONG | 自检失败：种入的 dex 头没有被扫描命中（自检只扫种入的那一页，预算不参与判定） |
 
 扫描只处理可读的匿名与私有映射，单区不超过 64 MB，逐块校验 dex 头部的 `header_size` 与 `endian_tag`，`class_defs` 落在 1 到 20000 之间才判命中。
 
@@ -316,6 +317,7 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 | 采样点 | `JNI_OnLoad` 的第一条语句，早于任何探针与任何自检 |
 | 采样路径 | `/proc/self/task/<gettid>/schedstat` 与 `/proc/self/task/<gettid>/stat`。`/proc/self` 指向线程组长，探测线程不是组长时读到的是别人的账 |
 | 控制进程 | `fork` 后立刻 `execv` 到 `/system/bin/sh -c "exit 0"`，用 `wait4` 取 `rusage`。`exec` 重建地址空间，这条路径不经过 zygote，给出的是本机此刻一条干净启动的价格 |
+| 桥接环境 | 本进程由 native bridge 执行 guest 指令时（映射表出现 `native_bridge`、`ndk_translation`、`houdini`、`berberis`、`libnb` 之一），只输出读数不出判定：桥接把一条 guest 指令展开成多条、把 guest libc 文本搬进翻译缓存，实测同一个应用在没有 loader 参与时也要付 13445 页，而本机一条干净 `exec` 只付 652 页，原生阈值在这里没有意义 |
 | 自检 | `selftest.birth` 按墙钟空转 30 ms，要求任务时钟与进程时钟同时前进；读不出增量记 `STRONG`，避免把「读不到」读成「没发生」 |
 | 辅助读数 | 同一时刻读 `CLOCK_PROCESS_CPUTIME_ID` 与 `CLOCK_THREAD_CPUTIME_ID`、`/proc/self/status` 的 `voluntary_ctxt_switches`、`VmHWM`、`VmRSS`、`VmPTE`，并用 `/proc/self/stat` 的 `starttime` 对 `CLOCK_BOOTTIME` 得出进程年龄。这几项只进 `timing.birthcpu` 明细，不计分 |
 
@@ -331,6 +333,15 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 | B（5 轮） | 1676–1711 | 35–109 | 33–41 | 5/5 `CLEAN`，`self_score=0` |
 
 两组缺页区间不重叠，间隔 86 页；阻塞次数间隔 11 次。被调度次数两组重叠，只做旁证。首启那两轮最能说明分离点：A 侧首启 111 次唤醒 / 1839 页 / 82 次阻塞，B 侧首启 84 次唤醒 / 1676 页 / 39 次阻塞，唤醒次数只差 27 次而缺页与阻塞各自差出一个量级。
+
+本轮追加的对照（同一台 CPH2449，`znctl disable-zygisk true` 与 `false` 各切换后重启，每轮 `am force-stop` 加 `am start`）：
+
+| 状态 | 本线程缺页 | 被调度进来的次数 | 判定 |
+| :--- | :--- | :--- | :--- |
+| A（3 轮，`inject_state:1`） | 2090–2135 | 59–70 | 3/3 `STRONG`，`self_score=40` |
+| B（3 轮，`inject_state:5`） | 1693–1708 | 36–51 | 3/3 `CLEAN`，`self_score=0` |
+
+A 侧阻塞次数 58–66 次。复原后再测一轮（开机后首次启动）得 1810 页 / 112 次唤醒 / 71 次阻塞，仍判 `STRONG`。缺页两组不重叠，间隔 382 页；本轮注入态整体比上一世代高约 70 页，门的余量主要来自 B 侧上沿（1748 页）与 1770 页之间的距离。
 
 代价量级：loader 在每个作用域外的子进程里多约 100 到 300 页缺页与 10 到 40 次阻塞唤醒；缺页数随开机世代整体漂移约 250 页，因此页阈值按世代下沿取。同一线程的 cpu 时间、其它线程的 cpu 时间、进程年龄在两组之间完全重叠，均不计分。
 
@@ -353,6 +364,10 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 - **栈尾掩码 lane**：`[stack]` 尾部的掩码序列在普通栈帧里并不罕见。现要求同一窗口内出现 java 描述符才计 `STRONG`。
 - **令牌表遍历**：数组需要 `NULL` 结束符才能安全计数，缺结束符会让遍历越过数组并命中文档外内存。
 - **同一 `.so` 的多段映射**：一个共享库在进程内有多个可执行段，逐段计分会让单次命中重复加权。`lsposed.maps` 按路径去重，`zygisk.vmap` 与 `maps.solist` 跳过模块树路径，`module.form` 按判据归并。
+- **把工作目录存在当作证据**：`/data/system/<name>zygisk` 在模块移除后照样存在、照样可 stat。emulator 上停用 NeoZygisk 后该目录仍在（`dir=1 mode=0550`），原判据把残留报成 `STRONG`。现要求目录对该 uid 可穿越且内部套接字 `connect` 成功才计分，否则只报 `INFO` 并说明残留目录读数相同。
+- **跨对象的重叠映射**：`/libc.so` 报出的差异页落在与段地址重叠的另一处映射上，实测该页与本机文件逐字节相同。现只比对与对象同 inode 的映射，重叠但属于别的文件的映射被跳过。
+- **单次读到的差异**：地址空间在读取期间会被重映射，一次读到的差异不代表文件被改写。现要求内存与文件各重读一次并复现同一个字节，否则计入「瞬态」并在明细里说明。
+- **桥接环境下的 guest 文本比对**：native bridge 为 guest 库准备自己的镜像，页 0 放代码而不是 ELF 头，逐字节比对本该报差异。判定条件取 ABI 目录（`/lib64/arm64/`、`/bin/arm64/` 等）加桥接存在两项同时成立，原生设备上桥接条件为假，比对路径不变。
 
 ## 观测边界
 
@@ -363,6 +378,8 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 跨进程与内核侧的通道取决于设备的 SELinux 策略与模块能力位。常见形态是 `/proc` 目录只暴露自身、套接字表与套接字诊断通道被拒绝、init 视图不可读、系统属性未被改写、root 二进制路径不可 stat，`hide` 类能力的作用面正落在这些接口上。`global` 与 `kernel` 系列在这些设备上停在 `INFO`，报告的 `blocked=` 计数记录被拒绝的观测项数，六项自检保证判据失效与未命中在报告里可区分。
 
 `dex.memory` 依赖 dex 头部完整。注入器把内存映射 relabel 并抹掉魔数后，魔数扫描失效，此时判定要落到 Java 侧。
+
+进程由 native bridge 执行 guest 指令时，`timing.birth` 与 `mem.text` 系列降为只报读数，这两组读数与原生进程不可比。检出能力由映射、描述符、堆、smaps 与 Java 侧承担；原生设备上这两条判据的行为与阈值不变。
 
 堆转储判据的代价：`Debug.dumpHprofData` 需写盘与堆同量级的文件，扫描完成后删除；`am dumpheap` 对非 debuggable 应用被拒绝，应用内自转储不受此限；`/proc/self/mem` 对应用返回 EACCES，堆读取只能经由自转储。
 

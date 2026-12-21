@@ -19,6 +19,15 @@
 - 出生采样不再读 `/proc/self/io`：`rchar`、`syscr` 与 `/proc/uptime` 在 `untrusted_app` 域下均被 SELinux 拒绝（`EACCES`），年龄改用 `CLOCK_BOOTTIME` 后可用。
 - 新增 `selftest.birth`：按墙钟空转 30 ms，要求任务时钟与进程时钟同时前进；读不出增量记 `STRONG`。空转必须跨过多个调度 tick，短于一个 tick 的循环读出来是零增量。
 - 新增 `findings_dropped=` 行：报告条目超出上限时，此前会被静默丢弃，`timing.birth` 的 `STRONG` 曾因此未进入评分。现在超出条数计入该行。
+- 新增 `rzd_native_bridge()`：读 `/proc/self/maps`，命中 `native_bridge`、`ndk_translation`、`libnb.so`、`houdini`、`berberis`、`libarm_translation` 之一即认为本进程由桥接执行 guest 指令。该判定只作用于本进程，原生进程恒为假。
+- 修正 `mem.text`、`mem.textlibc`、`mem.textart` 的比对对象：原实现取与段地址重叠的第一处可执行映射，打印的却是对象名，于是把邻居映射的字节当作对象文件比较。实测 emulator 上 `/libc.so` 报出的差异页与本机文件逐字节相同。现只比对与对象同 inode 的映射，并在明细里给出映射的路径、权限、地址区间与文件偏移。
+- 新增差异二次复核：首次读到差异后重读内存并重读文件，两侧复现同一个字节才计入 `STRONG`，否则计入瞬态并在明细里说明，避免地址空间重映射造成的假差异。
+- 修正 `mem.text` 系列在 native bridge 进程中的行为：桥接为 guest 库准备自己的镜像，页 0 放代码而不是 ELF 头，比对必然报差异。现按 ABI 目录（`/lib64/arm64/`、`/bin/arm64/`、`/lib64/x86_64/`、`/lib/arm/` 等）加桥接判定两项同时成立时只报 `INFO`，原生设备不受影响。
+- 修正 `mem.vdso`：桥接自带 vDSO 并改写 `AT_SYSINFO_EHDR`，与内核 `[vdso]` 天然不同址。现当该地址落在桥接命名映射内时记 `INFO`；条数不为 1 或 `[vdso]` 可写仍记 `STRONG`。
+- 修正 `zygisk.env`：`/data/system/<name>zygisk` 在模块移除后仍然存在且可 stat，emulator 上停用 NeoZygisk 后原判据照报 `STRONG`。现要求目录对该 uid 可穿越且内部套接字 `connect` 成功才计分，只能 stat 时记 `INFO`。
+- 修正 `selftest.dex`：自检原先与真实扫描共用 576 MB 预算，区数多时预算在种入页之前耗尽，把能工作的扫描器报成失败。现自检只在「包含种入页」的那一区上跑同一套扫描代码，结果不再依赖地址空间大小。
+- `dex.scan` 在预算耗尽时改报已扫区数与剩余区数，此前与其他「扫完未命中」的情形共用一句话。
+- 两个通道的实测复测：`91381d21` 上 Zygisk Next 开启态 3 轮 `self_score=40`（缺页 2090–2135、唤醒 59–70），关闭态 3 轮 `self_score=0`（缺页 1693–1708、唤醒 36–51），复原后再测一轮 1810 页仍判 `STRONG`；`emulator-5554`（Android 17、原生桥接、NeoZygisk 停用）由 170 分降到 0 分。
 
 ### 检测原理
 

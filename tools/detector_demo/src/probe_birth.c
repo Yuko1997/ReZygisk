@@ -355,6 +355,25 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
             birth.age_err);
 
     /*
+     * The bands below price a thread that the zygote hands straight to an app on
+     * a cpu that runs this build's own instructions. A native bridge expands one
+     * guest instruction into several and turns the guest libc text into a
+     * translation cache, so a translated app faults thirteen thousand pages where
+     * a plain exec on the same phone faults six hundred with no loader anywhere in
+     * the picture. The figures stay reported and the verdict stays unwritten on
+     * such a build, because these bands would score every translated app.
+     */
+    if (rzd_native_bridge()) {
+        rzd_add(ctx, "timing.birth", RZD_INFO,
+                "this process executes guest code through a native bridge: %lu "
+                "fault(s) and %lu run(s) before the first line against %lu fault(s) "
+                "for a plain native exec here, so the bands calibrated on a native "
+                "cpu do not price this build",
+                birth.task_minflt, birth.sched_count, control_faults);
+        return;
+    }
+
+    /*
      * Loader code that decides per child whether to keep itself has to learn
      * the child's identity and scope while the child is running, so it blocks
      * the thread it runs on and touches pages the app has not reached yet. The

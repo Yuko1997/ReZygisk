@@ -141,7 +141,8 @@ static bool region_line(char *line, void *ud) {
 static bool scan_region(struct region_list *list, unsigned char *buf,
                         unsigned int budget_share, struct dex_region *out,
                         unsigned int *file_size, unsigned int *class_defs,
-                        unsigned long *scanned) {
+                        unsigned long *scanned, unsigned int *reached,
+                        bool *exhausted) {
     size_t idx;
 
     for (idx = 0; idx < list->count; idx++) {
@@ -149,12 +150,16 @@ static bool scan_region(struct region_list *list, unsigned char *buf,
         unsigned long addr;
         unsigned long used = 0;
 
+        (*reached)++;
         for (addr = r->start; addr < r->start + r->size; addr += RZD_DEX_CHUNK) {
             size_t want = r->start + r->size - addr;
             ssize_t got;
             size_t i;
 
-            if (*scanned >= budget_share) return false;
+            if (*scanned >= budget_share) {
+                *exhausted = true;
+                return false;
+            }
             if (want > RZD_DEX_CHUNK) want = RZD_DEX_CHUNK;
 
             got = dex_read(buf, (const void *)addr, want);
@@ -198,7 +203,8 @@ static bool scan_region(struct region_list *list, unsigned char *buf,
 
 static bool collect_and_scan(struct region_list *list, unsigned char *buf,
                              struct dex_region *hit, unsigned int *file_size,
-                             unsigned int *class_defs, unsigned long *scanned) {
+                             unsigned int *class_defs, unsigned long *scanned,
+                             unsigned int *reached, bool *exhausted) {
     struct sigaction sa;
     struct sigaction old;
     bool found;
@@ -211,7 +217,7 @@ static bool collect_and_scan(struct region_list *list, unsigned char *buf,
     sigaction(SIGBUS, &sa, &sa);
 
     found = scan_region(list, buf, RZD_DEX_SCAN_BUDGET, hit, file_size, class_defs,
-                        scanned);
+                        scanned, reached, exhausted);
 
     sigaction(SIGSEGV, &old, NULL);
     sigaction(SIGBUS, &old, NULL);
@@ -238,6 +244,8 @@ static bool dexscan_plant_and_scan(void) {
     unsigned int file_size = 0;
     unsigned int class_defs = 0;
     unsigned long scanned = 0;
+    unsigned int reached = 0;
+    bool exhausted = false;
     bool found;
 
     page = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -268,7 +276,29 @@ static bool dexscan_plant_and_scan(void) {
         return false;
     }
 
-    found = collect_and_scan(&list, buf, &hit, &file_size, &class_defs, &scanned);
+    /*
+     * The planted page is the only region this self test has an opinion about.
+     * Scanning the rest of the address space would spend the budget on memory
+     * the app happens to own and turn a scanner that works into a reported
+     * failure.
+     */
+    {
+        unsigned int kept = 0;
+        unsigned int j;
+
+        for (j = 0; j < list.count; j++) {
+            const struct dex_region *r = &list.items[j];
+
+            if ((unsigned long)page < r->start ||
+                (unsigned long)page + 4096ul > r->start + r->size)
+                continue;
+            list.items[kept++] = *r;
+        }
+        list.count = kept;
+    }
+
+    found = collect_and_scan(&list, buf, &hit, &file_size, &class_defs, &scanned,
+                             &reached, &exhausted);
 
     free(buf);
     free(list.items);
@@ -322,8 +352,10 @@ void rzd_probe_dexscan(struct rzd_ctx *ctx) {
 
     scanned = 0;
     {
+        unsigned int reached = 0;
+        bool exhausted = false;
         bool found = collect_and_scan(&list, buf, &hit, &file_size, &class_defs,
-                                      &scanned);
+                                      &scanned, &reached, &exhausted);
 
         if (found) {
             ctx->dex_in_memory = 1;
@@ -332,6 +364,12 @@ void rzd_probe_dexscan(struct rzd_ctx *ctx) {
                     "bytes, %u class_defs); no file backs it",
                     hit.start, hit.name[0] ? hit.name : "unnamed anon", file_size,
                     class_defs);
+        } else if (exhausted) {
+            rzd_add(ctx, "dex.scan", RZD_INFO,
+                    "%u of %u anonymous rw region(s) scanned within a %lu KiB "
+                    "budget, no dex image found, the remaining region(s) stay "
+                    "unread",
+                    reached, list.count, scanned / 1024);
         } else {
             rzd_add(ctx, "dex.scan", RZD_INFO,
                     "%u anonymous rw region(s) below %u KiB, %lu KiB scanned, no dex "

@@ -124,6 +124,41 @@ bool rzd_framework_keyword(const char *text) {
 }
 
 /*
+ * Reports whether guest machine code in this process is executed by a native
+ * bridge rather than by the cpu. Under a bridge the guest libraries are mapped
+ * read-only, the code that runs lives in memfd translation caches, and one
+ * translated instruction expands into several host instructions. Every figure
+ * this detector takes from page faults, code bytes or instruction counts is
+ * therefore calibrated for a different machine, and the bridge names itself in
+ * the mapping table of every process it carries.
+ */
+static const char *const k_bridge_tokens[] = {
+    "native_bridge", "ndk_translation", "libnb.so", "houdini", "berberis",
+    "libarm_translation",
+};
+
+static bool bridge_line(char *line, void *ud) {
+    bool *hit = ud;
+    size_t i;
+
+    for (i = 0; i < sizeof(k_bridge_tokens) / sizeof(k_bridge_tokens[0]); i++) {
+        if (rzd_contains_ci(line, k_bridge_tokens[i])) {
+            *hit = true;
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool rzd_native_bridge(void) {
+    bool hit = false;
+
+    if (rzd_scan_lines("/proc/self/maps", bridge_line, &hit) < 0) return false;
+    return hit;
+}
+
+/*
  * Reads this process's own memory by handing the address to write() on a pipe.
  * copy_from_user runs in write() without the dumpability gate that rejects
  * /proc/self/mem for an untrusted_app, so libc and linker structures stay

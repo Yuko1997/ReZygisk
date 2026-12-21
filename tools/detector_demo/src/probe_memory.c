@@ -63,9 +63,14 @@ struct text_scan {
     unsigned long long budget;
     unsigned long long compared;
     int modified;
+    int transient;
+    int foreign;
     uintptr_t first_diff;
     char path[RZD_PATH_MAX];
     char reason[RZD_DETAIL_MAX];
+    char mapping[RZD_PATH_MAX + 64];
+    char bytes_mem[16];
+    char bytes_disk[16];
 };
 
 static int text_collect(struct dl_phdr_info *info, size_t size, void *ud) {
@@ -117,36 +122,58 @@ static bool text_mapping_usable(const struct rzd_map *m) {
 }
 
 static void compare_segment(struct text_scan *st, const struct text_seg *seg,
-                            unsigned char *mem, unsigned char *disk) {
+                            unsigned char *mem, unsigned char *disk,
+                            unsigned char *alt_mem, unsigned char *alt_disk) {
+    struct stat own;
+    int fd = -1;
     size_t i;
+    bool stop = false;
 
-    for (i = 0; i < st->n_maps; i++) {
+    for (i = 0; i < st->n_maps && !stop; i++) {
         const struct rzd_map *m = &st->maps[i];
         uintptr_t from;
         uintptr_t to;
-        struct stat sb;
-        int fd;
 
         if (m->end <= seg->start || m->start >= seg->end) continue;
+
         if (!text_mapping_usable(m)) {
             snprintf(st->reason, sizeof(st->reason),
-                     "segment 0x%lx-0x%lx is not a readable file-backed mapping",
-                     (unsigned long)seg->start, (unsigned long)seg->end);
-            return;
+                     "segment 0x%lx-0x%lx is covered by %s, which does not map "
+                     "this object read-only and executable",
+                     (unsigned long)seg->start, (unsigned long)seg->end,
+                     m->path[0] ? m->path : "[anonymous]");
+            continue;
         }
 
-        fd = open(m->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) {
-            snprintf(st->reason, sizeof(st->reason), "cannot open %s: %s", m->path,
-                     strerror(errno));
-            return;
+            fd = open(st->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+            if (fd < 0) {
+                snprintf(st->reason, sizeof(st->reason), "cannot open %s: %s",
+                         st->path, strerror(errno));
+                return;
+            }
+            if (fstat(fd, &own) != 0 || !S_ISREG(own.st_mode) || own.st_size <= 0) {
+                snprintf(st->reason, sizeof(st->reason),
+                         "%s is not a regular file with content", st->path);
+                close(fd);
+                return;
+            }
         }
-        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) ||
-            (uint64_t)sb.st_ino != m->inode || (uint64_t)sb.st_size <= 0) {
+
+        /*
+         * A mapping prices this image only when it holds this image. A
+         * neighbour that merely overlaps the segment carries another file, and
+         * comparing against it reports a difference that belongs to neither
+         * object.
+         */
+        if ((uint64_t)m->inode != (uint64_t)own.st_ino) {
+            st->foreign++;
             snprintf(st->reason, sizeof(st->reason),
-                     "%s no longer names the mapped inode", m->path);
-            close(fd);
-            return;
+                     "segment 0x%lx-0x%lx is covered by %s, which holds a "
+                     "different file than %s",
+                     (unsigned long)seg->start, (unsigned long)seg->end, m->path,
+                     st->path);
+            continue;
         }
 
         from = m->start > seg->start ? m->start : seg->start;
@@ -155,42 +182,91 @@ static void compare_segment(struct text_scan *st, const struct text_seg *seg,
         while (from < to) {
             size_t count = (size_t)(to - from);
             uint64_t offset = m->offset + (uint64_t)(from - m->start);
+            size_t at;
 
             if (count > RZD_TEXT_CHUNK) count = RZD_TEXT_CHUNK;
-            if ((uint64_t)count + offset > (uint64_t)sb.st_size)
-                count = (size_t)((uint64_t)sb.st_size - offset);
+            if (offset >= (uint64_t)own.st_size) break;
+            if ((uint64_t)count + offset > (uint64_t)own.st_size)
+                count = (size_t)((uint64_t)own.st_size - offset);
             if (count == 0) break;
-            if (st->compared + count > st->budget) break;
+            if (st->compared + count > st->budget) {
+                stop = true;
+                break;
+            }
 
             if (rzd_self_read(from, mem, count) < 0) {
                 snprintf(st->reason, sizeof(st->reason),
                          "self read failed at 0x%lx", (unsigned long)from);
-                close(fd);
-                return;
+                stop = true;
+                break;
             }
             if (pread(fd, disk, count, (off_t)offset) != (ssize_t)count) {
                 snprintf(st->reason, sizeof(st->reason),
                          "short read from %s at offset 0x%llx", m->path,
                          (unsigned long long)offset);
-                close(fd);
-                return;
-            }
-            if (memcmp(mem, disk, count) != 0) {
-                size_t at = 0;
-
-                while (at < count && mem[at] == disk[at]) at++;
-                st->modified++;
-                if (st->first_diff == 0) st->first_diff = from + at;
-                close(fd);
-                return;
+                stop = true;
+                break;
             }
 
             st->compared += count;
-            from += count;
-        }
+            if (memcmp(mem, disk, count) == 0) {
+                from += count;
+                continue;
+            }
 
-        close(fd);
+            at = 0;
+            while (at < count && mem[at] == disk[at]) at++;
+
+            /*
+             * A page that differs once and matches on the second pass was
+             * remapped while it was read. Only a difference that both passes
+             * read back from memory and both reads reproduce from the file
+             * names a byte this process rewrote.
+             */
+            if (rzd_self_read(from, alt_mem, count) < 0 ||
+                pread(fd, alt_disk, count, (off_t)offset) != (ssize_t)count ||
+                memcmp(alt_mem, alt_disk, count) == 0 || alt_mem[at] != mem[at] ||
+                alt_disk[at] != disk[at]) {
+                st->transient++;
+                snprintf(st->reason, sizeof(st->reason),
+                         "the page at 0x%lx read back differently on a second "
+                         "pass, so it was being remapped", (unsigned long)from);
+                from += count;
+                continue;
+            }
+
+            st->modified++;
+            if (st->first_diff == 0) st->first_diff = from + at;
+            snprintf(st->mapping, sizeof(st->mapping),
+                     "%s %s 0x%lx-0x%lx at file offset 0x%llx over segment "
+                     "0x%lx-0x%lx",
+                     m->path, m->perms, (unsigned long)m->start,
+                     (unsigned long)m->end, (unsigned long long)offset,
+                     (unsigned long)seg->start, (unsigned long)seg->end);
+            snprintf(st->bytes_mem, sizeof(st->bytes_mem), "0x%02x%02x", mem[at],
+                     at + 1 < count ? mem[at + 1] : 0);
+            snprintf(st->bytes_disk, sizeof(st->bytes_disk), "0x%02x%02x",
+                     disk[at], at + 1 < count ? disk[at + 1] : 0);
+            break;
+        }
     }
+
+    if (fd >= 0) close(fd);
+}
+
+/*
+ * A native bridge maps its own prepared copy of every guest library, so the
+ * byte at a given address does not have to equal the byte at the matching file
+ * offset and a comparison there reports the bridge, not a rewrite. Native
+ * processes never reach this branch because the bridge gate stays false.
+ */
+static bool guest_image(const char *path) {
+    return rzd_contains_ci(path, "/lib64/arm64/") ||
+           rzd_contains_ci(path, "/bin/arm64/") ||
+           rzd_contains_ci(path, "/lib64/x86_64/") ||
+           rzd_contains_ci(path, "/bin/x86_64/") ||
+           rzd_contains_ci(path, "/lib/arm/") ||
+           rzd_contains_ci(path, "/bin/arm/");
 }
 
 static void compare_image(struct rzd_ctx *ctx, const char *label,
@@ -199,6 +275,8 @@ static void compare_image(struct rzd_ctx *ctx, const char *label,
     struct text_scan st;
     unsigned char *mem;
     unsigned char *disk;
+    unsigned char *alt_mem;
+    unsigned char *alt_disk;
     int i;
 
     memset(&st, 0, sizeof(st));
@@ -219,26 +297,44 @@ static void compare_image(struct rzd_ctx *ctx, const char *label,
         return;
     }
 
-    mem = malloc(RZD_TEXT_CHUNK);
-    disk = malloc(RZD_TEXT_CHUNK);
-    if (!mem || !disk) {
-        free(mem);
-        free(disk);
+    if (guest_image(st.path) && rzd_native_bridge()) {
+        rzd_add(ctx, probe, RZD_INFO,
+                "%s: this build runs guest code through a native bridge, which "
+                "lays out its own image of %s, so a mapped byte and its file "
+                "offset are not required to agree here and nothing is compared",
+                label, st.path);
         free(st.maps);
         return;
     }
 
-    for (i = 0; i < st.n_segs; i++) compare_segment(&st, &st.segs[i], mem, disk);
+    mem = malloc(RZD_TEXT_CHUNK);
+    disk = malloc(RZD_TEXT_CHUNK);
+    alt_mem = malloc(RZD_TEXT_CHUNK);
+    alt_disk = malloc(RZD_TEXT_CHUNK);
+    if (!mem || !disk || !alt_mem || !alt_disk) {
+        free(mem);
+        free(disk);
+        free(alt_mem);
+        free(alt_disk);
+        free(st.maps);
+        return;
+    }
+
+    for (i = 0; i < st.n_segs; i++)
+        compare_segment(&st, &st.segs[i], mem, disk, alt_mem, alt_disk);
 
     free(mem);
     free(disk);
+    free(alt_mem);
+    free(alt_disk);
     free(st.maps);
 
     if (st.modified > 0) {
         rzd_add(ctx, probe, RZD_STRONG,
-                "%s: executable bytes at 0x%lx differ from the backing file %s",
-                label, (unsigned long)st.first_diff,
-                st.path[0] ? st.path : "[own image]");
+                "%s: the executable byte at 0x%lx reads %s where %s holds %s at "
+                "the same offset (%s), and a second pass reproduced both sides",
+                label, (unsigned long)st.first_diff, st.bytes_mem, st.path,
+                st.bytes_disk, st.mapping);
         ctx->memory_hits++;
     } else if (st.compared > 0) {
         rzd_add(ctx, probe, RZD_INFO,
@@ -318,8 +414,10 @@ static void probe_vdso(struct rzd_ctx *ctx) {
     size_t i;
     int count = 0;
     bool writable = false;
+    bool bridge = false;
     uintptr_t start = 0;
     uintptr_t auxv;
+    char bridge_path[128] = "";
 
     maps = rzd_maps_snapshot(&n);
     if (!maps) {
@@ -327,16 +425,30 @@ static void probe_vdso(struct rzd_ctx *ctx) {
         return;
     }
 
+    auxv = (uintptr_t)getauxval(AT_SYSINFO_EHDR);
+
     for (i = 0; i < n; i++) {
-        if (strcmp(maps[i].path, "[vdso]") != 0) continue;
-        count++;
-        if (maps[i].perms[1] == 'w') writable = true;
-        start = maps[i].start;
+        if (strcmp(maps[i].path, "[vdso]") == 0) {
+            count++;
+            if (maps[i].perms[1] == 'w') writable = true;
+            start = maps[i].start;
+        }
+
+        /*
+         * A native bridge ships a vdso of its own and points AT_SYSINFO_EHDR
+         * at it while the kernel mapping stays in place, so the two addresses
+         * name different objects on a translated process.
+         */
+        if (auxv < maps[i].start || auxv >= maps[i].end) continue;
+        if (rzd_contains_ci(maps[i].path, "native_bridge") ||
+            rzd_contains_ci(maps[i].path, "houdini") ||
+            rzd_contains_ci(maps[i].path, "berberis")) {
+            bridge = true;
+            snprintf(bridge_path, sizeof(bridge_path), "%s", maps[i].path);
+        }
     }
 
     free(maps);
-
-    auxv = (uintptr_t)getauxval(AT_SYSINFO_EHDR);
 
     if (count != 1) {
         rzd_add(ctx, "mem.vdso", RZD_STRONG,
@@ -353,7 +465,13 @@ static void probe_vdso(struct rzd_ctx *ctx) {
         return;
     }
 
-    if (auxv != 0 && auxv != start)
+    if (auxv != 0 && auxv != start && bridge)
+        rzd_add(ctx, "mem.vdso", RZD_INFO,
+                "AT_SYSINFO_EHDR=0x%lx names %s while the kernel [vdso] sits at "
+                "0x%lx; the bridge installs its own vdso and leaves the kernel "
+                "one in place", (unsigned long)auxv, bridge_path,
+                (unsigned long)start);
+    else if (auxv != 0 && auxv != start)
         rzd_add(ctx, "mem.vdso", RZD_WEAK,
                 "AT_SYSINFO_EHDR=0x%lx while [vdso] starts at 0x%lx",
                 (unsigned long)auxv, (unsigned long)start);
