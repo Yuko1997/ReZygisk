@@ -64,7 +64,13 @@ static void probe_status(struct rzd_ctx *ctx) {
         rzd_add(ctx, "self.seccomp", RZD_INFO, "Seccomp filters %s", buf);
     if (status_field("NoNewPrivs", buf, sizeof(buf)) == 0)
         rzd_add(ctx, "self.nnp", RZD_INFO, "NoNewPrivs=%s", buf);
-    if (status_field("Seccomp_filters", buf, sizeof(buf)) == 0 && atoi(buf) > 1)
+    /*
+     * A process the system forked as an app zygote already runs under the
+     * zygote's own filter, so one app filter on top of it is the plain count
+     * there while two on an ordinary app would be one too many.
+     */
+    if (status_field("Seccomp_filters", buf, sizeof(buf)) == 0 &&
+        atoi(buf) > (ctx->in_app_zygote ? 2 : 1))
         rzd_add(ctx, "self.seccomp", RZD_STRONG,
                 "%s seccomp filters stacked on an app process", buf);
 }

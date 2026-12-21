@@ -49,6 +49,21 @@
 - 交付前复原：`znctl disable-zygisk false` → 重启 → `inject_state:1`、`zygote_states:2`、`hook_mode:255`、`linker:1`、`memory_type:1`。
 - 修正 `maps.inode`：`/proc/self/maps` 的 inode 字段按 `%lx` 解析，`3493866` 被读成 `55130214`，`89b9ac28` 上一轮报出 3 条 `STRONG` 假阳性。现按 `%lu` 解析。`91381d21`（40 条）与 `emulator-5554`（38 条）上逐条比对文件映射，十进制解析全部等于 `st_ino`，十六进制全部不等。
 - `java.heap` 增加预载 jar 前缀豁免：平台预载的 OEM jar 不在应用 loader 链上，`tcmclient.jar` 提供的 `com.qti.tcmclient.DpmTcmClient` 与 `DpmTcmClient$TcmReceiver` 在 `89b9ac28`（PJZ110）上被判成外部载荷，单条 `DECISIVE` 把未注入的进程推成 `HIGH_RISK`。现对 `com.qti.`、`com.qualcomm.`、`org.codeaurora.`、`com.oplus.`、`com.mediatek.`、`vendor.qti.` 六个前缀只计条目，明细给出条数与名字。
+- 新增 `page.relro`：只对 zygote 预加载库（`libc`、`libart`、`libandroid_runtime`、`libnativehelper`、`libbinder`、`linker64`）的 `r--p` 段取 `Private_Dirty`，超过 4 KiB 记 `STRONG`。这些段在 fork 之前就完成重定位，子进程里本该是共享页；谁在这类页上存过指针，内核就把那一页记成本进程私有，用户态没有接口退还。
+- 新增 `selftest.relro`：种入一块本进程写过的只读页，要求私有脏页计数读到它、释放后回到零。缺这条自检，一个坏掉的读数与一个真实的阴性读数在报告里无法区分。
+- `page.relro` 实测阴性：ZN 1.5.3 开启与关闭两侧都读到 12 段、0 KiB，说明它在作用域外没有回写 PLT/GOT。这条通道保留为「载荷真改写指针表时立刻亮」的哨兵。
+- 新增 `app_zygote` 探针通路：清单加 `android:zygotePreloadName`，配一个 `isolatedProcess` + `useAppZygote` 服务。系统为这个包 fork 的 `app_zygote` 在 `doPreload` 里跑同一套 native 探针，读数由它 fork 出的隔离服务经一次原始 binder 事务交回应用进程。该 zygote 看不到本包数据目录（目录挂在应用的挂载命名空间里），文件回传不可行，binder 是唯一通路。
+- 修正 zygote 角色的线程约束：`MainActivity` 的静态块原先无条件启动 `rzdet-watch`，而这个类会被 preload 加载，导致 `app_zygote` 多出一条 ART 线程，`Runtime::PreZygoteFork` 的 `tl->Size() == 1` 断言随即失败、隔离服务永远起不来。现在 zygote 角色下不启动监控线程、不做早期快照，隔离服务因此能正常 fork。
+- 新增 `timing.appzygote`：解析 `app_zygote` 报告的出生时钟并写进主报告。本机两种状态读数互相包含（关闭 1017–1151 页、开启 1090–1225 页），因此只报 `INFO`、不计分，作为「探针已进入 zygote 作用域」的证据。
+- 新增 `timing.birthio`：读 `/proc/self/io` 的 `rchar`/`wchar`/`syscr`/`syscw`。`91381d21` 上 `untrusted_app` 域对该路径返回 `EACCES`，报告为 `blocked`。
+- `timing.birth` 的判据改为「远档单路 + 近档三量」：缺页越过 1900 页单独记 `STRONG`；缺页越过 1755 页、被调度进来越过 52 次、阻塞越过 48 次亦记 `STRONG`；三项分别越过 1755 / 44 / 40 记 `WEAK`。比值不再参与判定。
+- 判据改动的原因：本应用自己的 dex 与镜像页也计进出生缺页，构建一变基线就移动。同一台设备上关闭态从早期构建的 1684–1715 页抬到重装后的 1789–1882 页，比值从 3614–3692‰ 抬到 3844–4056‰，两端都落进开启态带内；把比值当独立见证时在关闭态上直接误报 40 分，该分支已删除。
+- 实测（同一构建内切换，`znctl disable-zygisk` 加重启）：开启态 1805 页 / 44 唤醒 / 42 阻塞与 1760 页 / 54 唤醒 / 52 阻塞，两侧都是 `WEAK`；关闭态 1682 页 / 48 唤醒、1685 页 / 49 唤醒、1698 页 / 35 唤醒，三轮全部 0 分。多模块配置下缺页曾读到 2090–2135 页，仍由 1900 页单路门命中。
+- 新增 `timing.prescan`：清单加 `android:appComponentFactory`，在 `instantiateClassLoader` 里用 `android.system.Os` 读 `schedstat`、按线程计的 `stat` 与 `status`，经 `nativeRun` 的第五个参数交给 native 侧解析。这是 App 能执行代码的最早位置：类加载器刚建成，应用对象、内容提供者与本应用的 native 库都还不存在。
+- 实测两个采样点的固定差：同一构建上 `timing.prescan` 到 `timing.birth` 只差 273–303 页与 9–16 次被调度，说明这段增量就是本应用自己的载入代价，与 loader 状态无关。
+- `timing.prescan` 只报 `INFO`：本机关闭态为 1437–1556 页 / 25–40 次被调度 / 22–36 次自愿切换，开启态为 1488–1520 页 / 36–71 次 / 34–62 次，开启态最低一轮（36 次 / 34 次）落在关闭态最高一轮（40 次 / 36 次）之内。提前采样的收益是摘掉本应用的载入代价，代价是这一步仍带着类加载器创建与清单解析。
+- 本轮四开四关对照（同一构建、各含一轮开机后首次冷启动）：开启态 1769–1794 页 / 45–87 次被调度 / 43–73 次阻塞，3 轮 `STRONG`（`self_score=40`，`SUSPICIOUS`）、1 轮 `WEAK`（10 分）；关闭态 1727–1859 页 / 35–51 次 / 22–41 次，4/4 `CLEAN`、`self_score=0`。
+- 这一构建上缺页计数反了向：关闭态 1727–1859 页，开启态 1769–1794 页，两侧互相包含。判定由两个调度计数承担，1755 页地板只起守门作用——开机后首次冷启动那轮关闭态缺页 1727、被调度 51 次，正是被这道地板挡下。
 
 ### 检测原理
 

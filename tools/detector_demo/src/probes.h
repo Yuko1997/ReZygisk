@@ -90,6 +90,7 @@ struct rzd_ctx {
     int lsposed_hits;
     int memory_hits;
     int zygote_hits;
+    bool in_app_zygote;
     char java_probe[16][48];
     int java_probe_n;
 };
@@ -113,6 +114,7 @@ bool rzd_restricted_path(const char *path);
 bool rzd_loader_keyword(const char *path);
 bool rzd_framework_keyword(const char *text);
 bool rzd_native_bridge(void);
+bool rzd_in_zygote_domain(void);
 uint64_t rzd_now_us(void);
 
 int rzd_read_mountinfo(pid_t pid, struct rzd_mount **out, size_t *out_n);
@@ -144,6 +146,7 @@ void rzd_probe_handshake(struct rzd_ctx *ctx);
 void rzd_probe_timing(struct rzd_ctx *ctx);
 void rzd_probe_birth(struct rzd_ctx *ctx);
 void rzd_birth_capture(void);
+void rzd_prescan_store(const char *text);
 int rzd_birth_selftest(unsigned long long *cpu_ns, unsigned long long *us);
 void rzd_probe_global(struct rzd_ctx *ctx);
 void rzd_probe_dexscan(struct rzd_ctx *ctx);
@@ -154,5 +157,6 @@ void rzd_probe_memory(struct rzd_ctx *ctx, bool deep);
 bool rzd_dexscan_selftest(void);
 void rzd_probe_page(struct rzd_ctx *ctx);
 void rzd_probe_jni(struct rzd_ctx *ctx, void *env_ptr);
+bool rzd_relro_selftest(void);
 
 #endif

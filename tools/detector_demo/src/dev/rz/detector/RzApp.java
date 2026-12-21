@@ -17,6 +17,10 @@ public class RzApp extends Application {
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
         System.loadLibrary("rzdetector");
+        if (MainActivity.nativeIsZygoteRole()) {
+            Log.i("RZDET", "attach: preload role, watchers stay off");
+            return;
+        }
         JavaProbes.startWatch();
         snapshotEarly();
     }

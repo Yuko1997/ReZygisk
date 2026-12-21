@@ -39,6 +39,48 @@ static bool core_library(const char *path) {
     return false;
 }
 
+/*
+ * The relro range of a library the zygote relocated before this process
+ * existed is the one page a restoring loader cannot put back. The linker wrote
+ * the relocated pointers in the parent, so a child inherits those pages as
+ * shared and its own private count stays empty. A store into one of them in the
+ * child copies the page and charges it to this process for good, and the page
+ * cannot be discarded afterwards either: the relocated values exist only in the
+ * parent's copy, while the file on disk still holds the unrelocated ones, so
+ * dropping the page would swap live function pointers for zeroes.
+ */
+static bool zygote_library(const char *path) {
+    static const char *const names[] = {
+        "/libc.so", "/libart.so", "/libandroid_runtime.so",
+        "/libnativehelper.so", "/libbinder.so", "/linker64",
+    };
+    size_t i;
+
+    if (!path || !path[0]) return false;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (rzd_contains_ci(path, names[i])) return true;
+    return false;
+}
+
+static bool relro_segment(const struct rzd_map *map) {
+    return map->perms[0] == 'r' && map->perms[1] == '-' &&
+           map->perms[2] == '-' && map->perms[3] == 'p';
+}
+
+/*
+ * The self test maps a page of its own and marks it the way a relocated range
+ * ends up, so the same parser can be asked whether it sees a private page under
+ * those permissions. A negative reading only means something once the positive
+ * one is on record.
+ */
+static uintptr_t relro_probe_start;
+static bool relro_probe_armed;
+
+static bool relro_candidate(const struct rzd_map *map) {
+    if (relro_probe_armed && map->start == relro_probe_start) return true;
+    return zygote_library(map->path);
+}
+
 static bool page_present(uintptr_t addr) {
     unsigned char vec = 0;
     uintptr_t base = addr & ~(uintptr_t)(RZD_PAGE_SIZE - 1);
@@ -61,6 +103,11 @@ struct cow_state {
     unsigned long dirty_kib;
     unsigned long exec_pages;
     unsigned long exec_present;
+    bool relro_active;
+    int relro_segments;
+    int relro_hits;
+    int relro_reported;
+    unsigned long relro_kib;
 };
 
 static void cow_warmth(struct cow_state *st) {
@@ -86,7 +133,7 @@ static void cow_flush(struct cow_state *st) {
 
     st->dirty++;
     st->dirty_kib += st->private_dirty;
-    if (st->reported < 3) {
+    if (st->ctx && st->reported < 3) {
         rzd_add(st->ctx, "page.cow", RZD_STRONG,
                 "%s %s 0x%lx-0x%lx holds %lu KiB private dirty against %lu KiB "
                 "shared, and a code page inherited from the process that loaded "
@@ -95,6 +142,27 @@ static void cow_flush(struct cow_state *st) {
                 st->map.path, st->map.perms, (unsigned long)st->map.start,
                 (unsigned long)st->map.end, st->private_dirty, st->shared_dirty);
         st->reported++;
+    }
+}
+
+static void relro_flush(struct cow_state *st) {
+    if (!st->relro_active) return;
+    st->relro_active = false;
+    st->relro_segments++;
+
+    if (st->private_dirty < RZD_COW_DIRTY_FLOOR) return;
+
+    st->relro_hits++;
+    st->relro_kib += st->private_dirty;
+    if (st->ctx && st->relro_reported < 3) {
+        rzd_add(st->ctx, "page.relro", RZD_STRONG,
+                "%s %s 0x%lx-0x%lx holds %lu KiB private dirty against %lu KiB "
+                "shared, and this range was relocated by the process that "
+                "spawned this one, so the store that copied it came from code "
+                "running here",
+                st->map.path, st->map.perms, (unsigned long)st->map.start,
+                (unsigned long)st->map.end, st->private_dirty, st->shared_dirty);
+        st->relro_reported++;
     }
 }
 
@@ -107,6 +175,7 @@ static bool cow_line(char *line, void *ud) {
             cow_warmth(st);
             cow_flush(st);
         }
+        relro_flush(st);
         st->map = next;
         st->private_dirty = 0;
         st->shared_dirty = 0;
@@ -117,6 +186,7 @@ static bool cow_line(char *line, void *ud) {
          * private page under this filter was stored into as code.
          */
         st->active = core_library(st->map.path) && st->map.perms[2] == 'x';
+        st->relro_active = relro_segment(&st->map) && relro_candidate(&st->map);
         return true;
     }
 
@@ -128,6 +198,34 @@ static bool cow_line(char *line, void *ud) {
     return true;
 }
 
+/*
+ * One pass over smaps fills every counter this file reports. The pass takes the
+ * caller's state and, separately, the context it may write findings to, so the
+ * self test can run the same parser over a planted segment without writing into
+ * the report.
+ */
+static int page_scan(struct rzd_ctx *ctx, struct cow_state *st) {
+    memset(st, 0, sizeof(*st));
+    st->ctx = ctx;
+    st->vec_pages = 8192;
+    st->vec = malloc(st->vec_pages);
+    if (!st->vec) return -ENOMEM;
+
+    if (rzd_scan_lines("/proc/self/smaps", cow_line, st) < 0) {
+        int err = -errno;
+
+        free(st->vec);
+        st->vec = NULL;
+        return err;
+    }
+    if (st->active) {
+        cow_warmth(st);
+        cow_flush(st);
+    }
+    relro_flush(st);
+    return 0;
+}
+
 void rzd_probe_page(struct rzd_ctx *ctx) {
     struct cow_state st;
     struct {
@@ -137,6 +235,7 @@ void rzd_probe_page(struct rzd_ctx *ctx) {
     int n_hot = 0;
     int absent = 0;
     int i;
+    int rc;
     pthread_key_t keys[RZD_TLS_KEY_PROBE];
     int made = 0;
     int nonnull = 0;
@@ -144,25 +243,15 @@ void rzd_probe_page(struct rzd_ctx *ctx) {
     unsigned first_key = 0;
     unsigned last_key = 0;
 
-    memset(&st, 0, sizeof(st));
-    st.ctx = ctx;
-    st.vec_pages = 8192;
-    st.vec = malloc(st.vec_pages);
-
-    if (!st.vec) {
+    rc = page_scan(ctx, &st);
+    if (rc == -ENOMEM) {
         rzd_add(ctx, "page.cow", RZD_INFO,
                 "no buffer for the residency read, the section is skipped");
         return;
     }
-
-    if (rzd_scan_lines("/proc/self/smaps", cow_line, &st) < 0) {
-        rzd_blocked(ctx, "page.cow", "/proc/self/smaps", -errno);
-        free(st.vec);
+    if (rc < 0) {
+        rzd_blocked(ctx, "page.cow", "/proc/self/smaps", rc);
         return;
-    }
-    if (st.active) {
-        cow_warmth(&st);
-        cow_flush(&st);
     }
 
     if (st.dirty == 0)
@@ -171,6 +260,13 @@ void rzd_probe_page(struct rzd_ctx *ctx) {
                 "of them had instruction bytes stored into it after this process "
                 "inherited it",
                 st.segments);
+
+    if (st.relro_hits == 0)
+        rzd_add(ctx, "page.relro", RZD_INFO,
+                "%d relro segment(s) of zygote preloaded libraries hold %lu KiB of "
+                "private dirty page in total, so no code running in this process "
+                "wrote into a relocated pointer table",
+                st.relro_segments, st.relro_kib);
 
     /*
      * A function that has just returned has to leave its own page present,
@@ -275,4 +371,54 @@ void rzd_probe_page(struct rzd_ctx *ctx) {
             "%d key(s) created in this process, first %u last %u, contiguous %d, "
             "and %d of them already carried a thread value", made, first_key,
             last_key, contiguous, nonnull);
+}
+
+/*
+ * A reading of zero means nothing unless the same counter reports the nonzero
+ * case. The self test maps a page of its own, stores into it and then drops the
+ * write permission, which is the state a relocated range holds in the process
+ * that relocated it, and asks the counter whether it saw the store.
+ */
+bool rzd_relro_selftest(void) {
+    struct cow_state armed;
+    struct cow_state released;
+    size_t len = 8192;
+    void *page;
+    int fd;
+    int hits_armed = 0;
+    int hits_released = 1;
+    bool ok = false;
+
+    memset(&armed, 0, sizeof(armed));
+    memset(&released, 0, sizeof(released));
+
+    fd = (int)syscall(SYS_memfd_create, "rzd-relro-selftest", 0u);
+    if (fd < 0) return false;
+    if (ftruncate(fd, (off_t)len) != 0) {
+        close(fd);
+        return false;
+    }
+    page = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (page == MAP_FAILED) return false;
+
+    memset(page, 0x5a, len);
+    if (mprotect(page, len, PROT_READ) != 0) {
+        munmap(page, len);
+        return false;
+    }
+
+    relro_probe_start = (uintptr_t)page;
+    relro_probe_armed = true;
+    if (page_scan(NULL, &armed) == 0) hits_armed = armed.relro_hits;
+    relro_probe_armed = false;
+
+    munmap(page, len);
+    if (page_scan(NULL, &released) == 0) hits_released = released.relro_hits;
+
+    free(armed.vec);
+    free(released.vec);
+
+    if (hits_armed > 0 && hits_released == 0) ok = true;
+    return ok;
 }

@@ -2,7 +2,9 @@
     package="dev.rz.detector">
     <application
         android:name="dev.rz.detector.RzApp"
+        android:appComponentFactory="dev.rz.detector.RzFactory"
         android:label="RZDET"
+        android:zygotePreloadName="dev.rz.detector.RzPreload"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
             android:name="dev.rz.detector.MainActivity"
@@ -12,6 +14,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name="dev.rz.detector.IsoService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:useAppZygote="true" />
     </application>
 </manifest>
 

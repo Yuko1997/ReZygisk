@@ -10,7 +10,10 @@
 | :--- | :--- |
 | `AndroidManifest.xml` | 单 Activity，无权限声明，minSdk 29。Activity 与 Application 使用全限定名，便于改包名复用 |
 | `build.ps1` | 无 Gradle 构建：NDK clang 编 native、`javac` 加 `d8` 打包 dex、`aapt2` 链接清单、`zipalign` 与 `apksigner` 签名；`-PkgName` 与 `-ApkName` 产出同源异包名 APK。NDK 分别编 arm64-v8a 与 x86_64 两份 `librzdetector.so` 一起打包，物理机按 arm64 运行，x86_64 模拟器按原生 x86_64 运行 |
+| `src/dev/rz/detector/RzFactory.java` | `android:appComponentFactory` 指定的工厂。`instantiateClassLoader` 是 App 能执行代码的最早位置：类加载器刚建成，应用对象、内容提供者与本应用的 native 库都还不存在。它在这里读同一组内核计数，经 `nativeRun` 的第五个参数交给 native 侧，报为 `timing.prescan` |
 | `src/dev/rz/detector/RzApp.java` | `Application.attachBaseContext` 阶段加载 native 库、启动监控线程，并在 250 ms 后写一份早期 Java 快照 `java-early.txt` |
+| `src/dev/rz/detector/RzPreload.java` | `ZygotePreload` 实现，由 `android:zygotePreloadName` 指定。系统为这个包拉起 `app_zygote` 时在这个进程里执行，跑一遍 native 探针并把报告留在本进程内存；进程处于 zygote 角色时不做任何耗时之外的动作，也不创建线程 |
+| `src/dev/rz/detector/IsoService.java` | `isolatedProcess` + `useAppZygote` 服务。它由上面那个 `app_zygote` fork 出来，因此继承了探针写下的报告，用一次原始 binder 事务交回应用进程 |
 | `src/dev/rz/detector/JavaProbes.java` | 类加载器清点、线程栈外来源类、线程本地值、Application 回调、dex 元素清点、载荷类解析、堆转储类名解析 |
 | `src/dev/rz/detector/MainActivity.java` | 代码构建界面（状态大标题、阶段提示、关键判据、重新检测按钮），分两段触发检测，分别落盘 `report-quick.txt` 与 `report.txt` |
 | `src/main.c` | `JNI_OnLoad` 动态注册入口、自检、评分、报告输出（logcat tag `RZDET`，并按调用方给定的路径落盘） |
@@ -24,7 +27,7 @@
 | `src/probe_mount.c` | `mountinfo` 与 `mounts` 条目交叉校验、全量 statfs 类型校验、peer group 分布、fd 的 `mnt_id` 归因、root 管理器目录挂载与 KSU/APatch source 字符串 |
 | `src/probe_handshake.c` | `prctl` 控制握手、控制套接字连接、`/data/adb` 路径探测、`getpriority` UID 可见性 |
 | `src/probe_timing.c` | `mountinfo` 与 `mounts` 按字节归一化的读取耗时对比 |
-| `src/probe_birth.c` | 出生时钟：在本库载入的那一刻读出生线程的 `schedstat`、按线程计的缺页数、进程级自愿与非自愿切换次数、`VmHWM`/`VmRSS`/`VmPTE` 与进程年龄，以一条 `fork` 加 `execv` 的全新控制进程作同机对照；判据为 `timing.birth`，明细为 `timing.birthcpu`，自检为 `selftest.birth`；进程由 native bridge 执行时只报读数、不出判定 |
+| `src/probe_birth.c` | 出生时钟：在本库载入的那一刻读出生线程的 `schedstat`、按线程计的缺页数、进程级自愿与非自愿切换次数、`VmHWM`/`VmRSS`/`VmPTE` 与进程年龄，以一条 `fork` 加 `execv` 的全新控制进程作同机对照；判据为 `timing.birth`，明细为 `timing.birthcpu`，自检为 `selftest.birth`；第一个 Java 入口读到的同一组计数报为 `timing.prescan`，把本应用自己的载入代价从 fork 之后别人做的事里分出来；进程由 native bridge 执行时只报读数、不出判定 |
 | `src/probe_dexscan.c` | 匿名可读内存段扫描 dex 魔数，命中即 `dex.memory`；`process_vm_readv` 优先、`sigsetjmp` 保护 memcpy 兜底，预算 576 MB、单区 64 MB、块 256 KB；自检在子进程内执行且只扫自己种入的那一页，真实扫描耗尽预算时明写覆盖到第几区 |
 | `src/probe_global.c` | 不依赖注入的全局通道：进程名扫描、zygote 的 `comm` 命中后读其 `maps`、`NETLINK_SOCK_DIAG` 枚举、抽象套接字连接、init 视图、`/proc/net` 矩阵、系统属性、`/dev/socket`、root 二进制路径、fork 开销 |
 | `src/probe_zygote.c` | zygote 侧痕迹：`[stack]` 尾部的 JNI 定位器 lane 与 java 描述符、`cmdline`、`NSpid`、`Dumpable`、SELinux 域、`memfd` 陷阱描述符跨 fork 存活校验 |
@@ -273,9 +276,13 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 | 判据 | 等级 | 观测内容 |
 | :--- | :--- | :--- |
 | `page.cow` | STRONG | 核心库可执行段的 `Private_Dirty` 超过 4 KiB，即有人在本进程里向代码页存过指令字节 |
+| `page.relro` | STRONG | zygote 预加载库（`libc`、`libart`、`libandroid_runtime`、`libnativehelper`、`libbinder`、`linker64`）的 `r--p` 段私有脏页超过 4 KiB |
 | `page.mincore` | STRONG | 刚被调用过的 11 个 libc 函数，其所在页在 `mincore` 里读作不在内存 |
 | `page.tlskey` | INFO | 本进程可分配的 `pthread_key` 序列、是否连续、其中已有线程值的个数 |
 | `jni.table` | STRONG | `JNIEnv` 函数表里 32 个入口有任何一个落在 runtime 镜像之外 |
+| `selftest.relro` | STRONG | 自检失败：种入一块本进程写过的只读页之后，私有脏页计数读不到它 |
+| `timing.appzygote` | INFO | 本包 `app_zygote` 在 `doPreload` 之前的缺页数与唤醒次数 |
+| `timing.prescan` | INFO | 第一个 Java 入口（`instantiateClassLoader`）处的同一组计数，附本应用自身载入付出的增量 |
 
 这三条判据购买的是一种**无法在用户态回滚的内核记账**。写出站时内核把页从共享改成本进程私有并记账到 `Private_Dirty`，条目恢复字节或权限都不会把这个计数改回去；而可执行段又不会被 RELRO 正常写脏，所以该计数在代码段上非零只能是有人改过指令。`page.mincore` 走的是反方向：一个函数刚返回，它所在的页必然已经被换入，读到「不在内存」说明页表与刚执行的代码对不上。`page.tlskey` 与 `jni.table` 分别覆盖运行时的两张表，前者看分配位图有没有被用过又释放的痕迹，后者看入口指针有没有被换到别的镜像。
 
@@ -328,26 +335,31 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 | 项 | 内容 |
 | :--- | :--- |
-| 判据 | `timing.birth`：三个统计量合取，缺页守门、唤醒设地板、阻塞或比值确认。缺页越过 1750 页、被调度进来越过 40 次，且阻塞越过 36 次或「缺页 ÷ 对照 exec 缺页」越过 3760‰ 记 `STRONG`；缺页越过 1745 页、唤醒越过 36 次，且阻塞越过 32 次或比值越过 3720‰ 记 `WEAK`；其余 `INFO` 并给出全部读数 |
+| 判据 | `timing.birth`：缺页越过 1900 页单独即 `STRONG`；缺页越过 1755 页、被调度进来越过 52 次且阻塞越过 48 次亦 `STRONG`；缺页越过 1755 页、唤醒越过 44 次、阻塞越过 40 次记 `WEAK`；其余 `INFO` 并给出全部读数 |
 | 采样点 | `JNI_OnLoad` 的第一条语句，早于任何探针与任何自检 |
 | 采样路径 | `/proc/self/task/<gettid>/schedstat` 与 `/proc/self/task/<gettid>/stat`。`/proc/self` 指向线程组长，探测线程不是组长时读到的是别人的账 |
 | 控制进程 | `fork` 后立刻 `execv` 到 `/system/bin/sh -c "exit 0"`，用 `wait4` 取 `rusage`。`exec` 重建地址空间，这条路径不经过 zygote，给出的是本机此刻一条干净启动的价格 |
 | 桥接环境 | 本进程由 native bridge 执行 guest 指令时（映射表出现 `native_bridge`、`ndk_translation`、`houdini`、`berberis`、`libnb` 之一），只输出读数不出判定：桥接把一条 guest 指令展开成多条、把 guest libc 文本搬进翻译缓存，实测同一个应用在没有 loader 参与时也要付 13445 页，而本机一条干净 `exec` 只付 652 页，原生阈值在这里没有意义 |
 | 自检 | `selftest.birth` 按墙钟空转 30 ms，要求任务时钟与进程时钟同时前进；读不出增量记 `STRONG`，避免把「读不到」读成「没发生」 |
 | 辅助读数 | 同一时刻读 `CLOCK_PROCESS_CPUTIME_ID` 与 `CLOCK_THREAD_CPUTIME_ID`、`/proc/self/status` 的 `voluntary_ctxt_switches`、`VmHWM`、`VmRSS`、`VmPTE`，并用 `/proc/self/stat` 的 `starttime` 对 `CLOCK_BOOTTIME` 得出进程年龄。这几项只进 `timing.birthcpu` 明细，不计分 |
+| 早期采样 | `AppComponentFactory.instantiateClassLoader` 里用 `android.system.Os` 读 `schedstat`、按线程计的 `stat` 与 `status`，结果经 `nativeRun` 的第五个参数交给 native 侧解析，报为 `timing.prescan`。这一步早于本应用自己的 dex、native 库和第一条 runtime 线程：同一构建上，两个采样点之间固定只差 273–303 页与 9–16 次被调度 |
 
 空转必须跨过多个 tick：调度器在调度点上才把当前片折进计数，短于一个 tick 的空转读出来是零增量。`selftest.birth` 起初正是因此误报，短循环改成 30 ms 墙钟后通过。
 
-门的选取来自实测，本机三个安装态共三十一轮样本：
+早期采样点的读数在本机两个状态下低端重叠，因此只作观测面。同一构建的四轮对照：关闭态 `timing.prescan` 为 1437–1556 页 / 25–40 次被调度 / 22–36 次自愿切换，开启态为 1488–1520 页 / 36–71 次 / 34–62 次；开启态的最低一轮（36 次 / 34 次）落在关闭态最高一轮（40 次 / 36 次）之内。提前采样的收益是把本应用自己的载入代价摘出去，代价是这一步仍带着类加载器创建与清单解析，绝对量并没有降到「接近裸 fork」的量级。
+
+门的选取来自实测，本机四个构建状态共四十余轮样本：
 
 | 状态 | 缺页 | 唤醒 | 阻塞 | 比值‰ |
 | :--- | :--- | :--- | :--- | :--- |
-| 关 | 1684–1869 | 32–50 | 29–46 | 3614–4002 |
-| 开 | 1753–1959 | 43–62 | 40–61 | 3787–4194 |
+| 关（早期构建） | 1684–1715 | 32–50 | 29–46 | 3614–3692 |
+| 关（重装后构建） | 1789–1882 | 30–49 | 29–45 | 3844–4056 |
+| 开（早期构建） | 1753–1959 | 43–62 | 40–61 | 3787–4194 |
+| 开（本机构建） | 1760–1805 | 44–60 | 42–56 | 3799–3915 |
 
-两个带在缺页与比值上都重叠，靠的是两段各自被一个统计量挡住。重装同一个包把关闭态缺页抬到 1789–1869 页，落进开启态的带内，那一段由唤醒次数挡住：越过缺页门的六轮关闭态样本只被调度进来 32–35 次，开启态最少 43 次。缺页门 1750 页则挡住另外那一段，即 1684–1715 页、唤醒最多 50 次、阻塞最多 46 次的样本。开启态两头都过：缺页最少 1753 页，唤醒最少 43 次。
+四个带彼此重叠，缺页与比值都不能单独决定。重装一次同一个包，关闭态缺页从 1684–1715 页抬到 1789–1882 页，比值从 3614–3692‰ 抬到 3844–4056‰，两端全部落进开启态的带内；把比值当独立见证时，本机在关闭态上直接误报过 40 分。挡住抬升那一段的是唤醒次数与阻塞次数：越过缺页门的关闭态样本只被调度进来 30–49 次、阻塞 29–45 次，而开启态本机构建是 44–60 次唤醒与 42–56 次阻塞。1900 页以上的缺页只在多模块配置下出现过（2090–2135 页），因此那一段单独计分，其余样本要三个统计量同时越过才算。
 
-阻塞次数与比值只作确认，用来保证多出来的缺页确实伴随等待与让出，而不是一段纯 CPU 的冷缓存填充。早期版本让唤醒次数或阻塞次数任一单独确认，模块集收缩到一个后一轮开启态样本以 1776 页 / 46 次唤醒 / 41 次阻塞落空，另一轮以 1768 页 / 43 次唤醒 / 39 次阻塞停住；改成三项合取后，三个安装态的十轮开启态样本全部 `STRONG`，十四轮关闭态样本全部 0 分。
+单模块配置在本机构建上的余量很薄：开启态 1760–1805 页、44–60 次唤醒，关闭态 1682–1698 页、35–49 次唤醒，只有阻塞次数（42–56 对 34–45）稳在高侧。因此本机构建下有的开启态轮次落在 `WEAK`（10 分，`HINTS_ONLY`），有的落在 `STRONG`（40 分），关闭态全部 0 分。缺页单路门 1900 页保住的是多模块那一档的检出，不追求单模块每一轮都满分。
 
 **对照实验**：同一台设备，`znctl disable-zygisk true` 与 `false` 各切换后重启，每次开机连续 `am force-stop` 加 `am start` 采样。A 为 loader 在 zygote 内（`inject_state:1`、`zygote_states:2`），B 为关闭态（`inject_state:5`、`zygote_states:0`）。共两个开机世代，A 侧 7 轮、B 侧 5 轮，两边各含一轮开机后首次冷启动。
 
@@ -366,6 +378,15 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 | B（3 轮，`inject_state:5`） | 1693–1708 | 36–51 | 3/3 `CLEAN`，`self_score=0` |
 
 A 侧阻塞次数 58–66 次。复原后再测一轮（开机后首次启动）得 1810 页 / 112 次唤醒 / 71 次阻塞，仍判 `STRONG`。缺页两组不重叠，间隔 382 页；本轮注入态整体比上一世代高约 70 页，门的余量主要来自 B 侧上沿（1748 页）与 1770 页之间的距离。
+
+同机构建换成带早期采样点的版本后重测（各 4 轮，两边都含一轮开机后首次冷启动）：
+
+| 状态 | 本线程缺页 | 被调度进来 | 阻塞 | 早期采样（页 / 被调度 / 自愿切换） | 判定 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| A（4 轮，`inject_state:1`） | 1769–1794 | 45–87 | 43–73 | 1488–1520 / 36–71 / 34–62 | 3 轮 `STRONG`（`self_score=40`，`SUSPICIOUS`）、1 轮 `WEAK`（10 分） |
+| B（4 轮，`inject_state:5`） | 1727–1859 | 35–51 | 22–41 | 1437–1556 / 25–40 / 22–36 | 4/4 `CLEAN`，`self_score=0` |
+
+这一构建上缺页计数反了向：关闭态读到 1727–1859 页，开启态 1769–1794 页，两侧互相包含。判定实际由两个调度计数承担，缺页地板 1755 只起守门作用——开机后首次冷启动那轮关闭态缺页 1727、被调度 51 次，正是被这道地板挡下的。A 侧最低那一轮是 1779 页 / 45 次被调度 / 43 次阻塞，只到 `WEAK`。
 
 模拟器对照（`emulator-5554`，Android 17 / x86_64，KernelSU，Zygisk Next 1.5.3，作用域内有 `zygisk_lsposed`、`zygisk-sui`、`zygisk_fusehide`，检测器本身不在任何模块的作用域内）：
 
@@ -389,6 +410,7 @@ x86_64 上一条干净的 `exec` 只付 436–449 页，而 zygote fork 出来�
 - **`mountinfo` 与 `mounts` 的耗时比值**：`mountinfo` 每条记录的解码量本来就高于 `mounts`，比值缺少跨机型可比基线。现只输出测量值，不计分。
 - **另起子进程当计时参照**：从本进程 `fork` 出的子进程继承同一套映射与 hook，用它给本进程的系统调用计时，两者差不出东西。改为读内核在 fork 时就已清零的计数，即 `timing.birth`。
 - **单路阈值与三路取或**：出生时钟的读数各自都会随开机世代漂移，任一路单独设阈值都会既漏检又误报；三路取或又会被开机后首次启动推高的唤醒次数带偏，那一轮干净样本的唤醒次数是 84 与 109，比注入态的多数轮次还高。现以缺页数守门、唤醒次数设地板、阻塞次数或对照比值确认，三项必须同时成立。
+- **早期采样点当判据**：`instantiateClassLoader` 处的读数把本应用自己的载入代价摘了出去，但最低的一轮开启态样本（36 次被调度 / 34 次自愿切换）仍落在关闭态最高样本（40 次 / 36 次）之内，做成阈值就会在关闭态上误报。现只报 `timing.prescan`，用来证明代价发生在探测库载入之前，不参与评分。
 - **缺页数除以对照 exec 缺页作门**：比值在本机重装前是干净的分离量，关闭态 3614–3692‰、开启态 3787–4187‰；重装后关闭态升到 3847–4002‰，与开启态重叠。比值因此只作确认项，且只在唤醒地板已经越过时才有意义。
 - **单见证判据**：早期版本「缺页门 + 唤醒或阻塞任一」。模块集收缩到一个之后，一轮开启态样本以 1776 页 / 46 次唤醒 / 41 次阻塞落空，另一轮以 1768 页 / 43 次唤醒 / 39 次阻塞停住。现改为缺页门、唤醒地板、阻塞或比值三项合取。
 - **`/proc/self/io` 与 `VmPTE`**：前者在 `untrusted_app` 域下被 SELinux 拒绝，`/proc/uptime` 同样被拒；后者两组重叠且单侧波动达 48 KiB。现只把可读的部分留在 `timing.birthcpu` 明细里，不参与判定。
@@ -410,14 +432,32 @@ x86_64 上一条干净的 `exec` 只付 436–449 页，而 zygote fork 出来�
 - **`mincore` 与 `smaps` 的交叉校验**：`mincore` 对文件页回答的是「该页在 page cache 里」，`smaps` 的 `Rss` 回答的是「该页在本进程页表里」，两者本来不是同一件事，逐段比较在真机上一次报出 13 个假差异。现只保留单向不变式：刚执行过的页必须存在。
 - **挂载拓扑编号断层**：`mount.peergap` 统计挂载 id 与 peer group id 的缺号。真机同一个 boot 的连续三次启动分别读到大 max 29413、29413、18322，缺号数 0 到 3383 不等，说明读到的是每个进程命名空间被创建时的编号切片，不是注入留下的断层。该通道已移除。
 - **同核归一化时序比率**：`timing.ratio` 把线程绑到单核，用 `syscall(SYS_getpid)` 作基准，取 9 轮 2000 次调用的中位数比值。真机上 ZN 开启侧 `R(stat)` 为 590% 与 602%，关闭侧同一 boot 内两轮为 569% 与 441%，相邻两轮就差 128 个百分点，跨 boot 又在 451–602% 之间跳动；效应小于噪声。该通道已移除。
+- **`r--p` 段的私有脏页**：`page.cow` 只取带执行位的段，`page.relro` 补上 zygote 预加载库的 `r--p` 段。起初把所有非可写段一起算，模拟器上 `/vendor/lib64/libc++.so` 的 `r--p` 段稳定报 32 KiB，那是本进程 `dlopen` 时链接器写 RELRO 的代价；`page.relro` 因此只认 `libc`、`libart`、`libandroid_runtime`、`libnativehelper`、`libbinder`、`linker64` 这六个在 fork 之前就完成重定位的库。
+- **RELRO 通道实测阴性**：`selftest.relro` 种入一块本进程写过的只读页，计数能读到 4 KiB 以上、释放后回到 0，说明探针有效；同一探针在 ZN 开启与关闭两侧都读到 12 段、0 KiB。ZN 在作用域外没有回写任何 PLT/GOT，这条通道在当前实现上没有信号。
+- **`/proc/self/io`**：Android 16 的 `untrusted_app` 域下 `open` 直接 `EACCES`，`timing.birthio` 只报 `blocked`。Binder 流量走 `ioctl`，本就不计入 `syscr`/`syscw`，这条读数在可用设备上也只能覆盖读写型加载器。
+- **把 app_zygote 的出生读数做成判据**：读数随安装态漂移，关闭态 1017–1151 页、开启态 1090–1225 页，两个带互相包含。现降为 `INFO`，只作为「探针能进 zygote 作用域」的证据。
 - **`maps.inode` 的 inode 解析**：`/proc/self/maps` 的 inode 字段是十进制，早期版本按 `%lx` 读取，`3493866` 被读成 `55130214`，凡进入非 allowlist 路径比对的映射都必然与 `stat` 不符，`89b9ac28` 上一轮报出 3 条 `STRONG`。现按 `%lu` 解析；真机与模拟器上逐条比对文件映射（40 条与 38 条），十进制解析全部等于 `st_ino`，十六进制全部不等。
 - **堆内类名只按应用 loader 判定**：平台预载的 OEM jar 不在应用 loader 链上，其类常驻堆内而按名解析失败，`89b9ac28` 上 `com.qti.tcmclient.DpmTcmClient` 与其 `TcmReceiver` 被判成外部载荷，单条 `DECISIVE` 把没有注入的进程推成 `HIGH_RISK`。现对预载包前缀只计条目并在明细里列出，其余不可解析名字仍记 `DECISIVE`。
+
+## app_zygote
+
+包里声明了 `android:zygotePreloadName` 与一个 `isolatedProcess` + `useAppZygote` 服务，于是每次检测都会让系统为这个包先 fork 一个专属的 `app_zygote`，`doPreload` 在这个进程里跑同一套 native 探针。
+
+| 项 | 内容 |
+| :--- | :--- |
+| 触发 | `bindService` 到 `IsoService`，系统先 `nativeForkAppZygote` 再 `AppZygoteInit` 调用 `ZygotePreload.doPreload` |
+| 采样点 | `doPreload` 内的 `nativeRun`，此时进程只有主线程，ActivityThread 与 `bindApplication` 都未执行 |
+| 回传 | `app_zygote` 看不到本包的数据目录（该目录挂在应用的挂载命名空间里），改名换路径都写不进去；由它 fork 出的隔离服务继承报告所在的匿名内存，再用一次原始 binder 事务把字符串交回应用进程，应用写 `appzygote.txt` |
+| 单线程约束 | `Runtime::PreZygoteFork` 要求线程表只剩主线程，多一条 ART 线程就 `CHECK` 失败、隔离服务永远起不来。`MainActivity` 的静态块因此在 zygote 角色下不启动监控线程，`RzApp` 也不做早期快照 |
+| 判据 | `timing.appzygote` 只报读数。本机实测：关闭态 1017 / 1017 / 1022 页（一个安装态）与 1114 / 1151 页（下一个），开启态 1186 / 1188 / 1225 页（前一个）与 1090 页（后一个）。读数随安装态漂移的幅度大于 loader 加入的幅度，做成阈值就会先误报自己 |
+
+这条通道的价值不在计分而在观测面：它把探针放进了 ZN 作用域内的进程，进程里只有 runtime 与这个 hook。本机两种状态下 `module.anon`、`maps.coverage`、`zygisk.env` 读数一致，说明 ZN 在 `app_zygote` 里同样做完整清理，没有留下进程内信号。
 
 ## 观测边界
 
 应用上下文能读到的注入证据集中在自己身上：`/proc/self/*`、自身内存、自身描述符与自身的 Java 运行时。模块树内的可执行映射（`module.form`）落在这一面内，作用面等于模块的注入作用域，落在作用域外的进程没有对应的进程内信号。Java 侧与内存侧把证据转移到堆、匿名内存与文本段，`java.heap`、`dex.memory`、`mem.text` 系列因此在作用域外仍然有效。
 
-`timing.birth` 是唯一在作用域外仍然有效的进程内判据：它读的不是映射、不是指针、不是字符串，而是本进程在载入检测库之前花掉的代价。模块把载荷完整清理掉，代价仍然付过。
+`timing.birth` 是唯一在作用域外仍然有效的进程内判据：它读的不是映射、不是指针、不是字符串，而是本进程在载入检测库之前花掉的代价。模块把载荷完整清理掉，代价仍然付过。它的边界同样明确：这个代价里也包含本应用自己的 dex 与镜像页，构建一变基线就跟着动，因此判据只在缺页越过 1900 页、或三个调度统计量同时越过时成立，单模块 ZN 在本机构建上有时只落到 `WEAK`。
 
 页表与运行时表这一组（`page.cow`、`page.mincore`、`page.tlskey`、`jni.table`）的作用面相反：它们要求载荷**已经进到本进程里**。真机上 ZN 开启与关闭两侧读数逐字相同——12 段可执行核心库零私有脏页、11 个刚调用过的函数全部驻留、24 个 `pthread_key` 从同一编号连续分配、32 个 JNI 入口全部落在 runtime 镜像内。作用域外的进程里这些量本来就该是空的，所以它们在 ZN 两侧不产生差别，但也不需要任何基线：一旦有人改过代码字节、换过 JNI 入口或分发过 TLS 键，对应判据直接点亮。
 

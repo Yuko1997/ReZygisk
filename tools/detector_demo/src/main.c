@@ -288,6 +288,15 @@ static void selftest(struct rzd_ctx *ctx, const char *out_path, int deep) {
                 "anonymous image scanner cannot read a planted dynamic string "
                 "table naming the Zygisk loader, a negative scan proves nothing");
 
+    if (rzd_relro_selftest())
+        rzd_add(ctx, "selftest.relro", RZD_INFO,
+                "the private dirty counter reports a planted read only page this "
+                "process stored into, and returns to zero after release");
+    else
+        rzd_add(ctx, "selftest.relro", RZD_STRONG,
+                "the private dirty counter cannot see a planted read only page "
+                "this process stored into, so a clean reading proves nothing");
+
     {
         unsigned long long spent_ns = 0;
         unsigned long long spent_us = 0;
@@ -388,17 +397,122 @@ static void write_report(const char *path, const char *report) {
 
     if (!path || !*path) return;
     fp = fopen(path, "we");
-    if (!fp) return;
+    if (!fp) {
+        char note[192];
+
+        snprintf(note, sizeof(note), "report not written to %s: %s", path,
+                 strerror(errno));
+        __android_log_write(ANDROID_LOG_WARN, RZD_TAG, note);
+        return;
+    }
     fputs(report, fp);
     fclose(fp);
 }
 
+/*
+ * The preload hook runs in the app zygote, which cannot reach this package's
+ * data directory: that directory is mounted into the application's namespace,
+ * not into the zygote's. The report therefore stays in this process's memory,
+ * and the isolated service forked from the same zygote inherits a copy of it.
+ */
+static char *preload_report;
+
+static jstring native_preload_report(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return (*env)->NewStringUTF(env, preload_report ? preload_report : "");
+}
+
+/*
+ * The preload hook of this app runs in a process the system gave a zygote role
+ * on purpose, and that process must not start threads of its own before the
+ * system forks a child from it. The role check is therefore exposed to the
+ * application class, which skips its watchers there.
+ */
+static jboolean native_zygote_role(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return rzd_in_zygote_domain() ? JNI_TRUE : JNI_FALSE;
+}
+
+/*
+ * The number of pages a non zero digit run ends at, scanning back from the
+ * token that follows it. Birth lines carry several figures and the only stable
+ * anchor is the unit that follows each one.
+ */
+static bool figure_before(const char *line, const char *token,
+                          unsigned long *out) {
+    const char *p = token;
+    const char *digits;
+    char buf[24];
+    size_t len;
+
+    if (!line || !token) return false;
+    while (p > line && p[-1] == ' ') p--;
+    digits = p;
+    while (digits > line && digits[-1] >= '0' && digits[-1] <= '9') digits--;
+    len = (size_t)(p - digits);
+    if (len == 0 || len >= sizeof(buf)) return false;
+    memcpy(buf, digits, len);
+    buf[len] = '\0';
+    *out = strtoul(buf, NULL, 10);
+    return true;
+}
+
+/*
+ * An app zygote holds nothing but the runtime and this hook, so its birth count
+ * prices whatever ran inside it between the fork and the hook. Measured here it
+ * did not separate the two states: the loader off read 1017, 1017, 1022 pages on
+ * one install and 1114, 1151 on the next, while the loader on read 1186, 1188
+ * and 1225 on the first install and 1090 on the second. The band moves with the
+ * install state by more than the loader adds, so this reading is reported and
+ * never scored.
+ */
+static void app_zygote_finding(struct rzd_ctx *ctx, const char *text) {
+    char line[400];
+    const char *p;
+    const char *end;
+    unsigned long faults = 0;
+    unsigned long majflt = 0;
+    unsigned long runs = 0;
+    size_t len;
+
+    if (!text || !(p = strstr(text, "timing.birth: birth thread"))) {
+        rzd_add(ctx, "timing.appzygote", RZD_INFO,
+                "the app zygote this package started reported no birth reading");
+        return;
+    }
+    end = strchr(p, '\n');
+    len = end ? (size_t)(end - p) : strlen(p);
+    if (len >= sizeof(line)) len = sizeof(line) - 1;
+    memcpy(line, p, len);
+    line[len] = '\0';
+
+    p = strstr(line, " over ");
+    if (p) (void)sscanf(p, " over %lu+%lu faults", &faults, &majflt);
+    if (faults == 0 ||
+        !figure_before(line, strstr(line, "run(s)"), &runs)) {
+        rzd_add(ctx, "timing.appzygote", RZD_INFO,
+                "the app zygote birth line carries no parsable count: %s", line);
+        return;
+    }
+
+    rzd_add(ctx, "timing.appzygote", RZD_INFO,
+            "the app zygote this package started faulted %lu pages over %lu run(s) "
+            "before its own first line; the same reading spanned 1017 to 1225 "
+            "pages across two install states on this device with the loader in "
+            "either state, so the figure is recorded and does not decide",
+            faults, runs);
+}
+
 static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
-                          jstring java_report, jint stage) {
+                          jstring java_report, jint stage,
+                          jstring app_zygote, jstring early) {
     struct rzd_ctx ctx;
     char *report;
     const char *path = NULL;
     const char *java = NULL;
+    const char *zapp = NULL;
+    const char *pre = NULL;
     int deep = stage != 0;
 
     (void)cls;
@@ -406,16 +520,23 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
     ctx.uid = getuid();
     ctx.pid = getpid();
     ctx.ppid = getppid();
+    ctx.in_app_zygote = rzd_in_zygote_domain();
 
     if (out_path) path = (*env)->GetStringUTFChars(env, out_path, NULL);
     if (java_report) java = (*env)->GetStringUTFChars(env, java_report, NULL);
+    if (app_zygote) zapp = (*env)->GetStringUTFChars(env, app_zygote, NULL);
+    if (early) pre = (*env)->GetStringUTFChars(env, early, NULL);
 
+    rzd_prescan_store(pre);
     rzd_history(&ctx);
     rzd_probe_family(&ctx);
     rzd_probe_nya(&ctx);
     selftest(&ctx, path, deep);
     run_all(&ctx, deep, env);
+    if (!ctx.in_app_zygote) app_zygote_finding(&ctx, zapp);
     if (java) collect_java(&ctx, java);
+    if (early) (*env)->ReleaseStringUTFChars(env, early, pre);
+    if (app_zygote) (*env)->ReleaseStringUTFChars(env, app_zygote, zapp);
     if (java_report) (*env)->ReleaseStringUTFChars(env, java_report, java);
 
     report = build_report(&ctx, deep);
@@ -426,6 +547,11 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
 
     log_report(report);
     write_report(path, report);
+
+    if (ctx.in_app_zygote) {
+        free(preload_report);
+        preload_report = strdup(report);
+    }
 
     if (path) (*env)->ReleaseStringUTFChars(env, out_path, path);
     if (ctx.mounts) rzd_free_mountinfo(ctx.mounts);
@@ -439,7 +565,7 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
-    JNINativeMethod methods[1];
+    JNINativeMethod methods[3];
     JNIEnv *env = NULL;
     jclass cls;
 
@@ -447,12 +573,20 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
 
     methods[0].name = "nativeRun";
-    methods[0].signature = "(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;";
+    methods[0].signature =
+        "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;"
+        "Ljava/lang/String;)Ljava/lang/String;";
     methods[0].fnPtr = (void *)native_run;
+    methods[1].name = "nativeIsZygoteRole";
+    methods[1].signature = "()Z";
+    methods[1].fnPtr = (void *)native_zygote_role;
+    methods[2].name = "nativePreloadReport";
+    methods[2].signature = "()Ljava/lang/String;";
+    methods[2].fnPtr = (void *)native_preload_report;
 
     cls = (*env)->FindClass(env, "dev/rz/detector/MainActivity");
     if (!cls) return JNI_ERR;
-    if ((*env)->RegisterNatives(env, cls, methods, 1) != 0) return JNI_ERR;
+    if ((*env)->RegisterNatives(env, cls, methods, 3) != 0) return JNI_ERR;
 
     rzd_birth_capture();
     rzd_start_family();

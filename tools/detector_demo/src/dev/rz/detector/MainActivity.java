@@ -4,10 +4,16 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
+import android.os.Parcel;
 import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
@@ -26,7 +32,13 @@ import java.util.List;
 public class MainActivity extends Activity {
     static {
         System.loadLibrary("rzdetector");
-        JavaProbes.startWatch();
+        /*
+         * The app zygote has to stay single threaded until the system forks a
+         * child from it, and the runtime refuses that fork outright once a
+         * second thread exists. This class is loaded there by the preload hook,
+         * so the watcher only starts outside a zygote role.
+         */
+        if (!nativeIsZygoteRole()) JavaProbes.startWatch();
     }
 
     private static final int BG = 0xFF0E1116;
@@ -81,7 +93,10 @@ public class MainActivity extends Activity {
         }
     };
 
-    private static native String nativeRun(String outPath, String javaReport, int stage);
+    static native String nativeRun(String outPath, String javaReport, int stage,
+                                   String appZygoteReport, String earlyReport);
+    static native boolean nativeIsZygoteRole();
+    static native String nativePreloadReport();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -238,6 +253,7 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 long t0 = System.currentTimeMillis();
+                startAppZygote();
                 final String quick = runStage(0, "report-quick.txt");
                 long wait;
                 final String full;
@@ -268,6 +284,110 @@ public class MainActivity extends Activity {
         }, "rzdet-main").start();
     }
 
+    private static final long APP_ZYGOTE_WAIT_MS = 12000L;
+    private static final int APP_ZYGOTE_CODE_REPORT = 1;
+
+    private volatile IBinder appZygoteBridge;
+    private volatile String appZygoteReport;
+
+    private final ServiceConnection appZygote = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            appZygoteBridge = binder;
+            Log.i("RZDET", "app zygote service connected");
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            appZygoteBridge = null;
+        }
+    };
+
+    /*
+     * Binding an isolated service of this package makes the system fork an app
+     * zygote first, and the preload hook runs there while almost nothing else
+     * lives in the process. That zygote cannot write into this package's data
+     * directory, because the directory is mounted into this process's namespace
+     * and not into the zygote's. The isolated service forked from the same
+     * zygote inherits the report with the rest of the address space and hands
+     * it over through a binder transaction, which is the one channel the system
+     * keeps open between these two processes.
+     */
+    private void startAppZygote() {
+        File out = appZygoteFile();
+        String text = "";
+        long deadline;
+        boolean bound = false;
+
+        try {
+            bound = bindService(new Intent(this, IsoService.class), appZygote,
+                    Context.BIND_AUTO_CREATE);
+        } catch (Throwable t) {
+            Log.w("RZDET", "app zygote bind threw: " + t);
+        }
+
+        deadline = System.currentTimeMillis() + APP_ZYGOTE_WAIT_MS;
+        while (appZygoteBridge == null && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(200L);
+            } catch (InterruptedException ignored) {
+            }
+        }
+
+        if (appZygoteBridge != null) {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+
+            try {
+                appZygoteBridge.transact(APP_ZYGOTE_CODE_REPORT, data, reply, 0);
+                text = reply.readString();
+            } catch (Throwable t) {
+                Log.w("RZDET", "app zygote transaction failed: " + t);
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
+        }
+
+        if (text != null && text.length() > 0) writeText(out, text);
+        appZygoteReport = text;
+
+        Log.i("RZDET", "app zygote bound=" + bound + " chars="
+                + (text == null ? -1 : text.length()) + " file="
+                + out.getAbsolutePath() + " length=" + out.length());
+
+        if (bound) {
+            try {
+                unbindService(appZygote);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private File appZygoteFile() {
+        File dir = getExternalFilesDir(null);
+
+        return new File(dir == null ? getFilesDir() : dir, "appzygote.txt");
+    }
+
+    private void writeText(File file, String text) {
+        java.io.FileOutputStream stream = null;
+
+        try {
+            stream = new java.io.FileOutputStream(file);
+            stream.write(text.getBytes("UTF-8"));
+        } catch (Throwable t) {
+            Log.w("RZDET", "app zygote report not written: " + t);
+        } finally {
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     /*
      * Deep probes dump a 62 MB heap image and sweep several hundred megabytes of
      * anonymous memory, so they run on a second pass. The first pass has to land
@@ -277,7 +397,8 @@ public class MainActivity extends Activity {
         File dir = getExternalFilesDir(null);
         String path = dir == null ? "" : new File(dir, name).getAbsolutePath();
         String javaReport = JavaProbes.run((android.app.Application) getApplication());
-        String report = nativeRun(path, javaReport, stage);
+        String report = nativeRun(path, javaReport, stage, appZygoteReport,
+                RzFactory.early());
 
         Log.i("RZDET", "stage=" + stage + " written to " + path + " chars=" + report.length());
         return report;

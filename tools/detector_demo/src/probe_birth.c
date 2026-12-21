@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -42,6 +43,16 @@ struct rzd_birth {
     unsigned long age_ms;
     int status_err;
     int age_err;
+    unsigned long thr_nvcsw;
+    unsigned long thr_nivcsw;
+    unsigned long thr_minflt;
+    unsigned long thr_majflt;
+    int thr_err;
+    unsigned long long io_rchar;
+    unsigned long long io_wchar;
+    unsigned long long io_syscr;
+    unsigned long long io_syscw;
+    int io_err;
     bool sched_ok;
     bool valid;
 };
@@ -62,10 +73,10 @@ struct rzd_birth {
  * gate, after it the arrival count stays below the floor. A verdict therefore
  * needs all of them, and none of them decides alone.
  */
-#define RZD_BIRTH_FAULTS_STRONG 1750u
-#define RZD_BIRTH_RUNS_FLOOR 40u
-#define RZD_BIRTH_YIELDS_STRONG 36u
-#define RZD_BIRTH_RATIO_STRONG 3760u
+#define RZD_BIRTH_FAULTS_STRONG 1755u
+#define RZD_BIRTH_FAULTS_ALONE 1900u
+#define RZD_BIRTH_RUNS_FLOOR 52u
+#define RZD_BIRTH_YIELDS_STRONG 48u
 /*
  * The witnesses price three different kinds of work. The fault count carries
  * the loader's bulk: pages it touched to decide the child's scope and to run
@@ -86,17 +97,38 @@ struct rzd_birth {
  * cleared.
  */
 /*
- * A launch that misses one counter still lands as a hint: the weak band keeps a
- * lower floor and a lower ratio, and the reinstall showed why it has to stay
- * under the strong floor. Those launches faulted 1789 to 1816 pages, which
- * clears the fault gate, while arriving 32 to 35 times, and the arrival floor
- * is the counter that kept them out.
+ * A launch that misses the strong pair still lands as a hint. The weak floors
+ * sit above every loader-off sample of both install states, including the 1704
+ * page launch that arrived 50 times and blocked 46 times on a quiet boot: that
+ * one clears any floor built from scheduling alone, so the fault count has to
+ * clear 1755 before the other two are consulted.
  */
-#define RZD_BIRTH_FAULTS_WEAK 1745u
-#define RZD_BIRTH_RUNS_FLOOR_WEAK 36u
-#define RZD_BIRTH_YIELDS_WEAK 32u
-#define RZD_BIRTH_RATIO_WEAK 3720u
+#define RZD_BIRTH_FAULTS_WEAK 1755u
+#define RZD_BIRTH_RUNS_FLOOR_WEAK 44u
+#define RZD_BIRTH_YIELDS_WEAK 40u
 
+/*
+ * The same counters, read from the earliest Java hook instead of from
+ * JNI_OnLoad. At that point this process has not mapped its own native library,
+ * has not verified its own dex and has not started a runtime thread, so the
+ * figures price the fork hand-over and whatever ran inside the child before it,
+ * with this application's own weight left out.
+ */
+struct rzd_prescan {
+    unsigned long minflt;
+    unsigned long majflt;
+    unsigned long runs;
+    unsigned long vsize_kib;
+    unsigned long rss_pages;
+    unsigned long yields;
+    unsigned long preempts;
+    bool stat_ok;
+    bool sched_ok;
+    bool status_ok;
+    bool seen;
+};
+
+static struct rzd_prescan prescan;
 static struct rzd_birth birth;
 
 /*
@@ -279,8 +311,37 @@ static int read_age_ms(unsigned long *out_ms) {
     return 0;
 }
 
+/*
+ * /proc/self/io counts the read and write calls this process made, and binder
+ * traffic goes through ioctl, which those counters do not see at all. A loader
+ * that reads its own configuration for every child, or that talks to its daemon
+ * over a pipe or a socket, leaves a count here on a process that has not opened
+ * a file of its own yet.
+ */
+static int read_io(unsigned long long *rchar, unsigned long long *wchar,
+                   unsigned long long *syscr, unsigned long long *syscw) {
+    char buf[512];
+    size_t len = 0;
+    const char *p;
+    int rc;
+
+    *rchar = 0;
+    *wchar = 0;
+    *syscr = 0;
+    *syscw = 0;
+    rc = rzd_slurp("/proc/self/io", buf, sizeof(buf) - 1, &len);
+    if (rc < 0) return rc;
+    buf[len] = '\0';
+    if ((p = strstr(buf, "rchar:")) != NULL) *rchar = strtoull(p + 6, NULL, 10);
+    if ((p = strstr(buf, "wchar:")) != NULL) *wchar = strtoull(p + 6, NULL, 10);
+    if ((p = strstr(buf, "syscr:")) != NULL) *syscr = strtoull(p + 6, NULL, 10);
+    if ((p = strstr(buf, "syscw:")) != NULL) *syscw = strtoull(p + 6, NULL, 10);
+    return 0;
+}
+
 void rzd_birth_capture(void) {
     struct rusage ru;
+    struct rusage tr;
 
     memset(&birth, 0, sizeof(birth));
     memset(&ru, 0, sizeof(ru));
@@ -306,6 +367,92 @@ void rzd_birth_capture(void) {
                                    &birth.pte_kib);
     birth.age_err = read_age_ms(&birth.age_ms);
     birth.valid = birth.valid || birth.sched_ok;
+    memset(&tr, 0, sizeof(tr));
+    birth.thr_err = getrusage(RUSAGE_THREAD, &tr);
+    if (birth.thr_err == 0) {
+        birth.thr_nvcsw = (unsigned long)tr.ru_nvcsw;
+        birth.thr_nivcsw = (unsigned long)tr.ru_nivcsw;
+        birth.thr_minflt = (unsigned long)tr.ru_minflt;
+        birth.thr_majflt = (unsigned long)tr.ru_majflt;
+    }
+    birth.io_err = read_io(&birth.io_rchar, &birth.io_wchar, &birth.io_syscr,
+                           &birth.io_syscw);
+}
+
+static const char *prescan_line(const char *text, const char *tag) {
+    size_t n = strlen(tag);
+    const char *p = text;
+
+    while (*p) {
+        if (strncmp(p, tag, n) == 0 && p[n] == '=') return p + n + 1;
+        p = strchr(p, '\n');
+        if (!p) return NULL;
+        p++;
+    }
+    return NULL;
+}
+
+static size_t prescan_tokens(const char *line, unsigned long *out, size_t cap) {
+    char tok[32];
+    size_t n = 0;
+    size_t ti;
+
+    while (*line && *line != '\n' && n < cap) {
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line == 0 || *line == '\n') break;
+        ti = 0;
+        while (*line && *line != ' ' && *line != '\t' && *line != '\n' &&
+               ti + 1 < sizeof(tok))
+            tok[ti++] = *line++;
+        tok[ti] = 0;
+        out[n++] = strtoul(tok, NULL, 10);
+    }
+    return n;
+}
+
+void rzd_prescan_store(const char *text) {
+    unsigned long v[24];
+    const char *sched;
+    const char *stat;
+    const char *hit;
+    size_t n;
+
+    memset(&prescan, 0, sizeof(prescan));
+    if (!text || !*text) return;
+    prescan.seen = true;
+
+    sched = prescan_line(text, "sched");
+    if (sched) {
+        n = prescan_tokens(sched, v, 3);
+        if (n >= 3) {
+            prescan.runs = v[2];
+            prescan.sched_ok = true;
+        }
+    }
+
+    stat = prescan_line(text, "stat");
+    if (stat) {
+        const char *p = strchr(stat, ')');
+
+        if (p) {
+            n = prescan_tokens(p + 1, v, 24);
+            if (n >= 22) {
+                prescan.minflt = v[7];
+                prescan.majflt = v[9];
+                prescan.vsize_kib = v[20];
+                prescan.rss_pages = v[21];
+                prescan.stat_ok = true;
+            }
+        }
+    }
+
+    hit = strstr(text, "\nnonvoluntary_ctxt_switches:");
+    if (hit) prescan.preempts = strtoul(hit + 28, NULL, 10);
+    hit = strstr(text, "\nvoluntary_ctxt_switches:");
+    if (hit) {
+        prescan.yields = strtoul(hit + 25, NULL, 10);
+        prescan.status_ok = true;
+    }
 }
 
 /*
@@ -348,7 +495,6 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
     unsigned long ratio_x1000;
     int rc;
     bool gate;
-    bool witness;
 
     if (!birth.valid) {
         rzd_blocked(ctx, "timing.birth", "/proc/self/schedstat", -ENOENT);
@@ -376,12 +522,50 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
             "and %lld ns on its other threads, yielded %lu time(s) and lost the "
             "cpu %lu time(s) before the first line; peak rss %lu KiB against "
             "%lu KiB now over %lu KiB of page tables; age %lu ms (status %d, "
-            "age %d)",
+            "age %d); this thread alone made %lu voluntary and %lu involuntary "
+            "switch(es) over %lu+%lu fault(s) (rc %d)",
             birth.thr_cpu_ns,
             (long long)birth.proc_cpu_ns - (long long)birth.thr_cpu_ns,
             birth.yield_count, birth.preempt_count, birth.hwm_kib,
             birth.rss_kib, birth.pte_kib, birth.age_ms, birth.status_err,
-            birth.age_err);
+            birth.age_err, birth.thr_nvcsw, birth.thr_nivcsw, birth.thr_minflt,
+            birth.thr_majflt, birth.thr_err);
+
+    if (birth.io_err == 0)
+        rzd_add(ctx, "timing.birthio", RZD_INFO,
+                "this process read %llu byte(s) in %llu call(s) and wrote %llu "
+                "byte(s) in %llu call(s) before the first line",
+                birth.io_rchar, birth.io_syscr, birth.io_wchar, birth.io_syscw);
+    else
+        rzd_blocked(ctx, "timing.birthio", "/proc/self/io", birth.io_err);
+
+    if (!prescan.seen)
+        rzd_add(ctx, "timing.prescan", RZD_INFO,
+                "the manifest hook that reads the counters before this app "
+                "loads anything did not run, so the birth figures below still "
+                "carry this app's own loading cost");
+    else if (!prescan.stat_ok || !prescan.sched_ok || !prescan.status_ok)
+        rzd_add(ctx, "timing.prescan", RZD_INFO,
+                "the early sample came back incomplete (stat %d, schedstat %d, "
+                "status %d), so the share this app paid for itself cannot be "
+                "priced",
+                (int)prescan.stat_ok, (int)prescan.sched_ok,
+                (int)prescan.status_ok);
+    else
+        rzd_add(ctx, "timing.prescan", RZD_INFO,
+                "read at the first java line, before this app mapped its own "
+                "library or a runtime thread existed: %lu+%lu fault(s) on the "
+                "birth thread over %lu run(s), %lu voluntary and %lu involuntary "
+                "switch(es); the same counters at JNI_OnLoad had grown by %lu "
+                "fault(s) and %lu run(s), which is what this app's own loading "
+                "cost",
+                prescan.minflt, prescan.majflt, prescan.runs, prescan.yields,
+                prescan.preempts,
+                birth.task_minflt > prescan.minflt
+                    ? birth.task_minflt - prescan.minflt
+                    : 0ul,
+                birth.sched_count > prescan.runs ? birth.sched_count - prescan.runs
+                                                : 0ul);
 
     /*
      * The bands below price a thread that the zygote hands straight to an app on
@@ -403,36 +587,33 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
     }
 
     /*
-     * Loader code that decides per child whether to keep itself has to learn
-     * the child's identity and scope while the child is running, so it blocks
-     * the thread it runs on and touches pages the app has not reached yet. The
-     * fault count is the gate because it is the one figure that stayed inside
-     * a fifteen page band across two boot generations with the loader off, and
-     * earlier arrivals or blocking waits are only asked to confirm that the
-     * extra faults came from work that was not the app. Either witness will do:
-     * a busy boot inflates the arrival count without inflating the yield count,
-     * and a quiet boot can do the reverse.
+     * Builds differ in size, and this application's own dex and image pages are
+     * part of what the birth thread faults in, so the band of a clean launch
+     * moves with every rebuild: the same device read 1684 to 1715 pages before a
+     * reinstall and 1799 to 1882 after it, with the loader in the same state.
+     * The fault count therefore only carries a verdict in the far end of its
+     * range, where no clean launch of any build has landed, and a launch near
+     * the floor has to show the scheduler moving the thread before it counts.
      */
-    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG &&
-           birth.sched_count >= RZD_BIRTH_RUNS_FLOOR;
-    witness = (birth.status_err == 0 &&
-               birth.yield_count >= RZD_BIRTH_YIELDS_STRONG) ||
-              ratio_x1000 >= RZD_BIRTH_RATIO_STRONG;
-    if (gate && witness)
+    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_ALONE ||
+           (birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG &&
+            birth.sched_count >= RZD_BIRTH_RUNS_FLOOR &&
+            birth.status_err == 0 &&
+            birth.yield_count >= RZD_BIRTH_YIELDS_STRONG);
+    if (gate)
         rzd_add(ctx, "timing.birth", RZD_STRONG,
                 "this thread faulted %lu pages before its first line, %lu per "
                 "mille of the fault count a plain exec pays here, was scheduled "
                 "in %lu times and blocked %lu time(s), and a thread the zygote "
-                "hands straight to an app stays far below both counts, so code "
-                "that does not belong to the app touched memory inside this "
-                "process before the detector started",
+                "hands straight to an app stays below both counts on every build "
+                "measured here, so code that does not belong to the app touched "
+                "memory inside this process before the detector started",
                 birth.task_minflt, ratio_x1000, birth.sched_count,
                 birth.yield_count);
     else if (birth.task_minflt >= RZD_BIRTH_FAULTS_WEAK &&
              birth.sched_count >= RZD_BIRTH_RUNS_FLOOR_WEAK &&
-             ((birth.status_err == 0 &&
-               birth.yield_count >= RZD_BIRTH_YIELDS_WEAK) ||
-              ratio_x1000 >= RZD_BIRTH_RATIO_WEAK))
+             birth.status_err == 0 &&
+             birth.yield_count >= RZD_BIRTH_YIELDS_WEAK)
         rzd_add(ctx, "timing.birth", RZD_WEAK,
                 "this thread faulted %lu pages, was scheduled in %lu times and "
                 "blocked %lu time(s) before its first line, above what a plain "

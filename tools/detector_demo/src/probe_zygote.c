@@ -148,7 +148,11 @@ static void probe_cmdline(struct rzd_ctx *ctx) {
 
     snprintf(shown, sizeof(shown), "%s", buf);
 
-    if (rzd_contains_ci(buf, "zygote"))
+    if (ctx->in_app_zygote && rzd_contains_ci(buf, "zygote"))
+        rzd_add(ctx, "zygote.cmdline", RZD_INFO,
+                "cmdline '%s' names the app zygote this package asked for, so "
+                "the name is the expected one", shown);
+    else if (rzd_contains_ci(buf, "zygote"))
         rzd_add(ctx, "zygote.cmdline", RZD_STRONG,
                 "process command line still names a zygote role: %s", shown);
     else if (strstr(buf, "--nice-name=") || strstr(buf, "--package-name="))
@@ -243,7 +247,12 @@ static void probe_selinux(struct rzd_ctx *ctx) {
 
     snprintf(shown, sizeof(shown), "%s", buf);
 
-    if (rzd_contains_ci(buf, "zygote"))
+    if (ctx->in_app_zygote && rzd_contains_ci(buf, "zygote"))
+        rzd_add(ctx, "zygote.selinux", RZD_INFO,
+                "domain %s is the app zygote this package asked the system to "
+                "fork for its own preload hook, so the role is the expected one",
+                shown);
+    else if (rzd_contains_ci(buf, "zygote"))
         rzd_add(ctx, "zygote.selinux", RZD_STRONG,
                 "SELinux domain carries a zygote role: %s", shown);
     else if (rzd_framework_keyword(buf))

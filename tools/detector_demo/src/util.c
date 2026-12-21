@@ -151,6 +151,21 @@ static bool bridge_line(char *line, void *ud) {
     return true;
 }
 
+/*
+ * The app zygote the system forks for this package runs in a zygote role, and
+ * that role is what it is supposed to have there. A process in any other role
+ * reading a zygote domain is looking at a role the system did not hand out.
+ */
+bool rzd_in_zygote_domain(void) {
+    char buf[160];
+    size_t len = 0;
+
+    if (rzd_slurp("/proc/self/attr/current", buf, sizeof(buf) - 1, &len) < 0)
+        return false;
+    buf[len] = '\0';
+    return rzd_contains_ci(buf, "zygote");
+}
+
 bool rzd_native_bridge(void) {
     bool hit = false;
 
