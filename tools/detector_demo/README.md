@@ -319,6 +319,8 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 `java.heap` 不依赖硬编码类名：应用自转储 `hprof`，解析顶层 `LOAD CLASS` 记录得到进程内全部活类名，再用应用 loader 逐个解析，解析失败者即由应用不可达的 loader 定义。数组后缀先剥离再解析元素类型，`Proxy` 生成名排除在统计外。
 
+平台预载的 OEM jar 不进应用 loader 链，其类在堆里常驻而按名解析失败，`89b9ac28`（PJZ110）上 `tcmclient.jar` 的两个类因此被判成外部载荷。现对 `com.qti.`、`com.qualcomm.`、`org.codeaurora.`、`com.oplus.`、`com.mediatek.`、`vendor.qti.` 六个包前缀只计条目不参与评分，明细给出条数与名字，其余不可解析名字仍记 `DECISIVE`。
+
 ## 判据取舍
 ## 出生时钟
 
@@ -408,6 +410,8 @@ x86_64 上一条干净的 `exec` 只付 436–449 页，而 zygote fork 出来�
 - **`mincore` 与 `smaps` 的交叉校验**：`mincore` 对文件页回答的是「该页在 page cache 里」，`smaps` 的 `Rss` 回答的是「该页在本进程页表里」，两者本来不是同一件事，逐段比较在真机上一次报出 13 个假差异。现只保留单向不变式：刚执行过的页必须存在。
 - **挂载拓扑编号断层**：`mount.peergap` 统计挂载 id 与 peer group id 的缺号。真机同一个 boot 的连续三次启动分别读到大 max 29413、29413、18322，缺号数 0 到 3383 不等，说明读到的是每个进程命名空间被创建时的编号切片，不是注入留下的断层。该通道已移除。
 - **同核归一化时序比率**：`timing.ratio` 把线程绑到单核，用 `syscall(SYS_getpid)` 作基准，取 9 轮 2000 次调用的中位数比值。真机上 ZN 开启侧 `R(stat)` 为 590% 与 602%，关闭侧同一 boot 内两轮为 569% 与 441%，相邻两轮就差 128 个百分点，跨 boot 又在 451–602% 之间跳动；效应小于噪声。该通道已移除。
+- **`maps.inode` 的 inode 解析**：`/proc/self/maps` 的 inode 字段是十进制，早期版本按 `%lx` 读取，`3493866` 被读成 `55130214`，凡进入非 allowlist 路径比对的映射都必然与 `stat` 不符，`89b9ac28` 上一轮报出 3 条 `STRONG`。现按 `%lu` 解析；真机与模拟器上逐条比对文件映射（40 条与 38 条），十进制解析全部等于 `st_ino`，十六进制全部不等。
+- **堆内类名只按应用 loader 判定**：平台预载的 OEM jar 不在应用 loader 链上，其类常驻堆内而按名解析失败，`89b9ac28` 上 `com.qti.tcmclient.DpmTcmClient` 与其 `TcmReceiver` 被判成外部载荷，单条 `DECISIVE` 把没有注入的进程推成 `HIGH_RISK`。现对预载包前缀只计条目并在明细里列出，其余不可解析名字仍记 `DECISIVE`。
 
 ## 观测边界
 

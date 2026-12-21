@@ -62,6 +62,10 @@ public final class JavaProbes {
             "XposedBridge", "handleHookedMethod", "XC_MethodHook",
             "XposedHelpers",
     };
+    private static final String[] PRELOADED_PACKAGES = {
+            "com.qti.", "com.qualcomm.", "org.codeaurora.", "com.oplus.",
+            "com.mediatek.", "vendor.qti.",
+    };
     private static volatile String g_earlyDex;
     private static volatile long g_startedAt;
     private static volatile int g_samples;
@@ -757,11 +761,25 @@ public final class JavaProbes {
         return false;
     }
 
+    /*
+     * The platform preloads OEM jars that never enter the app loader chain, so
+     * their classes stay live in the heap while Class.forName against the app
+     * loader fails. Names under these packages are counted, not scored.
+     */
+    private static boolean preloaded(String cn) {
+        for (int i = 0; i < PRELOADED_PACKAGES.length; i++) {
+            if (cn.startsWith(PRELOADED_PACKAGES[i])) return true;
+        }
+        return false;
+    }
+
     private static void heapClasses(Application app) {
 
         ClassLoader mine = JavaProbes.class.getClassLoader();
         Set<String> names = new HashSet<String>();
         List<String> unresolved = new ArrayList<String>();
+        List<String> preloadedNames = new ArrayList<String>();
+        int preloadedCount = 0;
         File dir;
         File dump;
         long started;
@@ -806,13 +824,28 @@ public final class JavaProbes {
 
             if (isPrimitive(base)) continue;
             if (isProxyName(base)) continue;
-            if (!resolves(base, mine)) unresolved.add(name);
+            if (resolves(base, mine)) continue;
+            if (preloaded(base)) {
+                preloadedCount++;
+                if (preloadedNames.size() < 6) preloadedNames.add(name);
+                continue;
+            }
+            unresolved.add(name);
         }
 
         if (unresolved.isEmpty()) {
-            add('I', "java.heap", names.size() + " live class name(s) in a "
-                    + (size / 1024L) + " KiB dump, every one resolves through the app loader ("
-                    + (System.currentTimeMillis() - started) + " ms)");
+            if (preloadedCount == 0) {
+                add('I', "java.heap", names.size() + " live class name(s) in a "
+                        + (size / 1024L) + " KiB dump, every one resolves through the app loader ("
+                        + (System.currentTimeMillis() - started) + " ms)");
+            } else {
+                add('I', "java.heap", names.size() + " live class name(s) in a "
+                        + (size / 1024L) + " KiB dump, " + (names.size() - preloadedCount)
+                        + " resolve through the app loader and " + preloadedCount
+                        + " come from jars the platform preloads outside it ("
+                        + join(preloadedNames) + "; "
+                        + (System.currentTimeMillis() - started) + " ms)");
+            }
             return;
         }
 

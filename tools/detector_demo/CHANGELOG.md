@@ -47,6 +47,8 @@
 - 记录重装的影响：同一个包重装一次会把关闭态缺页从 1684–1715 抬到 1789–1869，唤醒从 32–50 压到 32–35，第三次安装又回到 1698–1709。缺页带与比值带因此都跨安装态重叠，挡住抬升那一段的是唤醒地板。这一项写进 README 的对照组与判据取舍，读数不再声明为跨安装态固定。
 - 实测：`91381d21`（ZN 1.5.3-880、`inject_state:1`、单模块 `zygisk_lsposed`）开启态四轮 1959、1932、1898、1771 页全部 `self_score=40`（唤醒 48、49、43、62，阻塞 45、44、40、61）；关闭态十四轮全部 `self_score=0`，其中越过缺页门的三轮为 1704、1709、1698 页、唤醒 50、40、32。耗时读数与比值不改判据形状，只随样本更新阈值。
 - 交付前复原：`znctl disable-zygisk false` → 重启 → `inject_state:1`、`zygote_states:2`、`hook_mode:255`、`linker:1`、`memory_type:1`。
+- 修正 `maps.inode`：`/proc/self/maps` 的 inode 字段按 `%lx` 解析，`3493866` 被读成 `55130214`，`89b9ac28` 上一轮报出 3 条 `STRONG` 假阳性。现按 `%lu` 解析。`91381d21`（40 条）与 `emulator-5554`（38 条）上逐条比对文件映射，十进制解析全部等于 `st_ino`，十六进制全部不等。
+- `java.heap` 增加预载 jar 前缀豁免：平台预载的 OEM jar 不在应用 loader 链上，`tcmclient.jar` 提供的 `com.qti.tcmclient.DpmTcmClient` 与 `DpmTcmClient$TcmReceiver` 在 `89b9ac28`（PJZ110）上被判成外部载荷，单条 `DECISIVE` 把未注入的进程推成 `HIGH_RISK`。现对 `com.qti.`、`com.qualcomm.`、`org.codeaurora.`、`com.oplus.`、`com.mediatek.`、`vendor.qti.` 六个前缀只计条目，明细给出条数与名字。
 
 ### 检测原理
 

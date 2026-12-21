@@ -67,7 +67,7 @@ static bool maps_count_line(char *line, void *ud) {
     unsigned long inode = 0;
     char dev[16] = "";
 
-    if (sscanf(line, "%lx-%lx %7s %lx %15s %lx", &start, &end, perms, &offset,
+    if (sscanf(line, "%lx-%lx %7s %lx %15s %lu", &start, &end, perms, &offset,
                dev, &inode) < 5)
         return true;
     if (st->exec_only && perms[2] != 'x') return true;
@@ -116,7 +116,7 @@ static bool maps_line(char *line, void *ud) {
     char dev[16] = "";
     char *path;
 
-    if (sscanf(line, "%lx-%lx %7s %lx %15s %lx", &start, &end, perms, &offset,
+    if (sscanf(line, "%lx-%lx %7s %lx %15s %lu", &start, &end, perms, &offset,
                dev, &inode) < 5)
         return true;
 

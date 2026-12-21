@@ -106,7 +106,7 @@ static bool region_line(char *line, void *ud) {
     size_t size;
     struct dex_region *slot;
 
-    if (sscanf(line, "%lx-%lx %7s %lx %15s %lx", &start, &end, perms, &offset, dev,
+    if (sscanf(line, "%lx-%lx %7s %lx %15s %lu", &start, &end, perms, &offset, dev,
                &inode) < 5)
         return true;
 
