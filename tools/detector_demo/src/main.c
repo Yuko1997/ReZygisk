@@ -137,6 +137,11 @@ static const char *verdict_of(unsigned int score) {
 }
 
 static void run_all(struct rzd_ctx *ctx, int deep, void *env) {
+    /*
+     * The page table probe has to read the pages before any byte comparison
+     * does, otherwise its own reads hide the entry it is looking for.
+     */
+    rzd_probe_static(ctx, env);
     rzd_probe_kernel(ctx);
     rzd_probe_unix(ctx);
     rzd_probe_self(ctx);
@@ -409,6 +414,22 @@ static void write_report(const char *path, const char *report) {
     fclose(fp);
 }
 
+static void write_sibling(const char *path, const char *name, const char *text) {
+    char file[512];
+    char *slash;
+    FILE *fp;
+
+    if (!path || !path[0] || !text) return;
+    snprintf(file, sizeof(file), "%s", path);
+    slash = strrchr(file, '/');
+    if (!slash) return;
+    snprintf(slash + 1, sizeof(file) - (size_t)(slash + 1 - file), "%s", name);
+    fp = fopen(file, "we");
+    if (!fp) return;
+    fputs(text, fp);
+    fclose(fp);
+}
+
 /*
  * The preload hook runs in the app zygote, which cannot reach this package's
  * data directory: that directory is mounted into the application's namespace,
@@ -432,6 +453,12 @@ static jboolean native_zygote_role(JNIEnv *env, jclass cls) {
     (void)env;
     (void)cls;
     return rzd_in_zygote_domain() ? JNI_TRUE : JNI_FALSE;
+}
+
+static jint native_alpha(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jint)rzd_alpha_milli();
 }
 
 /*
@@ -528,6 +555,7 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
     if (early) pre = (*env)->GetStringUTFChars(env, early, NULL);
 
     rzd_prescan_store(pre);
+    write_sibling(path, "lab-early.txt", pre);
     rzd_history(&ctx);
     rzd_probe_family(&ctx);
     rzd_probe_nya(&ctx);
@@ -547,6 +575,7 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
 
     log_report(report);
     write_report(path, report);
+    if (path) rzd_lab_dump(path, deep != 0);
 
     if (ctx.in_app_zygote) {
         free(preload_report);
@@ -565,7 +594,7 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
-    JNINativeMethod methods[3];
+    JNINativeMethod methods[4];
     JNIEnv *env = NULL;
     jclass cls;
 
@@ -583,12 +612,16 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     methods[2].name = "nativePreloadReport";
     methods[2].signature = "()Ljava/lang/String;";
     methods[2].fnPtr = (void *)native_preload_report;
+    methods[3].name = "nativeAlpha";
+    methods[3].signature = "()I";
+    methods[3].fnPtr = (void *)native_alpha;
 
     cls = (*env)->FindClass(env, "dev/rz/detector/MainActivity");
     if (!cls) return JNI_ERR;
-    if ((*env)->RegisterNatives(env, cls, methods, 3) != 0) return JNI_ERR;
+    if ((*env)->RegisterNatives(env, cls, methods, 4) != 0) return JNI_ERR;
 
     rzd_birth_capture();
+    rzd_signal_capture();
     rzd_start_family();
     rzd_history_init();
     return JNI_VERSION_1_6;

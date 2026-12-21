@@ -27,7 +27,9 @@ import android.widget.TextView;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class MainActivity extends Activity {
     static {
@@ -65,6 +67,9 @@ public class MainActivity extends Activity {
     private boolean phaseDeep;
     private long phaseStart;
     private String stageBase = "";
+    private String roleReport = "";
+    private final List<String> quickHits = new ArrayList<String>();
+    private boolean timingPairSeen;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -97,6 +102,7 @@ public class MainActivity extends Activity {
                                    String appZygoteReport, String earlyReport);
     static native boolean nativeIsZygoteRole();
     static native String nativePreloadReport();
+    static native int nativeAlpha();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -245,6 +251,7 @@ public class MainActivity extends Activity {
         keys.setText("");
         pathView.setText("");
         quickPoints = -1;
+        timingPairSeen = false;
         bar.setProgress(0);
         bar.setIndeterminate(true);
         beginPhase(false, "读取 /proc、mountinfo 与类加载器");
@@ -253,6 +260,7 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 long t0 = System.currentTimeMillis();
+                roleReport = collectRoles();
                 startAppZygote();
                 final String quick = runStage(0, "report-quick.txt");
                 long wait;
@@ -396,12 +404,22 @@ public class MainActivity extends Activity {
     private String runStage(int stage, String name) {
         File dir = getExternalFilesDir(null);
         String path = dir == null ? "" : new File(dir, name).getAbsolutePath();
-        String javaReport = JavaProbes.run((android.app.Application) getApplication());
+        String javaReport = JavaProbes.run((android.app.Application) getApplication())
+                + roleReport;
         String report = nativeRun(path, javaReport, stage, appZygoteReport,
                 RzFactory.early());
 
         Log.i("RZDET", "stage=" + stage + " written to " + path + " chars=" + report.length());
         return report;
+    }
+
+    private String collectRoles() {
+        RoleSamples.Result result = RoleSamples.collect(this);
+        File dir = getExternalFilesDir(null);
+
+        if (dir != null)
+            writeText(new File(dir, "delta-samples.txt"), result.raw.toString());
+        return RoleSamples.report(result);
     }
 
     private void show(String report, boolean quick, int gen) {
@@ -429,24 +447,39 @@ public class MainActivity extends Activity {
                 selfPoints = intField(line, "self_score=");
                 globalPoints = intField(line, "global_score=");
             } else if (line.startsWith("[DECISIVE]") || line.startsWith("[STRONG]")
-                    || line.startsWith("[WEAK] zygisk.marker:")) {
+                    || line.startsWith("[WEAK]")) {
                 hits.add(line);
             }
         }
 
         if (quick) quickPoints = selfPoints;
+        if (quick) {
+            quickHits.clear();
+            quickHits.addAll(hits);
+        }
+        if (hasStrong(hits, "timing.projection") && hasStrong(hits, "timing.birth"))
+            timingPairSeen = true;
+        List<String> startupOnly = new ArrayList<String>();
+        if (!quick && !quickHits.isEmpty()) {
+            Set<String> deep = new HashSet<String>();
 
-        if ("HIGH_RISK".equals(verdict)) {
+            for (String line : hits) deep.add(hitProbe(line));
+            for (String line : quickHits)
+                if (!deep.contains(hitProbe(line))) startupOnly.add(line);
+        }
+        int bestPoints = Math.max(selfPoints, quickPoints);
+
+        if ("HIGH_RISK".equals(verdict) || timingPairSeen || bestPoints >= 100) {
             headline.setTextColor(BAD);
             headline.setText("检测到注入");
         } else if ("NYA_LOADER_TRACE".equals(scope) || "NYA_ENVIRONMENT".equals(scope)) {
             headline.setTextColor(WARN);
             headline.setText("NYA_LOADER_TRACE".equals(scope)
                     ? "发现 NyaZygisk 加载痕迹" : "发现 NyaZygisk 环境");
-        } else if ("SUSPICIOUS".equals(verdict) || globalPoints >= 40) {
+        } else if ("SUSPICIOUS".equals(verdict) || bestPoints >= 40 || globalPoints >= 40) {
             headline.setTextColor(WARN);
             headline.setText("可疑迹象");
-        } else if ("HINTS_ONLY".equals(verdict) || globalPoints >= 10) {
+        } else if ("HINTS_ONLY".equals(verdict) || bestPoints >= 10 || globalPoints >= 10) {
             headline.setTextColor(WARN);
             headline.setText("存在线索");
         } else if (quick) {
@@ -459,31 +492,59 @@ public class MainActivity extends Activity {
 
         meta.setText("stage=" + stageName + " · scope=" + scope
                 + " · self " + selfPoints + " · global " + globalPoints
+                + (!quick && quickPoints >= 0 ? " · 启动 " + quickPoints : "")
+                + (timingPairSeen ? " · 时序双判据" : "")
                 + "\nmodule " + moduleHits + " · zygisk " + zygiskHits
                 + " · lsposed " + lsposedHits);
 
         if (quick) {
             animateBar(0, 50, 300, gen, false);
             beginPhase(true, "深度检测：堆转储与匿名内存扫描");
-        } else if (quickPoints > selfPoints) {
-            finishBusy(gen, "深度检测完成；启动阶段曾达 " + quickPoints
-                    + " 分，那份时序判据在 loader 回收后不可复现");
+        } else if (quickPoints >= 0) {
+            finishBusy(gen, "深度检测完成；启动阶段 " + quickPoints + " 分"
+                    + (startupOnly.isEmpty() ? "，判据在深度阶段仍可见"
+                       : "，" + startupOnly.size() + " 条启动期判据已单列"));
         } else {
             finishBusy(gen, "深度检测完成");
         }
 
-        if (hits.isEmpty()) {
+        if (hits.isEmpty() && startupOnly.isEmpty()) {
             keys.setTextColor(DIM);
             keys.setText(quick ? "快速阶段暂无强判据。"
                     : "没有强判据，详细观测见报告。");
         } else {
             StringBuilder sb = new StringBuilder();
+            int shownStart = 0;
+            int shownDeep = 0;
 
             keys.setTextColor(FG);
-            for (int i = 0; i < hits.size() && i < 8; i++) {
-                if (i > 0) sb.append("\n\n");
-                sb.append(hits.get(i));
+            if (!quick && !quickHits.isEmpty()) {
+                int named = Math.min(quickHits.size(), 5);
+
+                sb.append("启动阶段 ").append(quickPoints).append(" 分：");
+                for (int i = 0; i < named; i++) {
+                    if (i > 0) sb.append("、");
+                    sb.append(hitName(quickHits.get(i)));
+                }
+                if (quickHits.size() > named)
+                    sb.append(" 等 ").append(quickHits.size()).append(" 条");
+                if (!startupOnly.isEmpty()) {
+                    sb.append("\n\n启动期独有");
+                    for (; shownStart < startupOnly.size() && shownStart < 4; shownStart++)
+                        sb.append("\n\n").append(startupOnly.get(shownStart));
+                    if (startupOnly.size() > shownStart)
+                        sb.append("\n\n…另 ").append(startupOnly.size() - shownStart)
+                          .append(" 条见报告");
+                }
+                if (!hits.isEmpty()) sb.append("\n\n深度阶段");
             }
+            for (; shownDeep < hits.size() && shownDeep < 6; shownDeep++) {
+                if (sb.length() > 0) sb.append("\n\n");
+                sb.append(hits.get(shownDeep));
+            }
+            if (hits.size() > shownDeep)
+                sb.append("\n\n…另 ").append(hits.size() - shownDeep)
+                  .append(" 条见报告");
             keys.setText(sb);
         }
 
@@ -516,6 +577,30 @@ public class MainActivity extends Activity {
         end = line.indexOf(' ', at);
         if (end < 0) end = line.length();
         return line.substring(at, end);
+    }
+
+    private static String hitProbe(String line) {
+        int start = line.indexOf("] ");
+        int end;
+
+        if (start < 0) return line;
+        end = line.indexOf(':', start + 2);
+        return end < 0 ? line.substring(start + 2) : line.substring(start + 2, end);
+    }
+
+    private static String hitName(String line) {
+        int end = line.indexOf(']');
+
+        return hitProbe(line) + (end > 0 ? "(" + line.substring(1, end) + ")" : "");
+    }
+
+    private static boolean hasStrong(List<String> hits, String probe) {
+        for (String line : hits) {
+            if (!line.startsWith("[STRONG]") && !line.startsWith("[DECISIVE]"))
+                continue;
+            if (probe.equals(hitProbe(line))) return true;
+        }
+        return false;
     }
 }
 

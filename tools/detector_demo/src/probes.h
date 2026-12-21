@@ -91,7 +91,7 @@ struct rzd_ctx {
     int memory_hits;
     int zygote_hits;
     bool in_app_zygote;
-    char java_probe[16][48];
+    char java_probe[32][48];
     int java_probe_n;
 };
 
@@ -158,5 +158,9 @@ bool rzd_dexscan_selftest(void);
 void rzd_probe_page(struct rzd_ctx *ctx);
 void rzd_probe_jni(struct rzd_ctx *ctx, void *env_ptr);
 bool rzd_relro_selftest(void);
+void rzd_probe_static(struct rzd_ctx *ctx, void *env);
+void rzd_signal_capture(void);
+void rzd_lab_dump(const char *out_path, bool deep);
+int rzd_alpha_milli(void);
 
 #endif

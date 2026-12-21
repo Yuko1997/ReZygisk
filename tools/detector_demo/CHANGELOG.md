@@ -4,6 +4,22 @@
 
 ### 检测与报告
 
+- 记录判读约定（不写入报告判定）：同一轮 `timing.projection` 与 `timing.birth` 同时 `STRONG` 时，界面标题显示 `检测到注入`。实测单 ZN、关闭 LSPosed 两条都不出现；YukiZygisk 或 ReZygisk + LSPosed 出现同一对；ZN + HMA 偶发单条、按假阳性处理。该对判据可能来自第三方 Zygisk 模块，不指向 ReZygisk；报告的 `self_score` 仍为 80、`self_verdict` 仍为 `SUSPICIOUS`。
+- 新增 `timing.faults`：在 `instantiateClassLoader` 与 `JNI_OnLoad` 同时读主线程缺页与进程总缺页，把 runtime 线程已经吃掉的页单独报出。本机两态这段差都落在 425–470 页，主线程计数只是进程总账的一部分。
+- 新增 `timing.projection`：在矩形门之外增加 `L = F + α/1000 · B`，再除以同机 `exec` 对照的缺页数。α 由关闭态八轮 `timing.prescan` 样本按 `-Cov(F,B)/Var(B)` 拟合：主线程 `-0.749`、进程总 `+0.458`，符号相反，直接对应主线程阻塞后后台线程接手共享页。门取 **4110**：CPH2449 与 emulator-5554 合起来，关闭态 `L_p / ctrl` 为 3750–4090、开启态为 4149–4553。
+- 出生远门从 1900 页降到 **1785** 页：两台设备关闭态主线程缺页 1712–1767、开启态 1811–1942。跨设备验证（同安装态、切换 ZN 后重启）：CPH2449 开启 3/3 双判据、`self_score=80`、标题 `检测到注入`，关闭 3/3 `CLEAN 0`；emulator-5554 开启 3/3 双判据、`self_score=80`、标题 `检测到注入`，关闭 3/3 `CLEAN 0`。
+- 新增三进程交错采样：`:probe`（主 zygote 普通子进程）、`:iso`（主 zygote 隔离 uid）、`:az_iso`（本包 app_zygote）各三轮，`timing.delta` 给出 `probe − az_iso`。实测该差值开关两侧重叠（关闭 452–485、开启 460–497），`app_zygote` 自己也付掉大部分 loader 代价（关闭 1041–1063 页、开启 1137–1254 页），因此只作结构观测，不计分。
+- 新增 `page.shared`：全量扫 `/system`、`/apex`、`/vendor` 文件映射的 `Private_Dirty` 与 `Shared_Dirty`，可执行段 `Shared_Dirty` 达到 4 KiB 即 `STRONG`。同一安装态、不同开机的 ON/OFF 各 3 轮对照：1603 段、1202 个 `path+perms` 键逐键零差异，两侧都没有可执行段携带 `Shared_Dirty`。
+- 新增 `page.pte`：在 `mem.text` 之前按页读取 `libandroid_runtime`、`libselinux`、`libc`、`app_process64` 的 `r-xp`，用 `getrusage(RUSAGE_THREAD).ru_minflt` 判断 PTE 是否在位。启动阶段关闭态读到 8 页、开启态 10 页，深度阶段两侧都归 0；缺的是两侧都存在的冷页，因此该计数只作读数。宿主机对照程序验证探针本身：冷页 `Δ=1`、热页 `0`、`MADV_DONTNEED` 后 `1`。
+- 新增 `page.hotpte`：从已加载库的 `.dynsym` 定位 `ForkCommon`、`forkApp`、`set_app_zygote_seccomp_filter`、`selinux_android_setcontext`、`unshare`、`setresuid`、`setresgid`、`setgroups`，只对这些热路径页做 PTE 探针。8 个符号落在 7 个页，关闭态与开启态的启动阶段都是 7/7 在位、0 缺页；该版本没有对热路径页做 `MADV_DONTNEED`。
+- 新增 `page.got`：解析 `libandroid_runtime`、`libselinux`、`libart`、`libc` 与主可执行文件的 `DT_JMPREL`，要求每个非零槽落在可执行映射内。本机 4968 槽、5 个对象、0 越界；对照程序注入坏指针后立即报出。
+- 新增 `page.artmethod`：按 Android 16 的四个 Zygote native 签名取 ArtMethod，检查偏移 16 与 24 的入口指针。app 域内 `FindClass` 成功且类名正确，但对 `Zygote.main` 与四个 blocked native 方法的 `GetStaticMethodID` 全部返回空，该面在本机不可观测，探针明确报出原因。
+- 新增 `inherit.status`、`inherit.fds`、`inherit.signals`：prescan 时读 `SigCgt`/`SigIgn`/`SigBlk`/`Seccomp`/`Seccomp_filters`/`NoNewPrivs`、fd 编号拓扑与 `smaps_rollup` 双字段；`JNI_OnLoad` 时快照 1–64 号 `sigaction` 与 `sigaltstack`。本机两侧 14 个 handler、1 个 ignored、altstack 32 KiB、handler 归属与全部位图一致，fd 只差每开机变化的 socket inode。
+- 新增 `lab-smaps.txt`、`lab-pte.txt`、`lab-early.txt` 与 `delta-samples.txt` 落盘，供逐段 diff 与离线复算。
+- `RzFactory` 的早期快照增加进程总 `/proc/self/stat`、`smaps_rollup`、fd 拓扑与 `uid`/`pid` 头；`RzApp` 在 `:probe` 角色直接返回，保持轻壳。
+- `MainActivity` 在快速阶段前完成三进程采样，`timing.delta` 随两份报告一起输出；`java_probe` 槽位从 16 扩到 32。
+- `MainActivity` 保留快速阶段的强判据：深度完成后固定显示 `启动阶段 N 分：probe(LEVEL)…`，深度阶段已不可见的条目另列 `启动期独有` 并给出全文，再展开深度明细。此前深度阶段只保留 `启动阶段曾达 N 分` 一句话，启动期命中的 `page.pte`、`module.anon` 等条目会被覆盖。
+- 实测口径：`CPH2449` / Android 16 / arm64，Zygisk Next 1.5.3-880、`zygisk_lsposed` 单模块，三次重装、三个开机世代，关闭 18 轮、开启 19 轮。关闭态 `prescan` 主线程缺页 1413–1453、进程总 1860–1893、阻塞 20–38；开启态 1521–1642、1955–2092、29–61。
 - 新增 YukiZygisk 启动堆检测。匹配 YukiLinker 运行时和对应的库记录后，报告 `YUKI_RUNTIME`。
 - 新增 NyaZygisk 检测。启动堆中的加载器完整路径计入进程得分，两个抽象套接字的占用情况独立计入全局得分。
 - 分开计算并展示进程得分与全局得分。高风险判定从 `REZYGISK_PRESENT` 改为 `HIGH_RISK`，避免将其他实现的命中归到 ReZygisk。

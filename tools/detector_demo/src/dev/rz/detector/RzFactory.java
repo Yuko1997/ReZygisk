@@ -31,10 +31,36 @@ public class RzFactory extends AppComponentFactory {
         StringBuilder sb = new StringBuilder(4096);
         int tid = Process.myTid();
 
+        sb.append("uid=").append(Process.myUid()).append(" pid=")
+          .append(Process.myPid()).append(" tid=").append(tid).append('\n');
         read(sb, "sched", "/proc/self/task/" + tid + "/schedstat");
         read(sb, "stat", "/proc/self/task/" + tid + "/stat");
+        read(sb, "proc", "/proc/self/stat");
         read(sb, "status", "/proc/self/status");
+        read(sb, "rollup", "/proc/self/smaps_rollup");
+        fds(sb);
         return sb.toString();
+    }
+
+    /*
+     * A loader that keeps one descriptor open in the zygote leaves a hole or a
+     * shift here after the child closes it, and the target tells a closed
+     * socket from a runtime path.
+     */
+    private static void fds(StringBuilder sb) {
+        sb.append("fds=");
+        for (int i = 0; i < 48; i++) {
+            String target;
+
+            try {
+                target = Os.readlink("/proc/self/fd/" + i);
+            } catch (Throwable t) {
+                continue;
+            }
+            if (target.length() > 64) target = target.substring(0, 64);
+            sb.append(i).append('=').append(target).append(';');
+        }
+        sb.append('\n');
     }
 
     private static void read(StringBuilder sb, String tag, String path) {

@@ -75,7 +75,7 @@ struct rzd_birth {
  * because clearing either one alone lands inside the other state's spread.
  */
 #define RZD_BIRTH_FAULTS_STRONG 1755u
-#define RZD_BIRTH_FAULTS_ALONE 1900u
+#define RZD_BIRTH_FAULTS_ALONE 1785u
 #define RZD_BIRTH_RUNS_FLOOR 44u
 #define RZD_BIRTH_YIELDS_STRONG 40u
 /*
@@ -106,12 +106,35 @@ struct rzd_birth {
 struct rzd_prescan {
     unsigned long minflt;
     unsigned long majflt;
+    unsigned long proc_minflt;
+    unsigned long proc_majflt;
+    unsigned long proc_rss_pages;
     unsigned long runs;
     unsigned long vsize_kib;
     unsigned long rss_pages;
     unsigned long yields;
     unsigned long preempts;
+    unsigned long rollup_rss;
+    unsigned long rollup_pss;
+    unsigned long shared_clean;
+    unsigned long shared_dirty;
+    unsigned long private_clean;
+    unsigned long private_dirty;
+    unsigned long fd_count;
+    unsigned long fd_sockets;
+    unsigned long fd_anon;
+    unsigned long fd_pipes;
+    unsigned long fd_files;
+    unsigned long seccomp;
+    unsigned long seccomp_filters;
+    unsigned long no_new_privs;
+    char fd_nums[96];
+    char sig_cgt[24];
+    char sig_ign[24];
+    char sig_blk[24];
     bool stat_ok;
+    bool proc_ok;
+    bool rollup_ok;
     bool sched_ok;
     bool status_ok;
     bool seen;
@@ -119,6 +142,22 @@ struct rzd_prescan {
 
 static struct rzd_prescan prescan;
 static struct rzd_birth birth;
+
+/*
+ * The two slopes come from eight clean prescan samples on one install, each
+ * computed as -Cov(F, B) / Var(B) over the voluntary switch count. They carry
+ * opposite signs because a main thread that blocks hands the shared pages to
+ * the runtime threads: the main count falls as the block count rises, while
+ * the process total rises. Projecting the process total therefore removes the
+ * direction the thread count moves in.
+ */
+#define RZD_PROJECT_ALPHA_THREAD (-749)
+#define RZD_PROJECT_ALPHA_PROC 458
+#define RZD_PROJECT_GATE_RATIO 4110u
+
+int rzd_alpha_milli(void) {
+    return RZD_PROJECT_ALPHA_THREAD;
+}
 
 /*
  * /proc/self resolves to the thread group leader, so the leader's runtime would
@@ -399,6 +438,101 @@ static size_t prescan_tokens(const char *line, unsigned long *out, size_t cap) {
     return n;
 }
 
+static const char *prescan_field(const char *text, const char *key) {
+    size_t n = strlen(key);
+    const char *p = text;
+
+    while (p && *p) {
+        if (!strncmp(p, key, n)) return p + n;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return NULL;
+}
+
+static void prescan_token_copy(const char *text, const char *key, char *out,
+                               size_t cap) {
+    const char *p = prescan_field(text, key);
+    size_t n = 0;
+
+    out[0] = '\0';
+    if (!p) return;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && n + 1 < cap)
+        out[n++] = *p++;
+    out[n] = '\0';
+}
+
+static unsigned long prescan_value(const char *text, const char *key) {
+    const char *p = prescan_field(text, key);
+
+    if (!p) return 0;
+    return strtoul(p, NULL, 10);
+}
+
+static unsigned long rollup_value(const char *text, const char *key) {
+    const char *p = strstr(text, key);
+
+    if (!p) return 0;
+    return strtoul(p + strlen(key), NULL, 10);
+}
+
+/*
+ * The descriptor list is recorded as ranges so a shift of one number stays
+ * visible without spending the whole detail line on it.
+ */
+static void prescan_fds(const char *text) {
+    const char *p = prescan_field(text, "fds=");
+    unsigned long prev = 0;
+    bool have_prev = false;
+    bool open = false;
+    size_t used = 0;
+
+    if (!p) return;
+    while (*p && *p != '\n') {
+        char *end;
+        unsigned long fd;
+        const char *target;
+
+        if (*p < '0' || *p > '9') {
+            p++;
+            continue;
+        }
+        fd = strtoul(p, &end, 10);
+        if (*end != '=') {
+            p = end;
+            continue;
+        }
+        target = end + 1;
+        end = (char *)strchr(target, ';');
+        if (!end) break;
+
+        prescan.fd_count++;
+        if (!strncmp(target, "socket:", 7)) prescan.fd_sockets++;
+        else if (!strncmp(target, "anon_inode:", 11)) prescan.fd_anon++;
+        else if (!strncmp(target, "pipe:", 5)) prescan.fd_pipes++;
+        else if (*target == '/') prescan.fd_files++;
+
+        if (!have_prev || fd != prev + 1) {
+            if (open)
+                used += (size_t)snprintf(prescan.fd_nums + used,
+                                         sizeof(prescan.fd_nums) - used, "-%lu,",
+                                         prev);
+            if (used + 24 < sizeof(prescan.fd_nums))
+                used += (size_t)snprintf(prescan.fd_nums + used,
+                                         sizeof(prescan.fd_nums) - used, "%lu",
+                                         fd);
+            open = true;
+        }
+        prev = fd;
+        have_prev = true;
+        p = end + 1;
+    }
+    if (open && used + 24 < sizeof(prescan.fd_nums))
+        snprintf(prescan.fd_nums + used, sizeof(prescan.fd_nums) - used, "-%lu",
+                 prev);
+}
+
 void rzd_prescan_store(const char *text) {
     unsigned long v[24];
     const char *sched;
@@ -435,6 +569,34 @@ void rzd_prescan_store(const char *text) {
         }
     }
 
+    stat = prescan_line(text, "proc");
+    if (stat) {
+        const char *p = strchr(stat, ')');
+
+        if (p) {
+            n = prescan_tokens(p + 1, v, 24);
+            if (n >= 22) {
+                prescan.proc_minflt = v[7];
+                prescan.proc_majflt = v[9];
+                prescan.proc_rss_pages = v[21];
+                prescan.proc_ok = true;
+            }
+        }
+    }
+
+    hit = strstr(text, "rollup=");
+    if (hit) {
+        prescan.rollup_rss = rollup_value(hit, "Rss:");
+        prescan.rollup_pss = rollup_value(hit, "Pss:");
+        prescan.shared_clean = rollup_value(hit, "Shared_Clean:");
+        prescan.shared_dirty = rollup_value(hit, "Shared_Dirty:");
+        prescan.private_clean = rollup_value(hit, "Private_Clean:");
+        prescan.private_dirty = rollup_value(hit, "Private_Dirty:");
+        prescan.rollup_ok = prescan.rollup_rss != 0;
+    }
+
+    prescan_fds(text);
+
     hit = strstr(text, "\nnonvoluntary_ctxt_switches:");
     if (hit) prescan.preempts = strtoul(hit + 28, NULL, 10);
     hit = strstr(text, "\nvoluntary_ctxt_switches:");
@@ -442,6 +604,12 @@ void rzd_prescan_store(const char *text) {
         prescan.yields = strtoul(hit + 25, NULL, 10);
         prescan.status_ok = true;
     }
+    prescan.seccomp = prescan_value(text, "Seccomp:");
+    prescan.seccomp_filters = prescan_value(text, "Seccomp_filters:");
+    prescan.no_new_privs = prescan_value(text, "NoNewPrivs:");
+    prescan_token_copy(text, "SigCgt:", prescan.sig_cgt, sizeof(prescan.sig_cgt));
+    prescan_token_copy(text, "SigIgn:", prescan.sig_ign, sizeof(prescan.sig_ign));
+    prescan_token_copy(text, "SigBlk:", prescan.sig_blk, sizeof(prescan.sig_blk));
 }
 
 /*
@@ -556,6 +724,106 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
                 birth.sched_count > prescan.runs ? birth.sched_count - prescan.runs
                                                 : 0ul);
 
+    if (prescan.seen && prescan.proc_ok) {
+        unsigned long other_pre =
+            prescan.proc_minflt > prescan.minflt
+                ? prescan.proc_minflt - prescan.minflt
+                : 0ul;
+        unsigned long other_jni =
+            birth.proc_minflt > birth.task_minflt
+                ? birth.proc_minflt - birth.task_minflt
+                : 0ul;
+
+        rzd_add(ctx, "timing.faults", RZD_INFO,
+                "at the first java line this thread had faulted %lu page(s) and "
+                "the whole process %lu, so other threads had already taken %lu; "
+                "at JNI_OnLoad the pair reads %lu and %lu, other threads %lu; a "
+                "loader that wakes a runtime thread before this process reaches "
+                "its first line moves faults from the thread count into this "
+                "difference",
+                prescan.minflt, prescan.proc_minflt, other_pre, birth.task_minflt,
+                birth.proc_minflt, other_jni);
+
+        {
+            long long lt_pre =
+                (long long)prescan.minflt +
+                (long long)RZD_PROJECT_ALPHA_THREAD *
+                    (long long)prescan.yields / 1000;
+            long long lp_pre =
+                (long long)prescan.proc_minflt +
+                (long long)RZD_PROJECT_ALPHA_PROC *
+                    (long long)prescan.yields / 1000;
+            long long lt_jni =
+                (long long)birth.task_minflt +
+                (long long)RZD_PROJECT_ALPHA_THREAD *
+                    (long long)birth.yield_count / 1000;
+            long long lp_jni =
+                (long long)birth.proc_minflt +
+                (long long)RZD_PROJECT_ALPHA_PROC *
+                    (long long)birth.yield_count / 1000;
+            unsigned long project_ratio = 0;
+
+            if (control_faults >= 64)
+                project_ratio =
+                    (unsigned long)(lp_pre * 1000 / (long long)control_faults);
+
+            if (project_ratio >= RZD_PROJECT_GATE_RATIO)
+                rzd_add(ctx, "timing.projection", RZD_STRONG,
+                        "L = F + alpha/1000 * B reads %lld on the process total "
+                        "at the first java line, %lu per mille of a plain exec's "
+                        "%lu fault(s) (thread line %lld, alpha thread %d, process "
+                        "%d); clean launches on both devices stayed at or below "
+                        "4090 and loaded launches started at 4148, so this line "
+                        "clearing %u means the work was paid inside this process "
+                        "rather than by the app",
+                        lp_pre, project_ratio, control_faults, lt_pre,
+                        RZD_PROJECT_ALPHA_THREAD, RZD_PROJECT_ALPHA_PROC,
+                        RZD_PROJECT_GATE_RATIO);
+            else if (project_ratio + 20 >= RZD_PROJECT_GATE_RATIO)
+                rzd_add(ctx, "timing.projection", RZD_INFO,
+                        "L reads %lld on the process total, %lu per mille of the "
+                        "%lu fault exec control, inside the 20 per mille band "
+                        "below the %u gate; a reading this close cannot be "
+                        "separated on this install",
+                        lp_pre, project_ratio, control_faults,
+                        RZD_PROJECT_GATE_RATIO);
+            else
+                rzd_add(ctx, "timing.projection", RZD_INFO,
+                        "L = F + alpha/1000 * B reads %lld on the process total "
+                        "(%lu per mille of %lu exec faults) and %lld on the "
+                        "thread line; clean launches on both devices read 3750 "
+                        "to 4090 and loaded launches 4148 to 4553, while "
+                        "JNI_OnLoad reads %lld and %lld here",
+                        lp_pre, project_ratio, control_faults, lt_pre, lp_jni,
+                        lt_jni);
+        }
+
+        rzd_add(ctx, "inherit.status", RZD_INFO,
+                "SigCgt=%s SigIgn=%s SigBlk=%s Seccomp=%lu filter(s)=%lu "
+                "NoNewPrivs=%lu; smaps_rollup at the same moment reads shared "
+                "%lu dirty / %lu clean KiB and private %lu dirty / %lu clean "
+                "KiB over %lu KiB pss",
+                prescan.sig_cgt[0] ? prescan.sig_cgt : "-",
+                prescan.sig_ign[0] ? prescan.sig_ign : "-",
+                prescan.sig_blk[0] ? prescan.sig_blk : "-", prescan.seccomp,
+                prescan.seccomp_filters, prescan.no_new_privs,
+                prescan.shared_dirty, prescan.shared_clean,
+                prescan.private_dirty, prescan.private_clean, prescan.rollup_pss);
+
+        rzd_add(ctx, "inherit.fds", RZD_INFO,
+                "%lu of the first 48 descriptor number(s) are open at the first "
+                "java line: %lu socket, %lu anonymous, %lu pipe, %lu file; "
+                "numbers %s",
+                prescan.fd_count, prescan.fd_sockets, prescan.fd_anon,
+                prescan.fd_pipes, prescan.fd_files,
+                prescan.fd_nums[0] ? prescan.fd_nums : "-");
+    } else if (prescan.seen) {
+        rzd_add(ctx, "timing.faults", RZD_INFO,
+                "the early snapshot carried no process wide counters (stat %d, "
+                "rollup %d), so the share other threads took cannot be priced",
+                (int)prescan.stat_ok, (int)prescan.rollup_ok);
+    }
+
     /*
      * The bands below price a thread that the zygote hands straight to an app on
      * a cpu that runs this build's own instructions. A native bridge expands one
@@ -607,19 +875,19 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
      * reading this close to the gate cannot be separated from a loaded one.
      * Saying so costs one line and keeps a quiet verdict from reading as proof.
      */
-    else if (birth.task_minflt + 64ul >= RZD_BIRTH_FAULTS_STRONG &&
+    else if (birth.task_minflt + 32ul >= RZD_BIRTH_FAULTS_ALONE &&
              birth.sched_count >= RZD_BIRTH_RUNS_FLOOR &&
              birth.status_err == 0)
         rzd_add(ctx, "timing.margin", RZD_INFO,
-                "this launch faulted %lu page(s), %lu short of the gate, while "
-                "already arriving %lu times and blocking %lu time(s); the two "
-                "counts move against each other here, so a launch this close to "
-                "the gate reads the same as a loaded one on this machine",
+                "this launch faulted %lu page(s), %lu short of the %u page gate, "
+                "while already arriving %lu times and blocking %lu time(s); the "
+                "two counts move against each other here, so a launch this close "
+                "to the gate reads the same as a loaded one on this machine",
                 birth.task_minflt,
-                RZD_BIRTH_FAULTS_STRONG > birth.task_minflt
-                    ? RZD_BIRTH_FAULTS_STRONG - birth.task_minflt
+                RZD_BIRTH_FAULTS_ALONE > birth.task_minflt
+                    ? RZD_BIRTH_FAULTS_ALONE - birth.task_minflt
                     : 0ul,
-                birth.sched_count, birth.yield_count);
+                RZD_BIRTH_FAULTS_ALONE, birth.sched_count, birth.yield_count);
 }
 
 int rzd_birth_selftest(unsigned long long *cpu_ns, unsigned long long *us) {

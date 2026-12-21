@@ -16,6 +16,12 @@ public class RzApp extends Application {
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
+        /*
+         * The plain role child exists only to answer one binder call with the
+         * snapshot its factory already took, so it stays a shell.
+         */
+        if ((getPackageName() + ":probe").equals(Application.getProcessName()))
+            return;
         System.loadLibrary("rzdetector");
         if (MainActivity.nativeIsZygoteRole()) {
             Log.i("RZDET", "attach: preload role, watchers stay off");

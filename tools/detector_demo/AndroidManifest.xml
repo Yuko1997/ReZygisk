@@ -19,6 +19,20 @@
             android:exported="false"
             android:isolatedProcess="true"
             android:useAppZygote="true" />
+        <service
+            android:name="dev.rz.detector.ProbeService"
+            android:exported="false"
+            android:process=":probe" />
+        <service
+            android:name="dev.rz.detector.IsoSampleService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:useAppZygote="false" />
+        <service
+            android:name="dev.rz.detector.AzSampleService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:useAppZygote="true" />
     </application>
 </manifest>
 
