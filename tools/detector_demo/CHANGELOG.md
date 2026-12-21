@@ -8,6 +8,14 @@
 - 新增 NyaZygisk 检测。启动堆中的加载器完整路径计入进程得分，两个抽象套接字的占用情况独立计入全局得分。
 - 分开计算并展示进程得分与全局得分。高风险判定从 `REZYGISK_PRESENT` 改为 `HIGH_RISK`，避免将其他实现的命中归到 ReZygisk。
 - 新增启动阶段的动态库加载与卸载计数，以及主线程栈、ART 预分配区和运行库首段的驻留内存（RSS）读数。卸载计数和 RSS 仅作为 `INFO` 展示，不参与评分。
+- 新增 `module.anon`：取 `/proc/self/maps` 内既无路径又无 `[标签]` 的可执行映射。首个字节为 ELF 魔数时记 `DECISIVE`，其余记 `STRONG`；条数为 0 时输出 `INFO` 阴性读数。该判据覆盖把映像映射进匿名内存、路径键失效的实现（实测 Zygisk Next）。
+- 报告首行新增 `module_anon=` 计数，`scope=INJECTED_NATIVE` 同时由 `module_anon>0` 触发。
+- 新增 `zygisk.image`：对无路径、可读、不小于 4 KiB 的映射扫描前 64 KiB，命中 `zn_alloc_lob`、`zn_alloc_small_objects`、`zygisk_entry`、`libzygisk.so`、`libzn_loader.so`、`ZNAllocator` 之一即记 `DECISIVE`，并计入 `zygisk_hits`。该判据不依赖模块名与映射名，实测在 zygote64 命中 2 个窗口（`2bfb4b9000 rw-p`、`2bfb4c0000 r-xp`）。
+- 新增 `module.residue`：无路径且不可执行的映射若以 ELF 头起始，记 `STRONG`，用于只清理文本段的实现。
+- 新增 `selftest.anon` 与 `selftest.zygiskimage`：前者种入一块含 ELF 魔数的匿名可执行映射，要求 `module.anon` 能识别并在释放后归零；后者种入含 `zn_alloc_lob` 的动态串表，要求 `zygisk.image` 能读到并在释放后归零。
+- 新增 `timing.birth`：在 `JNI_OnLoad` 第一条语句读出生线程的 `/proc/self/task/<gettid>/schedstat`、按线程计的缺页数与进程级上下文切换次数，以 `fork` 加 `execv` 到 `/system/bin/sh -c "exit 0"` 的全新控制进程作同机对照。任一路越过 1770 页、56 次唤醒、52 次自愿切换记 `STRONG`，越过 1755 页、54 次、48 次记 `WEAK`。`fork` 把这些计数清零，因此 loader 在子进程里做的判断留在计数里，清理动作抹不掉。
+- 新增 `selftest.birth`：按墙钟空转 30 ms，要求任务时钟与进程时钟同时前进；读不出增量记 `STRONG`。空转必须跨过多个调度 tick，短于一个 tick 的循环读出来是零增量。
+- 新增 `findings_dropped=` 行：报告条目超出上限时，此前会被静默丢弃，`timing.birth` 的 `STRONG` 曾因此未进入评分。现在超出条数计入该行。
 
 ### 检测原理
 
@@ -55,6 +63,39 @@
 | `runtime_rss` | `/system/lib64/libandroid_runtime.so` 文件偏移为 0 的只读私有映射，斜线后为映射大小 |
 
 #### 评分与报告解读
+#### 匿名可执行映像与 loader 身份（module.anon、zygisk.image）
+
+设备装载 Zygisk Next 1.5.3 后，`zygote64` 在 `0x2bfa539000-0x2bfb598000` 区间内有 7 段无路径可执行映射，路径列完全为空，`module.form` 的路径键在该布局下恒为 0。`module.anon` 因此改按形态取：路径为空、可执行、且不带 `[标签]` 的映射逐条计数，并用 [`rzd_self_read()`](src/util.c) 读首 8 字节判断 ELF 魔数。
+
+`zygisk.image` 在同一窗口内读实现身份。把 `0x2bfb4c0000` 起的 811008 字节取出后，ELF 头为 `ET_DYN EM_AARCH64`，offset 3214 处是 `libzygisk.so`，前 12 KiB 内另有 `zygisk_entry`、`ZNAllocator`、`zn_alloc_small_objects`、`zn_alloc_lob`。该映像的动态段被清成单条 `DT_NULL`，指针链不可用，因此判据取内容扫描。
+
+分辨结果：`zygote64` 命中 2 个窗口（`2bfb4b9000 rw-p`、`2bfb4c0000 r-xp`），`dev.rz.detector` 与 `dev.rz.control` 各扫描 30 与 33 个窗口、命中 0。两者都不在任何 Zygisk 模块的作用域内，Zygisk Next 在 specialize 时把整段清理干净。作用域内的进程保留这段布局：`com.android.systemui` 与 `com.tencent.mobileqq` 各保留 2 段，地址与 zygote 一致。
+
+#### 出生时钟（timing.birth）
+
+[`probe_birth.c`](src/probe_birth.c) 在 `JNI_OnLoad` 的第一条语句读 `/proc/self/task/<gettid>/schedstat`（在 cpu 纳秒、可运行等待纳秒、被调度进来的次数）、`/proc/self/task/<gettid>/stat` 的次缺页与主缺页、`/proc/self/status` 的自愿与非自愿上下文切换，以及 `getrusage` 的进程级双时钟。`/proc/self` 指向线程组长，探测线程不是组长时读到的是别人的账，因此一律走 `task/<gettid>` 路径。
+
+判据读的是 `fork` 清零之后、本库载入之前的区间。内核在 `copy_process` 里把子任务的 `sum_exec_runtime`、`sched_info`、`rusage` 与切换计数归零，模块在子进程里判断该不该保留载荷时读的配置、比的作用域全部落在这个区间内；`munmap` 发生在其后，抹不掉已经记下的数。
+
+同机对照用一条 `fork` 加 `execv("/system/bin/sh", {"-c", "exit 0"})` 的控制进程经 `wait4` 取 `rusage`，给出此刻一条干净启动的价格。自检 `selftest.birth` 按墙钟空转 30 ms 并要求两路计数同时前进。
+
+#### 出生时钟对照（A/B/A/B/A/B）
+
+`znctl disable-zygisk` 切换后重启，每次开机连续 `force-stop` 加 `start` 采样。A 为 loader 在 zygote 内，B 为 `zygote64` 的 `maps` 内载荷波段为空。
+
+| 状态 | 本线程缺页 | 被调度进来的次数 | 自愿切换 |
+| :--- | :--- | :--- | :--- |
+| A | 1782–2105 | 51–82 | 55–77 |
+| B | 1687–1748 | 32–51 | 30–45 |
+
+缺页数随开机世代漂移 250 余页，B 侧自身也漂 60 页；唤醒次数与切换次数跨世代稳定。起初判据要求唤醒次数与缺页数同时越过空带，一轮开启态样本里唤醒次数掉到 51（关闭态最大值同为 51）而缺页 1788 页仍在带内，整轮漏检；改为三路取或，单路抖动不再决定结论。最终二进制复核：A 侧命中 `timing.birth` 并给出 `self_score=40`、`SUSPICIOUS`，B 侧 `CLEAN`、`self_score=0`。
+
+代价量级为每个作用域外子进程多约 90 页缺页与 20 余次阻塞唤醒，约 350 KiB 接触面；cpu 时间差在 1 ms 以内，不可用。判据统计的是「载入本库之前这个进程做过多少事」，分不清 loader 与平台启动逻辑，因此封顶 `STRONG`。
+
+#### 移除的通道
+
+以下通道在 A/B 对照中与注入状态无关，已删除：`zygisk.band`（载荷波段占位，作用域外恒为空）、`sock.bindprobe`（抽象套接字占用探针，只验证通道本身）、`timing.syscall` 与 `timing.isoprocess`（fork 子进程继承同一套 hook，差不出东西）、`proc.visible` 与 `global.pidstat`、`sock.peer` 与 `sock.domains`、`sys.escape` 与 `sys.modules`、`base.*`、`hook.*`（脏位、链接器计数、分配器脚印、TLS 键、信号归属、`RTLD_NOLOAD`、persona、环境继承、属性记录、命名空间映射）、`state.*`（inode、`prctl`、dumpable、上限、nice、cgroup、时间命名空间、io、`VmFlags`、memfd、age），以及配套的 `isolatedProcess` 服务、`zygotePreloadName` 预载类与清单改动。
+
 
 [`main.c`](src/main.c) 将名称以 `global.` 开头的发现累加到全局分，其余发现累加到进程分。两者分别判定，互不相加。
 

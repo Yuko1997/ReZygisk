@@ -15,7 +15,10 @@ void rzd_add(struct rzd_ctx *ctx, const char *probe, enum rzd_level level,
     struct rzd_finding *f;
     va_list ap;
 
-    if (ctx->n_findings >= RZD_MAX_FINDINGS) return;
+    if (ctx->n_findings >= RZD_MAX_FINDINGS) {
+        ctx->findings_dropped++;
+        return;
+    }
 
     f = &ctx->findings[ctx->n_findings++];
     f->probe = probe;

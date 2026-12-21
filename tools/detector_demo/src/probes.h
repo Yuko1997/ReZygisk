@@ -50,9 +50,27 @@ struct rzd_mount {
     char opts[160];
 };
 
+struct rzd_anon_exec {
+    int total;
+    int elf;
+    int zn;
+    int zn_exec;
+    int residue;
+    unsigned long scanned;
+    unsigned long bytes;
+    uintptr_t first_addr;
+    unsigned long first_kib;
+    uintptr_t first_zn;
+    unsigned long first_zn_kib;
+    uintptr_t first_residue;
+    unsigned long first_residue_kib;
+    char first_token[32];
+};
+
 struct rzd_ctx {
     struct rzd_finding findings[RZD_MAX_FINDINGS];
     size_t n_findings;
+    size_t findings_dropped;
     size_t probes_run;
     size_t probes_blocked;
     uid_t uid;
@@ -61,6 +79,7 @@ struct rzd_ctx {
     struct rzd_mount *mounts;
     size_t n_mounts;
     int module_hits;
+    int module_anon;
     int global_pid_matches;
     int java_injected;
     int dex_in_memory;
@@ -117,9 +136,14 @@ void rzd_probe_unix(struct rzd_ctx *ctx);
 void rzd_probe_self(struct rzd_ctx *ctx);
 void rzd_probe_maps(struct rzd_ctx *ctx);
 void rzd_probe_module(struct rzd_ctx *ctx);
+int rzd_module_anon_scan(struct rzd_anon_exec *out);
+bool rzd_znimage_selftest(void);
 void rzd_probe_mount(struct rzd_ctx *ctx);
 void rzd_probe_handshake(struct rzd_ctx *ctx);
 void rzd_probe_timing(struct rzd_ctx *ctx);
+void rzd_probe_birth(struct rzd_ctx *ctx);
+void rzd_birth_capture(void);
+int rzd_birth_selftest(unsigned long long *cpu_ns, unsigned long long *us);
 void rzd_probe_global(struct rzd_ctx *ctx);
 void rzd_probe_dexscan(struct rzd_ctx *ctx);
 void rzd_probe_zygote(struct rzd_ctx *ctx);

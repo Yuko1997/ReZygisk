@@ -20,10 +20,11 @@
 | `src/probe_unix.c` | `/proc/net/unix` 中暴露 root 管理器目录的套接字 |
 | `src/probe_self.c` | `TracerPid`、seccomp、environ、线程名、auxv、SELinux 域、自身 FD |
 | `src/probe_maps.c` | 幽灵路径、solist 缺失、inode 不符、RWX、匿名可执行段、删除文件映射；模块树与 loader 名路径在此静默跳过，交给 `module.form` |
-| `src/probe_module.c` | 通用 Zygisk 形态判据 `module.form`：`/proc/self/maps` 内落在模块树上的可执行映射，附带实现名与框架名归属 |
+| `src/probe_module.c` | 通用 Zygisk 形态判据 `module.form`（模块树内的可执行映射）、`module.anon`（既无路径又无标签的可执行映射）、`module.residue`（只清理了文本段的残留 ELF 段）与 `zygisk.image`（匿名窗口内的 loader 身份串），附带实现名与框架名归属 |
 | `src/probe_mount.c` | `mountinfo` 与 `mounts` 条目交叉校验、全量 statfs 类型校验、peer group 分布、fd 的 `mnt_id` 归因、root 管理器目录挂载与 KSU/APatch source 字符串 |
 | `src/probe_handshake.c` | `prctl` 控制握手、控制套接字连接、`/data/adb` 路径探测、`getpriority` UID 可见性 |
 | `src/probe_timing.c` | `mountinfo` 与 `mounts` 按字节归一化的读取耗时对比 |
+| `src/probe_birth.c` | 出生时钟：在本库载入的那一刻读出生线程的 `schedstat`（在 cpu 时间、可运行等待时间、被调度进来的次数）、按线程计的缺页数与进程级上下文切换次数，以一条 `fork` 加 `execv` 的全新控制进程作同机对照；判据为 `timing.birth`，自检为 `selftest.birth` |
 | `src/probe_dexscan.c` | 匿名可读内存段扫描 dex 魔数，命中即 `dex.memory`；`process_vm_readv` 优先、`sigsetjmp` 保护 memcpy 兜底，预算 576 MB、单区 64 MB、块 256 KB，自检在子进程内执行 |
 | `src/probe_global.c` | 不依赖注入的全局通道：进程名扫描、zygote 的 `comm` 命中后读其 `maps`、`NETLINK_SOCK_DIAG` 枚举、抽象套接字连接、init 视图、`/proc/net` 矩阵、系统属性、`/dev/socket`、root 二进制路径、fork 开销 |
 | `src/probe_zygote.c` | zygote 侧痕迹：`[stack]` 尾部的 JNI 定位器 lane 与 java 描述符、`cmdline`、`NSpid`、`Dumpable`、SELinux 域、`memfd` 陷阱描述符跨 fork 存活校验 |
@@ -83,18 +84,18 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 | 字段 | 含义 |
 | :--- | :--- |
-| `scope=INJECTED_NATIVE` | `/proc/self/maps` 中出现落在模块树内的可执行映射，即 `module_hits>0` |
+| `scope=INJECTED_NATIVE` | `/proc/self/maps` 中出现落在模块树内的可执行映射（`module_hits>0`），或出现既无路径又无 `[标签]` 的可执行映射（`module_anon>0`） |
 | `scope=INJECTED_JAVA` | 命中 `java.memdex`、`java.payload` 或 `java.heap` 中的任一项 |
 | `scope=INJECTED_DEX` | 只在匿名内存中命中 dex 镜像 |
 | `scope=OUT_OF_SCOPE` | 以上三类证据均未命中 |
 
 分开统计 `self_*` 与 `global_*` 的原因：`self_*` 在进程被注入时才有判别力，`global_*` 面向未被注入的进程，两者混在一起会让注入态的高分掩盖全局通道的失效。
 
-首行另有五个计数：`module_hits` 是模块树内的可执行映射条数，`zygote_hits`、`zygisk_hits`、`lsposed_hits`、`memory_hits` 各自统计对应家族中 `STRONG` 及以上等级的条目数。`module.form` 的命中路径带 loader 名时同时计入 `zygisk_hits`，框架名归属由 `lsposed.maps` 按映射名判定。计数只反映命中数目，评分仍由条目等级累加。
+首行另有六个计数：`module_hits` 是模块树内的可执行映射条数，`module_anon` 是既无路径又无 `[标签]` 的可执行映射条数，`zygote_hits`、`zygisk_hits`、`lsposed_hits`、`memory_hits` 各自统计对应家族中 `STRONG` 及以上等级的条目数。`module.form` 的命中路径带 loader 名时同时计入 `zygisk_hits`，框架名归属由 `lsposed.maps` 按映射名判定。计数只反映命中数目，评分仍由条目等级累加。
 
-`scope` 只由三条进程内证据决定：`module_hits`、`java_injected`、`dex_in_memory`。另有三条通道参与评分但不改变 `scope`：`mount.datadir`（命名空间内出现 root 管理器目录挂载，`DECISIVE`）、`mount.kernel`（挂载 source 带 KSU 或 APatch 字符串，`STRONG`）、`global.zygote`（zygote 的 `maps` 可读且暴露模块路径时 `DECISIVE`，可读但无模块路径时 `STRONG`）。这三条在命中时才输出条目，阴性结果由 `mount.summary`、`mount.cross` 与 `global.pids` 的读数承担。
+`scope` 只由四条进程内证据决定：`module_hits`、`module_anon`、`java_injected`、`dex_in_memory`。另有三条通道参与评分但不改变 `scope`：`mount.datadir`（命名空间内出现 root 管理器目录挂载，`DECISIVE`）、`mount.kernel`（挂载 source 带 KSU 或 APatch 字符串，`STRONG`）、`global.zygote`（zygote 的 `maps` 可读且暴露模块路径时 `DECISIVE`，可读但无模块路径时 `STRONG`）。这三条在命中时才输出条目，阴性结果由 `mount.summary`、`mount.cross` 与 `global.pids` 的读数承担。
 
-自检有三项：创建一块 `memfd` 可执行映射，验证 maps 计数与 `dl_iterate_phdr` 缺失判定确实会触发，随后释放；在子进程内种入 dex 头，验证扫描器能定位魔数；用 4 条 root 管理器路径与 4 条应用可见路径验证模块树谓词的分类。通过时记 `INFO`，失败记 `STRONG`，避免把探针失效读成未命中。
+自检有六项：创建一块 `memfd` 可执行映射，验证 maps 计数与 `dl_iterate_phdr` 缺失判定确实会触发，随后释放；种入一块含 ELF 魔数的匿名可执行映射，验证 `module.anon` 能识别并在释放后归零；种入含 `zn_alloc_lob` 的匿名映像，验证 `zygisk.image` 能读到动态串表；在子进程内种入 dex 头，验证扫描器能定位魔数；用 4 条 root 管理器路径与 4 条应用可见路径验证模块树谓词的分类；按墙钟空转 30 ms 验证出生计数确实会前进。通过时记 `INFO`，失败记 `STRONG`，避免把探针失效读成未命中。
 
 ## 通用判据
 
@@ -111,6 +112,26 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 同一份 `.so` 在进程内通常有多个映射段，`lsposed.maps` 因此按路径去重：首段计分，其余段只记条数。以 Zygisk 模块形式加载的 hook 框架，其 `.so` 由模块自身的命名空间载入，映射表里有它，`dl_iterate_phdr` 却枚举不到，`zygisk.solist` 与 `maps.solist` 对它无效，`module.form` 是能稳定看见它的进程内判据。
 
 判据的作用面等于模块的注入作用域：进程被某个 Zygisk 模块覆盖时命中，落在作用域外时为零。纯 Java 载荷（`InMemoryDexClassLoader`）不产生模块映射，`module_hits` 保持 0，此时由 Java 侧与内存侧判据接手。
+
+`module.anon` 覆盖把路径藏掉的实现。Zygisk Next 把 loader 与各模块映像映射进匿名内存，映射行既没有路径也没有 `[标签]`，路径键在这种布局上永远为零。这段布局由 zygote 在 fork 前建立，随 fork 进入作用域内的子进程；打包应用自身不会产生这类映射。
+
+| 项 | 内容 |
+| :--- | :--- |
+| 命中条件 | `perms[2]` 为 `x`，路径字段为空，且不带 `[vdso]`、`[heap]` 这类标签 |
+| 判定分级 | 首个字节为 ELF 魔数时 `DECISIVE`，其余 `STRONG`；条数为 0 时输出 `INFO` 作为阴性读数 |
+| 明细 | 条数、ELF 命中数、首个映射地址与大小、可执行字节总量 |
+| 与 `maps.anon` 的关系 | `maps.anon` 只对 64 KiB 以上的匿名可执行段记 `WEAK` 形态读数；`module.anon` 覆盖全部尺寸，命中即计入 `module_anon` 与 `scope` |
+
+`zygisk.image` 在匿名窗口内读出实现身份。loader 把自身 soname 与分配器入口名保留为字符串，映射时无法改写，因此无论映射名被清空成什么样，映像自身仍自报家门。判据对每个无路径、可读、不小于 4 KiB 的映射扫描前 64 KiB 内容，命中 `zn_alloc_lob`、`zn_alloc_small_objects`、`zygisk_entry`、`libzygisk.so`、`libzn_loader.so`、`ZNAllocator` 之一即可，单轮总预算 8 MiB。
+
+| 项 | 内容 |
+| :--- | :--- |
+| 命中条件 | 映射路径为空、权限可读、长度不小于 4 KiB，且前 64 KiB 内容含上述身份字符串之一 |
+| 判定分级 | 命中即 `DECISIVE`，明细给出命中的字符串、可执行子集条数与首个命中地址；同时计入 `zygisk_hits` |
+| 不可执行窗口 | 同样参与扫描。只清理文本段而留下 `r--` 或 `rw-` 段的实现仍会被命中 |
+| 自检 | `selftest.zygiskimage` 种入含 `zn_alloc_lob` 的匿名可执行页，要求扫描命中并在释放后归零 |
+
+`module.residue` 取另一类清理不彻底的形态：无路径且不可执行的映射若以 ELF 头起始，说明实现只清理了文本段，记 `STRONG`。
 
 ## 两段式采集
 
@@ -285,11 +306,42 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 `java.heap` 不依赖硬编码类名：应用自转储 `hprof`，解析顶层 `LOAD CLASS` 记录得到进程内全部活类名，再用应用 loader 逐个解析，解析失败者即由应用不可达的 loader 定义。数组后缀先剥离再解析元素类型，`Proxy` 生成名排除在统计外。
 
 ## 判据取舍
+## 出生时钟
+
+其余各节读的都是当前状态，而 loader 的执行窗口在探测代码跑起来之前就已经关上，`munmap` 又把映射表还原干净。这一节改读在窗口内被内核记下、事后无法回写的账：`fork` 把子任务的 `sum_exec_runtime`、`sched_info`、进程级 `rusage` 与上下文切换计数全部清零，从 fork 到本库载入之间的每一拍都记在这个进程名下，其中包括别的程序插进来的工作。Zygisk Next 在作用域外的子进程里必须判断是否保留载荷，读配置、比对作用域都在这个线程上阻塞过，代价留在计数里，清理发生在其后，抹不掉。
+
+| 项 | 内容 |
+| :--- | :--- |
+| 判据 | `timing.birth`：出生线程的本线程次缺页数、被调度进来的次数、进程级自愿上下文切换次数。任一路越过 1770 页、56 次、52 次即 `STRONG`，越过 1755 页、54 次、48 次为 `WEAK`，其余 `INFO` 并给出全部读数 |
+| 采样点 | `JNI_OnLoad` 的第一条语句，早于任何探针与任何自检 |
+| 采样路径 | `/proc/self/task/<gettid>/schedstat` 与 `/proc/self/task/<gettid>/stat`。`/proc/self` 指向线程组长，探测线程不是组长时读到的是别人的账 |
+| 控制进程 | `fork` 后立刻 `execv` 到 `/system/bin/sh -c "exit 0"`，用 `wait4` 取 `rusage`。`exec` 重建地址空间，这条路径不经过 zygote，给出的是本机此刻一条干净启动的价格 |
+| 自检 | `selftest.birth` 按墙钟空转 30 ms，要求任务时钟与进程时钟同时前进；读不出增量记 `STRONG`，避免把「读不到」读成「没发生」 |
+
+空转必须跨过多个 tick：调度器在调度点上才把当前片折进计数，短于一个 tick 的空转读出来是零增量。`selftest.birth` 起初正是因此误报，短循环改成 30 ms 墙钟后通过。
+
+三路取或的原因来自实测：判据起初要求唤醒次数与缺页数同时越过空带，一轮开启态样本里唤醒次数掉到 51（关闭态的最大值也是 51）而缺页 1788 页仍在带内，整轮因此漏检。三路计数互相独立，单路抖动不再决定结论。
+
+**对照实验**：同一台设备，`znctl disable-zygisk` 切换后重启，每次开机连续 `am force-stop` 加 `am start` 采样。A 为 loader 在 zygote 内（`inject_state:1`），B 为 `zygote64` 的 `maps` 内载荷波段为空。
+
+| 状态 | 本线程缺页 | 被调度进来的次数 | 自愿切换 |
+| :--- | :--- | :--- | :--- |
+| A | 1782–2105 | 51–82 | 55–77 |
+| B | 1687–1748 | 32–51 | 30–45 |
+
+缺页数随开机世代漂移 250 余页，B 侧自身也漂 60 页，因此固定页阈值必须靠另两路兜底；唤醒次数与切换次数跨世代稳定。最终二进制复核为 A 侧命中 `timing.birth` 并给出 `self_score=40`、`SUSPICIOUS`，B 侧 `CLEAN`、`self_score=0`，含开机后首次冷启动。
+
+代价量级：loader 在每个作用域外的子进程里多约 90 页缺页与 20 余次阻塞唤醒，接触面约 350 KiB；同一线程的 cpu 时间只差 1 ms 以内，落在频率噪声里，所以 cpu 时间不能当判据。
+
+上限：这三项统计的是「本进程在载入本库之前做过多少事」，分不清 loader 与平台自身的启动逻辑，因此判 `STRONG` 而不判 `DECISIVE`；页阈值跨机型不可移植，换机型需要重测空带。
+
 
 以下路径看起来可用，实现或测量后改成了其它形式：
 
 - **全量 fd 的 `mnt_id` 统计**：由 zygote 在进入应用命名空间之前打开的描述符，其 `mnt_id` 属于父命名空间，全量统计会把常规形态读成缺失。现只校验本进程新开的路径描述符。
 - **`mountinfo` 与 `mounts` 的耗时比值**：`mountinfo` 每条记录的解码量本来就高于 `mounts`，比值缺少跨机型可比基线。现只输出测量值，不计分。
+- **另起子进程当计时参照**：从本进程 `fork` 出的子进程继承同一套映射与 hook，用它给本进程的系统调用计时，两者差不出东西。改为读内核在 fork 时就已清零的计数，即 `timing.birth`。
+- **单路阈值**：出生时钟的三路计数各自都会随开机世代漂移，任一路单独设阈值都会既漏检又误报。现三路取或，阈值落在实测空带里。
 - **loader 实例计数**：多个 `PathClassLoader` 实例属常规形态。现按 loader 类型判定，`PathClassLoader`、`DelegateLastClassLoader`、`BootClassLoader` 视为基线。
 - **dex 扫描自检**：自检种入的页会被同进程的扫描命中，报出并不存在的镜像。现把自检放进子进程。
 - **堆内类名统计**：数组类名与 `Proxy` 生成名会被判为不可解析。现剥离数组后缀、排除代理名。
@@ -302,7 +354,9 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 应用上下文能读到的注入证据集中在自己身上：`/proc/self/*`、自身内存、自身描述符与自身的 Java 运行时。模块树内的可执行映射（`module.form`）落在这一面内，作用面等于模块的注入作用域，落在作用域外的进程没有对应的进程内信号。Java 侧与内存侧把证据转移到堆、匿名内存与文本段，`java.heap`、`dex.memory`、`mem.text` 系列因此在作用域外仍然有效。
 
-跨进程与内核侧的通道取决于设备的 SELinux 策略与模块能力位。常见形态是 `/proc` 目录只暴露自身、套接字表与套接字诊断通道被拒绝、init 视图不可读、系统属性未被改写、root 二进制路径不可 stat，`hide` 类能力的作用面正落在这些接口上。`global` 与 `kernel` 系列在这些设备上停在 `INFO`，报告的 `blocked=` 计数记录被拒绝的观测项数，三项自检保证判据失效与未命中在报告里可区分。
+`timing.birth` 是唯一在作用域外仍然有效的进程内判据：它读的不是映射、不是指针、不是字符串，而是本进程在载入检测库之前花掉的代价。模块把载荷完整清理掉，代价仍然付过。
+
+跨进程与内核侧的通道取决于设备的 SELinux 策略与模块能力位。常见形态是 `/proc` 目录只暴露自身、套接字表与套接字诊断通道被拒绝、init 视图不可读、系统属性未被改写、root 二进制路径不可 stat，`hide` 类能力的作用面正落在这些接口上。`global` 与 `kernel` 系列在这些设备上停在 `INFO`，报告的 `blocked=` 计数记录被拒绝的观测项数，六项自检保证判据失效与未命中在报告里可区分。
 
 `dex.memory` 依赖 dex 头部完整。注入器把内存映射 relabel 并抹掉魔数后，魔数扫描失效，此时判定要落到 Java 侧。
 

@@ -47,7 +47,7 @@ static unsigned int global_score_of(const struct rzd_ctx *ctx) {
 }
 
 static const char *scope_of(const struct rzd_ctx *ctx) {
-    if (ctx->module_hits > 0) return "INJECTED_NATIVE";
+    if (ctx->module_hits > 0 || ctx->module_anon > 0) return "INJECTED_NATIVE";
     if (ctx->java_injected) return "INJECTED_JAVA";
     if (ctx->dex_in_memory) return "INJECTED_DEX";
     if (ctx->yuki_matched) return "YUKI_RUNTIME";
@@ -149,6 +149,7 @@ static void run_all(struct rzd_ctx *ctx, int deep) {
     rzd_probe_lsposed(ctx, deep != 0);
     rzd_probe_memory(ctx, deep != 0);
     rzd_probe_global(ctx);
+    rzd_probe_birth(ctx);
     if (!deep) return;
     rzd_probe_timing(ctx);
     rzd_probe_dexscan(ctx);
@@ -232,6 +233,77 @@ static void selftest(struct rzd_ctx *ctx, const char *out_path, int deep) {
                     wrong, n_in + n_out);
     }
 
+    {
+        struct rzd_anon_exec planted;
+        struct rzd_anon_exec after;
+        void *page = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int scanned = 0;
+        int planted_ok = 0;
+        int cleared = 0;
+
+        memset(&planted, 0, sizeof(planted));
+        memset(&after, 0, sizeof(after));
+
+        if (page == MAP_FAILED) {
+            rzd_add(ctx, "selftest.anon", RZD_INFO,
+                    "cannot reserve an anonymous page: %s", strerror(errno));
+        } else {
+            memcpy(page, "\177ELF", 4);
+            if (mprotect(page, 65536, PROT_READ | PROT_EXEC) != 0) {
+                rzd_add(ctx, "selftest.anon", RZD_INFO,
+                        "cannot mark the anonymous page executable: %s",
+                        strerror(errno));
+            } else {
+                scanned = 1;
+                planted_ok = rzd_module_anon_scan(&planted) > 0 &&
+                             planted.elf > 0;
+            }
+            munmap(page, 65536);
+
+            if (scanned) {
+                cleared = rzd_module_anon_scan(&after) == 0;
+                if (planted_ok && cleared)
+                    rzd_add(ctx, "selftest.anon", RZD_INFO,
+                            "anonymous executable scan flags a planted ELF image "
+                            "(total=%d elf=%d) and returns to zero after release",
+                            planted.total, planted.elf);
+                else
+                    rzd_add(ctx, "selftest.anon", RZD_STRONG,
+                            "anonymous executable scan did not respond to a "
+                            "planted ELF image (planted=%d cleared=%d)",
+                            planted_ok, cleared);
+            }
+        }
+    }
+
+    if (rzd_znimage_selftest())
+        rzd_add(ctx, "selftest.zygiskimage", RZD_INFO,
+                "anonymous image scanner reads a planted dynamic string table "
+                "naming the Zygisk loader and returns to zero after release");
+    else
+        rzd_add(ctx, "selftest.zygiskimage", RZD_STRONG,
+                "anonymous image scanner cannot read a planted dynamic string "
+                "table naming the Zygisk loader, a negative scan proves nothing");
+
+    {
+        unsigned long long spent_ns = 0;
+        unsigned long long spent_us = 0;
+        int clock_rc = rzd_birth_selftest(&spent_ns, &spent_us);
+
+        if (clock_rc == 0)
+            rzd_add(ctx, "selftest.birth", RZD_INFO,
+                    "burning cycles moved the task clock by %llu ns and the "
+                    "process clock by %llu ns, so both birth counters advance",
+                    spent_ns, spent_us);
+        else
+            rzd_add(ctx, "selftest.birth", RZD_STRONG,
+                    "burning cycles left the task clock at %llu ns and the "
+                    "process clock at %llu ns (%d), a birth reading of zero "
+                    "proves nothing",
+                    spent_ns, spent_us, clock_rc);
+    }
+
     if (!deep) return;
 
     if (rzd_dexscan_selftest())
@@ -258,15 +330,15 @@ static char *build_report(struct rzd_ctx *ctx, int deep) {
     score = score_of(ctx) - global_score;
     off += (size_t)snprintf(out + off, cap - off,
                             "RZDET v4 uid=%u pid=%d ppid=%d stage=%s scope=%s "
-                            "module_hits=%d java_injected=%d dex_in_memory=%d "
-                            "zygote_hits=%d zygisk_hits=%d lsposed_hits=%d "
-                            "memory_hits=%d\n",
+                            "module_hits=%d module_anon=%d java_injected=%d "
+                            "dex_in_memory=%d zygote_hits=%d zygisk_hits=%d "
+                            "lsposed_hits=%d memory_hits=%d\n",
                             (unsigned)ctx->uid, (int)ctx->pid, (int)ctx->ppid,
                             deep ? "full" : "quick", scope_of(ctx),
-                            ctx->module_hits, ctx->java_injected,
-                            ctx->dex_in_memory, ctx->zygote_hits,
-                            ctx->zygisk_hits, ctx->lsposed_hits,
-                            ctx->memory_hits);
+                            ctx->module_hits, ctx->module_anon,
+                            ctx->java_injected, ctx->dex_in_memory,
+                            ctx->zygote_hits, ctx->zygisk_hits,
+                            ctx->lsposed_hits, ctx->memory_hits);
     off += (size_t)snprintf(out + off, cap - off,
                             "self_score=%u global_score=%u self_verdict=%s "
                             "global_verdict=%s\n",
@@ -274,6 +346,9 @@ static char *build_report(struct rzd_ctx *ctx, int deep) {
                             verdict_of(global_score));
     off += (size_t)snprintf(out + off, cap - off, "findings=%zu blocked=%zu\n",
                             ctx->n_findings, ctx->probes_blocked);
+    if (ctx->findings_dropped)
+        off += (size_t)snprintf(out + off, cap - off,
+                                "findings_dropped=%zu\n", ctx->findings_dropped);
 
     for (i = 0; i < ctx->n_findings; i++) {
         const struct rzd_finding *f = &ctx->findings[i];
@@ -376,6 +451,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     cls = (*env)->FindClass(env, "dev/rz/detector/MainActivity");
     if (!cls) return JNI_ERR;
     if ((*env)->RegisterNatives(env, cls, methods, 1) != 0) return JNI_ERR;
+
+    rzd_birth_capture();
     rzd_start_family();
     rzd_history_init();
     return JNI_VERSION_1_6;
