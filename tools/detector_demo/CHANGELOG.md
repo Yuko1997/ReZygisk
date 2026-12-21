@@ -28,6 +28,12 @@
 - 修正 `selftest.dex`：自检原先与真实扫描共用 576 MB 预算，区数多时预算在种入页之前耗尽，把能工作的扫描器报成失败。现自检只在「包含种入页」的那一区上跑同一套扫描代码，结果不再依赖地址空间大小。
 - `dex.scan` 在预算耗尽时改报已扫区数与剩余区数，此前与其他「扫完未命中」的情形共用一句话。
 - 两个通道的实测复测：`91381d21` 上 Zygisk Next 开启态 3 轮 `self_score=40`（缺页 2090–2135、唤醒 59–70），关闭态 3 轮 `self_score=0`（缺页 1693–1708、唤醒 36–51），复原后再测一轮 1810 页仍判 `STRONG`；`emulator-5554`（Android 17、原生桥接、NeoZygisk 停用）由 170 分降到 40 分，剩余分项只有 `zygisk.env` 的配置目录命中。
+- 新增 x86_64 ABI：`build.ps1` 用 NDK 的 `x86_64-linux-android34-clang` 多编一份 `librzdetector.so`，与 arm64-v8a 一起打进 APK。此前测试包只带 arm64，在 x86_64 模拟器上由 native bridge 翻译执行，`timing.birth` 被桥接门控关掉，x86_64 的 zygisk 载荷也不可能出现在一个 guest 进程里；现在模拟器上检测器以原生 x86_64 进程运行。
+- `emulator-5554` 装上 Zygisk Next 1.5.3 与三个 zygisk 模块后仍报 `CLEAN` 的根因：检测器不在任何模块的作用域内。zygote 里有 `libzygisk.so`、`zygisk-sui`、`zygisk_lsposed`、`zygisk_fusehide` 的载荷，`zygisk-sui` 用 `system_ui`、`settings` 两个名单文件限定注入对象，检测器进程里 `grep -c zygisk` 为 0，ZN 在作用域外把载荷完整 unmap。这是实现按作用域清理的正常行为，不是判据失灵。
+- `timing.birth` 增加缺页单路门：缺页越过 1876 页直接判 `STRONG`，不再要求旁证。x86_64 上干净态 1732–1759 页、注入态 1939–1965 页，缺页单独即可分开，而被调度次数在两侧重叠（干净 24–53 对注入 47–93），原先两个注入态样本因为唤醒次数没到门而停在 `INFO`。
+- `timing.birth` 的阻塞门从 48 次降到 43 次。`91381d21` 上 ZN 只加载 `zygisk_lsposed` 一个模块的 zygisk 部分时，注入态缺页从 2090–2135 页降到 1758–1810 页，干净态仍是 1693–1748 页，缺页门依旧成立，靠阻塞读数区分；1810 页那轮阻塞 45 次，原门 48 会漏掉。
+- 修正 `maps.anon` 与 `mem.maps`：`[anon_shmem:` 是内核命名的共享匿名对象（例如 `dalvik-zygote-jit-code-cache`），每个应用都有，原判按 `[anon` 前缀计入匿名可执行段，在 x86_64 上稳定产生两条 `WEAK` 共 20 分。现按 `[anon_shmem:` 前缀排除。
+- 实测：`emulator-5554` 上 ZN 开启态 4 轮 `self_score=40`（缺页 1939–1965、阻塞 18–39），关闭态 5 轮 `self_score=0`（缺页 1732–1759、阻塞 14–45）。
 
 ### 检测原理
 

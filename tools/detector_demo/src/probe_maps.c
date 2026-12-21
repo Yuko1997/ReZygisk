@@ -130,6 +130,14 @@ static bool maps_line(char *line, void *ud) {
     if (!path) {
         char *br = strchr(line, '[');
 
+        /*
+         * The kernel names a shared anonymous object, and every process that
+         * maps the zygote jit cache carries the same name. A mapping with such
+         * a name is a labelled object the platform created, not the untagged
+         * anonymous executable memory an injected payload needs.
+         */
+        if (br && strncmp(br, "[anon_shmem:", 12) == 0) return true;
+
         st->anon_exec++;
         st->anon_exec_bytes += end - start;
         if (end - start >= 65536) {

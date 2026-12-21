@@ -11,18 +11,23 @@ $bt = Join-Path $sdk "build-tools\36.0.0"
 $jar = Join-Path $sdk "platforms\android-36\android.jar"
 $jdk = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME "bin" } else { "D:\dependency\java\temurin-17.0.21.1\bin" }
 $cc = Join-Path $sdk "ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android34-clang.cmd"
+$ccX86 = Join-Path $sdk "ndk\28.2.13676358\toolchains\llvm\prebuilt\windows-x86_64\bin\x86_64-linux-android34-clang.cmd"
 
 $out = Join-Path $dir "out"
 $classesDir = Join-Path $out "classes"
 $apkStage = Join-Path $out ("apk-" + $PkgName)
 $libDir = Join-Path $apkStage "lib\arm64-v8a"
+$libDirX86 = Join-Path $apkStage "lib\x86_64"
 
-New-Item -ItemType Directory -Force -Path $classesDir, $libDir | Out-Null
+New-Item -ItemType Directory -Force -Path $classesDir, $libDir, $libDirX86 | Out-Null
 
 $sources = Get-ChildItem -File (Join-Path $dir "src") -Filter "*.c" | ForEach-Object { $_.FullName }
 
 & $cc -shared -fPIC -O2 -Wall -Wextra "-Wl,-z,max-page-size=16384" -o (Join-Path $libDir "librzdetector.so") $sources -llog -ldl
 if ($LASTEXITCODE -ne 0) { throw "native build failed" }
+
+& $ccX86 -shared -fPIC -O2 -Wall -Wextra "-Wl,-z,max-page-size=16384" -o (Join-Path $libDirX86 "librzdetector.so") $sources -llog -ldl
+if ($LASTEXITCODE -ne 0) { throw "x86_64 native build failed" }
 
 $javaFiles = Get-ChildItem -Recurse (Join-Path $dir "src") -Filter "*.java" | ForEach-Object { $_.FullName }
 & (Join-Path $jdk "javac.exe") -encoding UTF-8 -cp $jar -d $classesDir $javaFiles
@@ -42,6 +47,7 @@ Copy-Item $baseApk $unsignedApk -Force
 $zip = [System.IO.Compression.ZipFile]::Open($unsignedApk, [System.IO.Compression.ZipArchiveMode]::Update)
 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $apkStage "classes.dex"), "classes.dex", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $libDir "librzdetector.so"), "lib/arm64-v8a/librzdetector.so", [System.IO.Compression.CompressionLevel]::NoCompression) | Out-Null
+[System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $libDirX86 "librzdetector.so"), "lib/x86_64/librzdetector.so", [System.IO.Compression.CompressionLevel]::NoCompression) | Out-Null
 $zip.Dispose()
 
 $alignedApk = Join-Path $out ("aligned-" + $PkgName + ".apk")

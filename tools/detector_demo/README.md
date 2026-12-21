@@ -9,7 +9,7 @@
 | 文件 | 作用 |
 | :--- | :--- |
 | `AndroidManifest.xml` | 单 Activity，无权限声明，minSdk 29。Activity 与 Application 使用全限定名，便于改包名复用 |
-| `build.ps1` | 无 Gradle 构建：NDK clang 编 native、`javac` 加 `d8` 打包 dex、`aapt2` 链接清单、`zipalign` 与 `apksigner` 签名；`-PkgName` 与 `-ApkName` 产出同源异包名 APK |
+| `build.ps1` | 无 Gradle 构建：NDK clang 编 native、`javac` 加 `d8` 打包 dex、`aapt2` 链接清单、`zipalign` 与 `apksigner` 签名；`-PkgName` 与 `-ApkName` 产出同源异包名 APK。NDK 分别编 arm64-v8a 与 x86_64 两份 `librzdetector.so` 一起打包，物理机按 arm64 运行，x86_64 模拟器按原生 x86_64 运行 |
 | `src/dev/rz/detector/RzApp.java` | `Application.attachBaseContext` 阶段加载 native 库、启动监控线程，并在 250 ms 后写一份早期 Java 快照 `java-early.txt` |
 | `src/dev/rz/detector/JavaProbes.java` | 类加载器清点、线程栈外来源类、线程本地值、Application 回调、dex 元素清点、载荷类解析、堆转储类名解析 |
 | `src/dev/rz/detector/MainActivity.java` | 代码构建界面（状态大标题、阶段提示、关键判据、重新检测按钮），分两段触发检测，分别落盘 `report-quick.txt` 与 `report.txt` |
@@ -188,7 +188,7 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 | `maps.inode` | STRONG | 映射记录的 inode 与文件不符 |
 | `maps.rwx` | STRONG | 可写可执行映射 |
 | `maps.tmpdeleted` | STRONG | 可执行映射指向已删除的非 JIT 文件 |
-| `maps.anon` | WEAK | 64 KiB 以上的匿名可执行段 |
+| `maps.anon` | WEAK | 64 KiB 以上的匿名可执行段；内核命名的 `[anon_shmem:` 段不计 |
 | `maps.deleted`、`maps.coverage` | INFO | 已删除 JIT 与 dalvik 映射、整体覆盖读数 |
 
 ### 挂载
@@ -256,7 +256,7 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 | 判据 | 等级 | 观测内容 |
 | :--- | :--- | :--- |
-| `mem.maps` | STRONG | RWX 映射或超阈值的匿名可执行段 |
+| `mem.maps` | STRONG | RWX 映射或超阈值的匿名可执行段；内核命名的 `[anon_shmem:` 段不计 |
 | `mem.vdso` | STRONG | `[vdso]` 条数不为 1，或 `[vdso]` 可写；`AT_SYSINFO_EHDR` 指向桥接自带的 vDSO 时记 `INFO`，指向其它地址记 `WEAK` |
 | `mem.signal` | STRONG | `SIGTRAP`、`SIGBUS`、`SIGSEGV`、`SIGILL` 的处理器落在无属主映射 |
 | `mem.hook` | STRONG | libc 与 libdl 入口归属越界，或序言跳转越过可执行镜像 |
@@ -313,7 +313,7 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 | 项 | 内容 |
 | :--- | :--- |
-| 判据 | `timing.birth`：出生线程的本线程次缺页数作门，被调度进来的次数与进程级自愿上下文切换次数作旁证。缺页越过 1770 页且旁证任一路越过 56 次或 48 次即 `STRONG`；缺页越过 1760 页、唤醒越过 50 次、阻塞越过 45 次记 `WEAK`；其余 `INFO` 并给出全部读数 |
+| 判据 | `timing.birth`：出生线程的本线程次缺页数作门。缺页越过 1876 页即 `STRONG`；缺页越过 1770 页且被调度进来的次数越过 56 次或阻塞越过 43 次亦 `STRONG`；缺页越过 1760 页、唤醒越过 50 次、阻塞越过 45 次记 `WEAK`；其余 `INFO` 并给出全部读数 |
 | 采样点 | `JNI_OnLoad` 的第一条语句，早于任何探针与任何自检 |
 | 采样路径 | `/proc/self/task/<gettid>/schedstat` 与 `/proc/self/task/<gettid>/stat`。`/proc/self` 指向线程组长，探测线程不是组长时读到的是别人的账 |
 | 控制进程 | `fork` 后立刻 `execv` 到 `/system/bin/sh -c "exit 0"`，用 `wait4` 取 `rusage`。`exec` 重建地址空间，这条路径不经过 zygote，给出的是本机此刻一条干净启动的价格 |
@@ -343,6 +343,15 @@ adb shell cat /sdcard/Android/data/dev.rz.detector/files/java-early.txt
 
 A 侧阻塞次数 58–66 次。复原后再测一轮（开机后首次启动）得 1810 页 / 112 次唤醒 / 71 次阻塞，仍判 `STRONG`。缺页两组不重叠，间隔 382 页；本轮注入态整体比上一世代高约 70 页，门的余量主要来自 B 侧上沿（1748 页）与 1770 页之间的距离。
 
+模拟器对照（`emulator-5554`，Android 17 / x86_64，KernelSU，Zygisk Next 1.5.3，作用域内有 `zygisk_lsposed`、`zygisk-sui`、`zygisk_fusehide`，检测器本身不在任何模块的作用域内）：
+
+| 状态 | 本线程缺页 | 被调度进来的次数 | 阻塞次数 | 判定 |
+| :--- | :--- | :--- | :--- | :--- |
+| A（4 轮，`inject_state:1`） | 1939–1965 | 47–93 | 18–39 | 4/4 `STRONG`，`self_score=40` |
+| B（5 轮，`inject_state:5`） | 1732–1759 | 24–53 | 14–45 | 5/5 `CLEAN`，`self_score=0` |
+
+x86_64 上一条干净的 `exec` 只付 436–449 页，而 zygote fork 出来的应用进程付 1732 页以上，基数比 arm64 高一个量级；loader 在作用域外仍然多付 180 到 230 页，两组不重叠。这一侧的被调度次数比 arm64 更不稳（干净态 24–53 对注入态 47–93），因此判定改成缺页单路即可成立。
+
 代价量级：loader 在每个作用域外的子进程里多约 100 到 300 页缺页与 10 到 40 次阻塞唤醒；缺页数随开机世代整体漂移约 250 页，因此页阈值按世代下沿取。同一线程的 cpu 时间、其它线程的 cpu 时间、进程年龄在两组之间完全重叠，均不计分。
 
 测量过但不作判据的读数：`/proc/self/io` 的 `rchar` 与 `syscr` 在 `untrusted_app` 域下被 SELinux 拒绝（`EACCES`），`/proc/uptime` 同样被拒，年龄改用 `CLOCK_BOOTTIME` 后才可用；`VmPTE` 在 A 侧 1036–1048 KiB、B 侧 1020–1068 KiB，两组重叠且单侧波动达 48 KiB；`VmHWM` 只比当前 `VmRSS` 高 24 KiB，说明载荷的匿名页在 `munmap` 之后没有留下峰值。
@@ -369,11 +378,16 @@ A 侧阻塞次数 58–66 次。复原后再测一轮（开机后首次启动）
 - **单次读到的差异**：地址空间在读取期间会被重映射，一次读到的差异不代表文件被改写。现要求内存与文件各重读一次并复现同一个字节，否则计入「瞬态」并在明细里说明。
 - **桥接环境下的 guest 文本比对**：native bridge 为 guest 库准备自己的镜像，页 0 放代码而不是 ELF 头，逐字节比对本该报差异。判定条件取 ABI 目录（`/lib64/arm64/`、`/bin/arm64/` 等）加桥接存在两项同时成立，原生设备上桥接条件为假，比对路径不变。
 
+- **只打包一个 ABI 的检测器**：检测器原先只打包 arm64-v8a，在 x86_64 模拟器上由 native bridge 翻译执行，于是 `timing.birth` 被桥接门控关掉，进程里也从来没有 zygisk 载荷。现同时编 arm64-v8a 与 x86_64，模拟器上以 x86_64 原生进程运行，判据恢复可测。
+- **内核命名的共享匿名段**：`[anon_shmem:dalvik-zygote-jit-code-cache]` 带内核给的名字，每个应用都有，原判据按 `[anon` 前缀把它当成无标签匿名可执行段，在 x86_64 上稳定产生 20 分。现按 `[anon_shmem:` 前缀排除。
+
 ## 观测边界
 
 应用上下文能读到的注入证据集中在自己身上：`/proc/self/*`、自身内存、自身描述符与自身的 Java 运行时。模块树内的可执行映射（`module.form`）落在这一面内，作用面等于模块的注入作用域，落在作用域外的进程没有对应的进程内信号。Java 侧与内存侧把证据转移到堆、匿名内存与文本段，`java.heap`、`dex.memory`、`mem.text` 系列因此在作用域外仍然有效。
 
 `timing.birth` 是唯一在作用域外仍然有效的进程内判据：它读的不是映射、不是指针、不是字符串，而是本进程在载入检测库之前花掉的代价。模块把载荷完整清理掉，代价仍然付过。
+
+载荷是否留在进程里由模块作用域决定。Zygisk Next 在 zygote 中装载载荷后，对每个子进程判断它是否落在某个模块的作用域内，落在作用域外就把载荷完整 unmap，进程里一条相关映射都不剩。实测 `emulator-5554` 上 zygote 里有 `libzygisk.so`、`zygisk-sui`、`zygisk_lsposed`、`zygisk_fusehide` 的载荷，而检测器进程 `grep -c zygisk` 为 0；`zygisk-sui` 用 `system_ui`、`settings` 两个名单文件限定注入对象，检测器不在名单内。这种情形下进程内信号不存在，判定只能落到 `timing.birth` 的代价读数上。
 
 跨进程与内核侧的通道取决于设备的 SELinux 策略与模块能力位。常见形态是 `/proc` 目录只暴露自身、套接字表与套接字诊断通道被拒绝、init 视图不可读、系统属性未被改写、root 二进制路径不可 stat，`hide` 类能力的作用面正落在这些接口上。`global` 与 `kernel` 系列在这些设备上停在 `INFO`，报告的 `blocked=` 计数记录被拒绝的观测项数，六项自检保证判据失效与未命中在报告里可区分。
 

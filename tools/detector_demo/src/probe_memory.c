@@ -371,6 +371,13 @@ static bool anomaly_cb(const struct rzd_map *m, void *ud) {
         return true;
     }
 
+    /*
+     * A kernel named shared object carries a label the platform chose, and the
+     * zygote jit cache is one of them in every app on this device. Untagged
+     * anonymous executable memory is the shape an injected payload leaves.
+     */
+    if (strncmp(m->path, "[anon_shmem:", 12) == 0) return true;
+
     if (m->path[0] == '\0' || strncmp(m->path, "[anon", 5) == 0) {
         st->anon_exec++;
         st->anon_bytes += (unsigned long long)(m->end - m->start);
