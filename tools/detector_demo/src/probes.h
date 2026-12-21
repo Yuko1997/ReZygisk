@@ -152,5 +152,7 @@ void rzd_probe_zygisk(struct rzd_ctx *ctx);
 void rzd_probe_lsposed(struct rzd_ctx *ctx, bool deep);
 void rzd_probe_memory(struct rzd_ctx *ctx, bool deep);
 bool rzd_dexscan_selftest(void);
+void rzd_probe_page(struct rzd_ctx *ctx);
+void rzd_probe_jni(struct rzd_ctx *ctx, void *env_ptr);
 
 #endif

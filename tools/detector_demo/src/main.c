@@ -136,13 +136,15 @@ static const char *verdict_of(unsigned int score) {
     return "CLEAN";
 }
 
-static void run_all(struct rzd_ctx *ctx, int deep) {
+static void run_all(struct rzd_ctx *ctx, int deep, void *env) {
     rzd_probe_kernel(ctx);
     rzd_probe_unix(ctx);
     rzd_probe_self(ctx);
     rzd_probe_maps(ctx);
     rzd_probe_module(ctx);
     rzd_probe_mount(ctx);
+    rzd_probe_page(ctx);
+    rzd_probe_jni(ctx, env);
     rzd_probe_handshake(ctx);
     rzd_probe_zygote(ctx);
     rzd_probe_zygisk(ctx);
@@ -412,7 +414,7 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
     rzd_probe_family(&ctx);
     rzd_probe_nya(&ctx);
     selftest(&ctx, path, deep);
-    run_all(&ctx, deep);
+    run_all(&ctx, deep, env);
     if (java) collect_java(&ctx, java);
     if (java_report) (*env)->ReleaseStringUTFChars(env, java_report, java);
 

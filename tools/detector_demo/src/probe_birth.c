@@ -47,47 +47,55 @@ struct rzd_birth {
 };
 
 /*
- * Counted on this device over seven boots with the loader on and off. With a
- * loader in the zygote the birth thread arrives 58 to 80 times and faults 1790
- * to 2069 pages; without one it arrives 32 to 51 times and faults 1687 to 1748.
- * Neither counter alone is safe, because the first launch after a boot pays for
- * cold caches and the fault count of the same build moves by hundreds from one
- * boot generation to the next. Both counters move together only when code that
- * is not the app ran here, so a verdict needs both to clear its band.
- */
-#define RZD_BIRTH_RUNS_STRONG 56u
-#define RZD_BIRTH_FAULTS_STRONG 1770u
-#define RZD_BIRTH_RUNS_WEAK 50u
-#define RZD_BIRTH_FAULTS_WEAK 1760u
-/*
- * The arrival and yield counters price how often the thread was moved, and a
- * busy boot moves a thread the zygote hands straight to an app as often as it
- * moves one that carried a loader decision. On an x86_64 build the clean band
- * sat at 1741 to 1745 pages over three launches while the arrival count ran 24
- * to 52 against 43 to 59 with a loader present, so the witness decided nothing
- * and two of three loader launches stayed unwritten. The fault count alone
- * separated every launch. A count six percent above the gate therefore carries
- * its own verdict, and the witnesses keep their role below that band.
- */
-#define RZD_BIRTH_FAULTS_ALONE 1876u
-/*
- * voluntary_ctxt_switches counts the times this task went into the scheduler
- * on its own, so it measures blocking waits and not preemption. Across two
- * boot generations with the loader on it read 55, 58, 60, 63 and 82, and with
- * the loader off it read 34, 36 and 41. The first launch after a boot is the
- * one that separates the two counters: on that launch the loader-off process
- * was scheduled in 109 times because the boot was still busy, but it blocked
- * itself only 41 times and the fault count stayed at 1708. A verdict therefore
- * needs the fault count as a gate and only one of the other two as a witness.
+ * Counted on this device over fifteen launches of one build in two install
+ * states. With the loader off the birth thread faulted 1684 to 1816 pages and
+ * arrived 32 to 47 times; with a single module loaded it faulted 1753 to 1955
+ * pages and arrived 46 to 59 times. Reinstalling the same build moved the
+ * loader-off fault count up by 120 pages without the zygote changing, which put
+ * that band inside the loaded one, so the fault count alone stopped separating
+ * the two states. The arrival count kept them apart instead: the six loader-off
+ * launches that cleared the fault gate arrived 32 to 35 times and blocked 29 to
+ * 32 times, while every loaded launch arrived 43 times or more.
  *
- * The yield band moved down with the number of installed modules: with one
- * module loaded the loader-off runs blocked 33 to 41 times and the loader-on
- * runs blocked 43 to 50 while the fault count ran 1693 to 1748 against 1773 to
- * 1795. The fault gate sits above every loader-off sample, so the witness only
- * has to separate a loaded process from a quiet one once that gate is cleared.
+ * Neither counter covers both install states on its own. Each state is excluded
+ * by one of the three: before the reinstall the fault count stays below the
+ * gate, after it the arrival count stays below the floor. A verdict therefore
+ * needs all of them, and none of them decides alone.
  */
-#define RZD_BIRTH_YIELDS_STRONG 43u
-#define RZD_BIRTH_YIELDS_WEAK 45u
+#define RZD_BIRTH_FAULTS_STRONG 1750u
+#define RZD_BIRTH_RUNS_FLOOR 40u
+#define RZD_BIRTH_YIELDS_STRONG 36u
+#define RZD_BIRTH_RATIO_STRONG 3760u
+/*
+ * The witnesses price three different kinds of work. The fault count carries
+ * the loader's bulk: pages it touched to decide the child's scope and to run
+ * module code before this code existed. The arrival count separates a walk of
+ * freshly mapped pages from the loader's own path, because the loader hands the
+ * cpu back to the zygote while it learns who the child is, while a cold cache
+ * faults pages in a tight loop and keeps it. voluntary_ctxt_switches counts the
+ * times this task entered the scheduler on its own, so it prices blocking waits
+ * and not preemption: loader off read 29 to 45 across these launches, loader on
+ * 40 to 52.
+ *
+ * The plain exec the probe forks prices this boot's own cold-cache state, so the
+ * birth count divided by it sheds the part of the band that belongs to the boot:
+ * loader off read 3614 to 3692 per mille before the reinstall and 3847 to 4002
+ * after it, loader on read 3787 to 4187. That ratio separates the two groups
+ * inside one install state and stops separating them across two, so it is a
+ * witness and never a gate; it decides only where the arrival floor already
+ * cleared.
+ */
+/*
+ * A launch that misses one counter still lands as a hint: the weak band keeps a
+ * lower floor and a lower ratio, and the reinstall showed why it has to stay
+ * under the strong floor. Those launches faulted 1789 to 1816 pages, which
+ * clears the fault gate, while arriving 32 to 35 times, and the arrival floor
+ * is the counter that kept them out.
+ */
+#define RZD_BIRTH_FAULTS_WEAK 1745u
+#define RZD_BIRTH_RUNS_FLOOR_WEAK 36u
+#define RZD_BIRTH_YIELDS_WEAK 32u
+#define RZD_BIRTH_RATIO_WEAK 3720u
 
 static struct rzd_birth birth;
 
@@ -337,9 +345,9 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
     unsigned long long control_ns = 0;
     unsigned long control_faults = 0;
     unsigned long long task_per_fault;
+    unsigned long ratio_x1000;
     int rc;
     bool gate;
-    bool gate_alone;
     bool witness;
 
     if (!birth.valid) {
@@ -349,16 +357,19 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
 
     task_per_fault = birth.cpu_ns / (birth.task_minflt + 1);
     rc = control_cost(&control_ns, &control_faults);
+    ratio_x1000 = (rc == 0 && control_faults >= 64)
+                      ? birth.task_minflt * 1000ul / control_faults
+                      : 0ul;
 
     rzd_add(ctx, "timing.birth", RZD_INFO,
             "birth thread %llu ns on cpu, %llu ns waiting, %lu run(s), over "
             "%lu+%lu faults (%llu ns per fault); process %lu+%lu us over "
-            "%lu+%lu faults; a plain exec here pays %llu ns over %lu faults "
-            "(rc %d)",
+            "%lu+%lu faults; a plain exec here pays %llu ns over %lu faults, so "
+            "this birth paid %lu per mille of an exec's fault count (rc %d)",
             birth.cpu_ns, birth.delay_ns, birth.sched_count, birth.task_minflt,
             birth.task_majflt, task_per_fault,
             birth.utime_us, birth.stime_us, birth.proc_minflt, birth.proc_majflt,
-            control_ns, control_faults, rc);
+            control_ns, control_faults, ratio_x1000, rc);
 
     rzd_add(ctx, "timing.birthcpu", RZD_INFO,
             "this process held %llu ns of cpu on the thread that runs this code "
@@ -402,23 +413,26 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
      * a busy boot inflates the arrival count without inflating the yield count,
      * and a quiet boot can do the reverse.
      */
-    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG;
-    gate_alone = birth.task_minflt >= RZD_BIRTH_FAULTS_ALONE;
-    witness = birth.sched_count >= RZD_BIRTH_RUNS_STRONG ||
-              (birth.status_err == 0 &&
-               birth.yield_count >= RZD_BIRTH_YIELDS_STRONG);
-    if (gate_alone || (gate && witness))
+    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG &&
+           birth.sched_count >= RZD_BIRTH_RUNS_FLOOR;
+    witness = (birth.status_err == 0 &&
+               birth.yield_count >= RZD_BIRTH_YIELDS_STRONG) ||
+              ratio_x1000 >= RZD_BIRTH_RATIO_STRONG;
+    if (gate && witness)
         rzd_add(ctx, "timing.birth", RZD_STRONG,
-                "this thread faulted %lu pages before its first line, was "
-                "scheduled in %lu times and blocked %lu time(s), and a thread the "
-                "zygote hands straight to an app stays far below that fault count "
-                "on this machine, so code that does not belong to the app touched "
-                "memory inside this process before the detector started",
-                birth.task_minflt, birth.sched_count, birth.yield_count);
+                "this thread faulted %lu pages before its first line, %lu per "
+                "mille of the fault count a plain exec pays here, was scheduled "
+                "in %lu times and blocked %lu time(s), and a thread the zygote "
+                "hands straight to an app stays far below both counts, so code "
+                "that does not belong to the app touched memory inside this "
+                "process before the detector started",
+                birth.task_minflt, ratio_x1000, birth.sched_count,
+                birth.yield_count);
     else if (birth.task_minflt >= RZD_BIRTH_FAULTS_WEAK &&
-             birth.sched_count >= RZD_BIRTH_RUNS_WEAK &&
-             (birth.status_err != 0 ||
-              birth.yield_count >= RZD_BIRTH_YIELDS_WEAK))
+             birth.sched_count >= RZD_BIRTH_RUNS_FLOOR_WEAK &&
+             ((birth.status_err == 0 &&
+               birth.yield_count >= RZD_BIRTH_YIELDS_WEAK) ||
+              ratio_x1000 >= RZD_BIRTH_RATIO_WEAK))
         rzd_add(ctx, "timing.birth", RZD_WEAK,
                 "this thread faulted %lu pages, was scheduled in %lu times and "
                 "blocked %lu time(s) before its first line, above what a plain "
