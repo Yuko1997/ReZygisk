@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <time.h>
 
 #include <unistd.h>
 
@@ -1344,55 +1345,58 @@ static bool load_modules_only(void) {
 
   for (size_t i = 0; i < ms.modules_count; i++) {
     const char *lib_path = ms.modules[i];
-
-    if (!csoloader_load(&zygisk_modules[zygisk_module_length].lib, lib_path)) {
-      LOGE("Failed to load module [%s]", lib_path);
-
-      /* INFO: In case a module failed to load, update the list of available modules
-           in ReZygiskd to avoid a mismatch between the loaded modules in ReZygisk
-           Zygote library and the available modules in ReZygiskd. */
-      /* TODO: Update the list of modules for ReZygisk monitor, so that it can update
-                 for WebUI. That is simply cosmetic, though. */
-      rezygiskd_remove_module(i);
-
-      continue;
-    }
+    bool is_lsposed = (strstr(lib_path, "/zygisk_lsposed/") != NULL);
+    bool server_only = rz_module_is_server_only(lib_path);
 
     struct stat st;
     if (stat(lib_path, &st) != 0) {
       PLOGE("Failed to stat module [%s]", lib_path);
-
-      csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
-
       rezygiskd_remove_module(i);
-
       continue;
     }
 
-    zygisk_modules[zygisk_module_length].dev = st.st_dev;
-    zygisk_modules[zygisk_module_length].ino = st.st_ino;
+    struct rezygisk_module *m = &zygisk_modules[zygisk_module_length];
+    memset(m, 0, sizeof(*m));
+    m->dev = st.st_dev;
+    m->ino = st.st_ino;
+    m->api.register_module = rezygisk_module_register;
+    m->api.impl = ENCODE_ID((void *)zygisk_module_length);
+    m->unload = false;
+    m->is_lsposed = is_lsposed;
+    m->server_only = server_only;
 
-    void *entry = csoloader_get_symbol(&zygisk_modules[zygisk_module_length].lib, "zygisk_module_entry");
+    /* INFO: Lazy-load zygisk_lsposed in scoped children only so zygote64 and
+               non-scoped apps (incl. AppZygote) never map/unmap its 2.1 MB image. */
+    if (is_lsposed) {
+      m->lazy_path = strdup(lib_path);
+      if (!m->lazy_path) {
+        LOGE("Failed to duplicate lazy path for [%s]", lib_path);
+        continue;
+      }
+      m->lazy_load = true;
+      m->lazy_loaded = false;
+      LOGD("Deferred module [%s] for lazy scoped load", lib_path);
+      zygisk_module_length++;
+      continue;
+    }
+
+    if (!csoloader_load(&m->lib, lib_path)) {
+      LOGE("Failed to load module [%s]", lib_path);
+      rezygiskd_remove_module(i);
+      continue;
+    }
+
+    void *entry = csoloader_get_symbol(&m->lib, "zygisk_module_entry");
     if (!entry) {
       LOGE("Failed to find entry point in module [%s]", lib_path);
-
-      csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
-
+      csoloader_unload(&m->lib);
       rezygiskd_remove_module(i);
-
       continue;
     }
 
-    zygisk_modules[zygisk_module_length].api.register_module = rezygisk_module_register;
-    zygisk_modules[zygisk_module_length].api.impl = ENCODE_ID((void *)zygisk_module_length);
-    zygisk_modules[zygisk_module_length].zygisk_module_entry = (void (*)(void *, void *))entry;
-
+    m->zygisk_module_entry = (void (*)(void *, void *))entry;
     LOGD("Loaded module [%s]. Entry: %p", lib_path, entry);
-
-    zygisk_modules[zygisk_module_length].unload = false;
-    zygisk_modules[zygisk_module_length].is_lsposed = (strstr(lib_path, "/zygisk_lsposed/") != NULL);
-    zygisk_modules[zygisk_module_length].server_only = rz_module_is_server_only(lib_path);
-    if (zygisk_modules[zygisk_module_length].server_only)
+    if (m->server_only)
       LOGD("Module [%s] marked server_only (packages/android)", lib_path);
     zygisk_module_length++;
   }
@@ -1402,12 +1406,46 @@ static bool load_modules_only(void) {
   return true;
 }
 
+static bool rz_ensure_module_loaded(struct rezygisk_module *m) {
+  if (!m->lazy_load || m->lazy_loaded) return true;
+  if (!m->lazy_path) return false;
+
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+
+  if (!csoloader_load(&m->lib, m->lazy_path)) {
+    LOGE("Failed to lazy-load module [%s]", m->lazy_path);
+    return false;
+  }
+
+  void *entry = csoloader_get_symbol(&m->lib, "zygisk_module_entry");
+  if (!entry) {
+    LOGE("Failed to find entry point in lazy module [%s]", m->lazy_path);
+    csoloader_unload(&m->lib);
+    return false;
+  }
+
+  m->zygisk_module_entry = (void (*)(void *, void *))entry;
+  m->lazy_loaded = true;
+
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  long long us = (long long)(t1.tv_sec - t0.tv_sec) * 1000000LL +
+                 (long long)(t1.tv_nsec - t0.tv_nsec) / 1000LL;
+  LOGD("Lazy-loaded [%s] in %lld us", m->lazy_path, us);
+  return true;
+}
+
 static void rz_run_modules_pre(struct zygisk_context *ctx) {
   bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
   bool is_app = FLAG_GET(ctx, APP_SPECIALIZE);
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
     if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only)) {
+      m->unload = true;
+      continue;
+    }
+
+    if (!rz_ensure_module_loaded(m)) {
       m->unload = true;
       continue;
     }
@@ -1429,9 +1467,11 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
     if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only)) {
+      if (m->lazy_load && !m->lazy_loaded) continue;
       if (csoloader_unload(&m->lib)) modules_unloaded++;
       continue;
     }
+    if (m->lazy_load && !m->lazy_loaded) continue;
 
     if (is_app) rz_module_call_post_app_specialize(m, ctx->args.app);
     else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_post_server_specialize(m, ctx->args.server);
@@ -1718,6 +1758,10 @@ static void rz_cleanup(struct zygisk_context *ctx) {
 
   /* INFO: Strip out all API function pointers */
   for (size_t i = 0; i < zygisk_module_length; i++) {
+    if (zygisk_modules[i].lazy_path) {
+      free(zygisk_modules[i].lazy_path);
+      zygisk_modules[i].lazy_path = NULL;
+    }
     memset(&zygisk_modules[i], 0, sizeof(zygisk_modules[i]));
   }
 

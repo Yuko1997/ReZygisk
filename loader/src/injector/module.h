@@ -165,6 +165,9 @@ struct rezygisk_module {
   bool unload;
   bool is_lsposed;
   bool server_only;
+  bool lazy_load;
+  bool lazy_loaded;
+  char *lazy_path;
 };
 
 /*
