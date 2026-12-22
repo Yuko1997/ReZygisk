@@ -198,6 +198,9 @@ void csoloader_atexit_rehome(void) {
 }
 
 void csoloader_atexit_deinit(void) {
+  if (!g_entries && __atomic_load_n(&g_atomic_count, __ATOMIC_ACQUIRE) == 0)
+    return;
+
   pthread_mutex_lock(&g_lock);
   struct rz_atexit_entry *entries = g_entries;
   size_t cap = g_capacity;

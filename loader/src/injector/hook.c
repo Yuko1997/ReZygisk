@@ -546,6 +546,10 @@ static void sync_art_pages(void) {
   for (size_t i = 0; i < jni_hook_list_count; i++) {
     struct jni_hook_entry *entry = &jni_hook_list[i];
 
+    /* Fast path: if the page matches completely, skip word scan and avoid CoW. */
+    if (memcmp((const void *)entry->orig, (const void *)entry->backup, pagesize) == 0)
+      continue;
+
     for (size_t offset = 0; offset < pagesize; offset += sizeof(uintptr_t)) {
       uintptr_t orig_val = *(uintptr_t *)(entry->orig + offset);
       uintptr_t backup_val = *(uintptr_t *)(entry->backup + offset);
@@ -1731,16 +1735,8 @@ static void hook_unloader(void) {
 }
 
 static void unhook_functions(void) {
-  PLT_HOOK_UNREGISTER("libandroid_runtime.so", fork, false);
-  PLT_HOOK_UNREGISTER("libandroid_runtime.so", strdup, false);
-  if (old__ZNK18FileDescriptorInfo14ReopenOrDetach)
-    PLT_HOOK_UNREGISTER("libandroid_runtime.so", _ZNK18FileDescriptorInfo14ReopenOrDetach, true);
-  else if (old__ZNK18FileDescriptorInfo10ReopenFile)
-    PLT_HOOK_UNREGISTER("libandroid_runtime.so", _ZNK18FileDescriptorInfo10ReopenFile, true);
-  else {
-    LOGE("Failed to unregister _ZNK18FileDescriptorInfo14ReopenOrDetach or _ZNK18FileDescriptorInfo10ReopenFile");
-
+  if (!plti_unhook_all(&plti_ctx)) {
+    LOGE("Failed to unhook all PLT hooks cleanly");
     should_unmap_zygisk = false;
   }
-  PLT_HOOK_UNREGISTER("libart.so", pthread_attr_setstacksize, false);
 }
