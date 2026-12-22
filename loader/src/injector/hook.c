@@ -1326,6 +1326,96 @@ static bool rz_module_is_server_only(const char *lib_path) {
   return has_android && !has_other;
 }
 
+#define RZ_MODULE_SCOPE_CONF "/data/adb/modules/rezygisk/module_scope.conf"
+
+static char *rz_lookup_module_scope(const char *lib_path) {
+  const char *z = strstr(lib_path, "/zygisk/");
+  if (!z) return NULL;
+
+  /* Extract <module_id> from /data/adb/modules/<module_id>/zygisk/... */
+  const char *mod_end = z;
+  const char *mod_start = mod_end;
+  while (mod_start > lib_path && mod_start[-1] != '/') mod_start--;
+  size_t mod_len = (size_t)(mod_end - mod_start);
+  if (mod_len == 0) return NULL;
+
+  FILE *fp = fopen(RZ_MODULE_SCOPE_CONF, "r");
+  if (!fp) return NULL;
+
+  char line[1024];
+  char *result = NULL;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#' || *p == ';')
+      continue;
+
+    char *eq = strchr(p, '=');
+    if (!eq) continue;
+
+    char *key_end = eq;
+    while (key_end > p && (key_end[-1] == ' ' || key_end[-1] == '\t'))
+      key_end--;
+    if ((size_t)(key_end - p) != mod_len || memcmp(p, mod_start, mod_len) != 0)
+      continue;
+
+    char *val = eq + 1;
+    while (*val == ' ' || *val == '\t') val++;
+    size_t vlen = strlen(val);
+    while (vlen > 0 && (val[vlen - 1] == '\n' || val[vlen - 1] == '\r' ||
+                        val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
+      val[--vlen] = '\0';
+    }
+    if (vlen > 0) result = strdup(val);
+    break;
+  }
+
+  fclose(fp);
+  return result;
+}
+
+static bool rz_scope_matches_process(const char *scope_pkgs,
+                                     const char *process,
+                                     bool is_server) {
+  if (!scope_pkgs || !*scope_pkgs) return true;
+
+  const char *p = scope_pkgs;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == ',') p++;
+    if (!*p) break;
+
+    const char *start = p;
+    while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+    size_t len = (size_t)(p - start);
+    if (len == 0) continue;
+
+    if (is_server) {
+      if ((len == 13 && memcmp(start, "system_server", 13) == 0) ||
+          (len == 7 && memcmp(start, "android", 7) == 0) ||
+          (len == 1 && start[0] == '*')) {
+        return true;
+      }
+      continue;
+    }
+
+    if (!process || !*process) continue;
+    if (len == 1 && start[0] == '*') return true;
+
+    if (start[len - 1] == '*') {
+      size_t pfx_len = len - 1;
+      if (strncmp(process, start, pfx_len) == 0) return true;
+      continue;
+    }
+
+    /* Exact package match OR sub-process match (<pkg>:<suffix>). */
+    if (strncmp(process, start, len) == 0 &&
+        (process[len] == '\0' || process[len] == ':')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool load_modules_only(void) {
   struct zygisk_modules ms;
   if (!rezygiskd_read_modules(&ms)) {
@@ -1365,17 +1455,24 @@ static bool load_modules_only(void) {
     m->is_lsposed = is_lsposed;
     m->server_only = server_only;
 
-    /* INFO: Lazy-load zygisk_lsposed in scoped children only so zygote64 and
-               non-scoped apps (incl. AppZygote) never map/unmap its 2.1 MB image. */
-    if (is_lsposed) {
+    /* INFO: Lazy-load zygisk_lsposed and scope-configured modules in matching
+               children only so zygote64 and unrelated apps never map/unmap them. */
+    char *scope_pkgs = is_lsposed ? NULL : rz_lookup_module_scope(lib_path);
+    if (is_lsposed || scope_pkgs) {
       m->lazy_path = strdup(lib_path);
       if (!m->lazy_path) {
         LOGE("Failed to duplicate lazy path for [%s]", lib_path);
+        free(scope_pkgs);
         continue;
       }
+      m->scope_pkgs = scope_pkgs;
       m->lazy_load = true;
       m->lazy_loaded = false;
-      LOGD("Deferred module [%s] for lazy scoped load", lib_path);
+      if (scope_pkgs) {
+        LOGD("Deferred module [%s] for lazy load (scope=%s)", lib_path, scope_pkgs);
+      } else {
+        LOGD("Deferred module [%s] for lazy scoped load", lib_path);
+      }
       zygisk_module_length++;
       continue;
     }
@@ -1438,9 +1535,11 @@ static bool rz_ensure_module_loaded(struct rezygisk_module *m) {
 static void rz_run_modules_pre(struct zygisk_context *ctx) {
   bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
   bool is_app = FLAG_GET(ctx, APP_SPECIALIZE);
+  bool is_server = FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE);
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
-    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only)) {
+    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only) ||
+        (m->scope_pkgs && !rz_scope_matches_process(m->scope_pkgs, ctx->process, is_server))) {
       m->unload = true;
       continue;
     }
@@ -1454,7 +1553,7 @@ static void rz_run_modules_pre(struct zygisk_context *ctx) {
     rz_module_call_on_load(m, ctx->env);
 
     if (is_app) rz_module_call_pre_app_specialize(m, ctx->args.app);
-    else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_pre_server_specialize(m, ctx->args.server);
+    else if (is_server) rz_module_call_pre_server_specialize(m, ctx->args.server);
   }
 }
 
@@ -1462,11 +1561,13 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
   FLAG_SET(ctx, POST_SPECIALIZE);
   bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
   bool is_app = FLAG_GET(ctx, APP_SPECIALIZE);
+  bool is_server = FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE);
 
   size_t modules_unloaded = 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
-    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only)) {
+    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only) ||
+        (m->scope_pkgs && !rz_scope_matches_process(m->scope_pkgs, ctx->process, is_server))) {
       if (m->lazy_load && !m->lazy_loaded) continue;
       if (csoloader_unload(&m->lib)) modules_unloaded++;
       continue;
@@ -1474,7 +1575,7 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
     if (m->lazy_load && !m->lazy_loaded) continue;
 
     if (is_app) rz_module_call_post_app_specialize(m, ctx->args.app);
-    else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_post_server_specialize(m, ctx->args.server);
+    else if (is_server) rz_module_call_post_server_specialize(m, ctx->args.server);
 
     if (!m->unload) {
       LOGD("Abandoning module library at %p", &m->lib);
@@ -1639,20 +1740,19 @@ static void rz_nativeForkSystemServer_pre(struct zygisk_context *ctx) {
 }
 
 static void rz_unload_server_only_in_zygote(void) {
-  size_t write_idx = 0;
   size_t unloaded = 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
-    if (zygisk_modules[i].server_only) {
-      if (csoloader_unload(&zygisk_modules[i].lib)) unloaded++;
-      continue;
+    struct rezygisk_module *m = &zygisk_modules[i];
+    if (!m->server_only || (m->lazy_load && !m->lazy_loaded)) continue;
+    /* Keep slot index intact so api.impl IDs for subsequent modules stay
+       aligned with rezygiskd's module table (e.g. connect_companion / get_module_dir). */
+    if (csoloader_unload(&m->lib)) {
+      m->lazy_load = true;
+      m->lazy_loaded = false;
+      m->zygisk_module_entry = NULL;
+      unloaded++;
     }
-    if (write_idx != i) {
-      zygisk_modules[write_idx] = zygisk_modules[i];
-      zygisk_modules[write_idx].api.impl = ENCODE_ID((void *)write_idx);
-    }
-    write_idx++;
   }
-  zygisk_module_length = write_idx;
   if (unloaded > 0)
     LOGD("Unloaded %zu server_only module(s) from zygote after system_server fork", unloaded);
 }
@@ -1761,6 +1861,10 @@ static void rz_cleanup(struct zygisk_context *ctx) {
     if (zygisk_modules[i].lazy_path) {
       free(zygisk_modules[i].lazy_path);
       zygisk_modules[i].lazy_path = NULL;
+    }
+    if (zygisk_modules[i].scope_pkgs) {
+      free(zygisk_modules[i].scope_pkgs);
+      zygisk_modules[i].scope_pkgs = NULL;
     }
     memset(&zygisk_modules[i], 0, sizeof(zygisk_modules[i]));
   }

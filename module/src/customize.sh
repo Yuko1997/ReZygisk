@@ -133,6 +133,11 @@ if [ -f "$OLD_MODULE_PATH/uid_hide_rules.cache" ] && [ "$OLD_MODULE_PATH/uid_hid
   cp "$OLD_MODULE_PATH/uid_hide_rules.cache" "$MODPATH/uid_hide_rules.cache"
 fi
 
+if [ -f "$OLD_MODULE_PATH/module_scope.conf" ] && [ "$OLD_MODULE_PATH/module_scope.conf" != "$MODPATH/module_scope.conf" ]; then
+  ui_print "- Preserving existing module_scope.conf"
+  cp "$OLD_MODULE_PATH/module_scope.conf" "$MODPATH/module_scope.conf"
+fi
+
 chmod +x "$MODPATH/uninstall.sh"
 chmod +x "$MODPATH/uid_hide_sync.sh"
 chmod +x "/data/adb/service.d/rezygisk.sh"

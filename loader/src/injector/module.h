@@ -168,6 +168,7 @@ struct rezygisk_module {
   bool lazy_load;
   bool lazy_loaded;
   char *lazy_path;
+  char *scope_pkgs;
 };
 
 /*
