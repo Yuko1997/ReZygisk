@@ -355,6 +355,7 @@ static DEFINE_HASHTABLE(rz_gap_ht, RZ_GAP_HT_BITS);
 static atomic_t rz_gap_node_count = ATOMIC_INIT(0);
 static atomic64_t rz_gap_reaped = ATOMIC64_INIT(0);
 static bool rz_ns_free_probe_active;
+static bool rz_gap_record_enabled;
 static const char *rz_ns_free_probe_sym = "none";
 
 static unsigned int rz_collect_missing_gap_ids_locked(struct mnt_namespace *ns,
@@ -455,6 +456,9 @@ static void rz_record_gap_ids_batch(struct mnt_namespace *ns,
     gfp_t gfp;
 
     if (!ns || !gids || gid_cnt == 0) return;
+    if (!READ_ONCE(rz_gap_record_enabled) &&
+        !READ_ONCE(rz_ns_free_probe_active))
+        return;
     ns_seq = READ_ONCE(ns->seq);
     if (!ns_seq) return;
 
@@ -494,6 +498,12 @@ rcu_done:
     if (!new_node) return;
 
     spin_lock_irqsave(&rz_gap_ids_lock, flags);
+    if (!READ_ONCE(rz_gap_record_enabled) &&
+        !READ_ONCE(rz_ns_free_probe_active)) {
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        kfree(new_node);
+        return;
+    }
     old_node = rz_find_gap_node_locked(ns, ns_seq);
     if (old_node) {
         memcpy(new_node->ids, old_node->ids,
@@ -721,7 +731,9 @@ struct rz_show_mountinfo_inst {
 
 static atomic64_t rz_mountinfo_remap_calls = ATOMIC64_INIT(0);
 static atomic64_t rz_mountinfo_remap_rewrites = ATOMIC64_INIT(0);
+static DEFINE_MUTEX(rz_mountinfo_probe_lock);
 static bool rz_mountinfo_probes_active;
+static void rz_sync_mountinfo_probes(void);
 static atomic64_t rz_skipped_no_candidates = ATOMIC64_INIT(0);
 static atomic64_t rz_guard_ns = ATOMIC64_INIT(0);
 static atomic64_t rz_guard_ns_total_us = ATOMIC64_INIT(0);
@@ -2215,9 +2227,9 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
 
             down_write(rz_syms.namespace_sem);
             if (record_gaps && before_mounts > after_mounts &&
-                cacerts_gid_cnt > 0 && READ_ONCE(rz_mountinfo_remap) &&
-                READ_ONCE(rz_mountinfo_probes_active) &&
-                READ_ONCE(rz_ns_free_probe_active)) {
+                cacerts_gid_cnt > 0 &&
+                (READ_ONCE(rz_gap_record_enabled) ||
+                 READ_ONCE(rz_ns_free_probe_active))) {
                 int missing_gids[RZ_MAX_GAP_IDS];
                 unsigned int missing_cnt;
 
@@ -2744,6 +2756,12 @@ static void rz_maybe_create_native_ns(struct mnt_namespace *src_ns,
     rz_native_ns_failures_streak = 0;
     mutex_unlock(&rz_native_ns_lock);
 
+    if (preemptible() && READ_ONCE(rz_mountinfo_remap) &&
+        READ_ONCE(rz_native_root_group_id) > 1 &&
+        !READ_ONCE(rz_mountinfo_probes_active)) {
+        rz_sync_mountinfo_probes();
+    }
+
     rz_pr_info("rezygisk_mnt_guard: created clean native ns (ids=%llu..%llu, "
                "comm=%s)\n",
                min_id <= max_id ? min_id : 0ULL, max_id, current->comm);
@@ -3172,7 +3190,9 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
     RZ_BENCH_SAMPLE_START(rz_mnt_show_bench, bench_t0, do_sample);
 
     if (!READ_ONCE(rz_mountinfo_remap) || !READ_ONCE(rz_normalize) ||
-        !READ_ONCE(rz_policy_synced)) {
+        !READ_ONCE(rz_policy_synced) ||
+        (atomic_read(&rz_gap_node_count) == 0 &&
+         READ_ONCE(rz_native_root_group_id) <= 1)) {
         RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
         RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
         return 1;
@@ -3667,6 +3687,122 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
     return 0;
 }
 
+static void rz_sync_mountinfo_probes(void) {
+    unsigned long flags;
+    bool hide_ca;
+    bool remap;
+    bool can_remap;
+    bool have_gaps;
+    bool want_show;
+    bool want_free;
+    bool record_enabled;
+
+    mutex_lock(&rz_mountinfo_probe_lock);
+    hide_ca = READ_ONCE(rz_hide_cacerts);
+    remap = READ_ONCE(rz_mountinfo_remap);
+    can_remap = (rz_unmount_mode != RZ_UMOUNT_NONE) && rz_native_ns_supported();
+    have_gaps = atomic_read(&rz_gap_node_count) > 0;
+
+    want_show = can_remap && remap &&
+                (hide_ca || READ_ONCE(rz_native_root_group_id) > 1 || have_gaps);
+    if (want_show && !rz_mountinfo_probes_active) {
+        int maxa = max_t(int, 64, num_possible_cpus() * 2);
+
+        rz_show_mountinfo_probe.kp.addr = NULL;
+        rz_show_mountinfo_probe.kp.flags = 0;
+        rz_show_mountinfo_probe.maxactive = maxa;
+        if (register_kretprobe(&rz_show_mountinfo_probe) == 0) {
+            WRITE_ONCE(rz_mountinfo_probes_active, true);
+        } else {
+            rz_pr_warn("rezygisk_mnt_guard: show_mountinfo kretprobe unavailable\n");
+        }
+    } else if (!want_show && rz_mountinfo_probes_active) {
+        spin_lock_irqsave(&rz_gap_ids_lock, flags);
+        WRITE_ONCE(rz_gap_record_enabled, false);
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        unregister_kretprobe(&rz_show_mountinfo_probe);
+        WRITE_ONCE(rz_mountinfo_probes_active, false);
+    }
+
+    want_free = can_remap &&
+                ((remap && hide_ca && rz_mountinfo_probes_active) || have_gaps);
+    if (want_free && !rz_ns_free_probe_active) {
+        /* Prefer put_mnt_ns because static free_mnt_ns can be inlined into
+           put_mnt_ns under Clang LTO while keeping a dead symbol in kallsyms. */
+        rz_ns_free_probe.symbol_name = "put_mnt_ns";
+        rz_ns_free_probe.pre_handler = rz_put_mnt_ns_pre_handler;
+        rz_ns_free_probe.addr = NULL;
+        rz_ns_free_probe.flags = 0;
+        if (register_kprobe(&rz_ns_free_probe) == 0) {
+            spin_lock_irqsave(&rz_gap_ids_lock, flags);
+            WRITE_ONCE(rz_ns_free_probe_active, true);
+            spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+            rz_ns_free_probe_sym = "put_mnt_ns";
+        } else {
+            rz_ns_free_probe.symbol_name = "free_mnt_ns";
+            rz_ns_free_probe.pre_handler = rz_free_mnt_ns_pre_handler;
+            rz_ns_free_probe.addr = NULL;
+            rz_ns_free_probe.flags = 0;
+            if (register_kprobe(&rz_ns_free_probe) == 0) {
+                spin_lock_irqsave(&rz_gap_ids_lock, flags);
+                WRITE_ONCE(rz_ns_free_probe_active, true);
+                spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+                rz_ns_free_probe_sym = "free_mnt_ns";
+            } else {
+                rz_pr_warn("rezygisk_mnt_guard: mnt_ns free kprobe unavailable; "
+                           "gap table bounded to %u entries\n",
+                           RZ_MAX_GAP_NODES);
+            }
+        }
+    } else if (!want_free && rz_ns_free_probe_active) {
+        bool can_unreg = false;
+
+        /* Only unregister the free probe when no gap nodes remain, and flip
+           both flags under rz_gap_ids_lock so rz_record_gap_ids_batch() cannot
+           insert an unreaped node concurrently. */
+        spin_lock_irqsave(&rz_gap_ids_lock, flags);
+        if (atomic_read(&rz_gap_node_count) == 0) {
+            WRITE_ONCE(rz_gap_record_enabled, false);
+            WRITE_ONCE(rz_ns_free_probe_active, false);
+            can_unreg = true;
+        }
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        if (can_unreg) {
+            unregister_kprobe(&rz_ns_free_probe);
+            rz_ns_free_probe_sym = "none";
+        }
+    }
+
+    /* Record gaps whenever show_mountinfo remap + hide_cacerts are active
+       (including bounded fallback if the free kprobe failed to register). */
+    record_enabled = can_remap && remap && hide_ca && rz_mountinfo_probes_active;
+    spin_lock_irqsave(&rz_gap_ids_lock, flags);
+    WRITE_ONCE(rz_gap_record_enabled, record_enabled);
+    spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+    mutex_unlock(&rz_mountinfo_probe_lock);
+}
+
+static void rz_unregister_mountinfo_probes(void) {
+    unsigned long flags;
+    bool had_free;
+
+    mutex_lock(&rz_mountinfo_probe_lock);
+    spin_lock_irqsave(&rz_gap_ids_lock, flags);
+    had_free = rz_ns_free_probe_active;
+    WRITE_ONCE(rz_gap_record_enabled, false);
+    WRITE_ONCE(rz_ns_free_probe_active, false);
+    spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+    if (had_free) {
+        unregister_kprobe(&rz_ns_free_probe);
+        rz_ns_free_probe_sym = "none";
+    }
+    if (rz_mountinfo_probes_active) {
+        unregister_kretprobe(&rz_show_mountinfo_probe);
+        WRITE_ONCE(rz_mountinfo_probes_active, false);
+    }
+    mutex_unlock(&rz_mountinfo_probe_lock);
+}
+
 int rz_mnt_guard_handle_cmd(char *cmd) {
     unsigned int uid_val;
     int ret;
@@ -3714,15 +3850,19 @@ int rz_mnt_guard_handle_cmd(char *cmd) {
     } else if (!strcmp(cmd, "mountinfo_remap on") ||
                !strcmp(cmd, "mountinfo_remap=1")) {
         WRITE_ONCE(rz_mountinfo_remap, true);
+        rz_sync_mountinfo_probes();
     } else if (!strcmp(cmd, "mountinfo_remap off") ||
                !strcmp(cmd, "mountinfo_remap=0")) {
         WRITE_ONCE(rz_mountinfo_remap, false);
+        rz_sync_mountinfo_probes();
     } else if (!strcmp(cmd, "hide_cacerts on") ||
                !strcmp(cmd, "hide_cacerts=1")) {
         WRITE_ONCE(rz_hide_cacerts, true);
+        rz_sync_mountinfo_probes();
     } else if (!strcmp(cmd, "hide_cacerts off") ||
                !strcmp(cmd, "hide_cacerts=0")) {
         WRITE_ONCE(rz_hide_cacerts, false);
+        rz_sync_mountinfo_probes();
     } else if (!strcmp(cmd, "ioac_reset on") ||
                !strcmp(cmd, "ioac_reset=1")) {
         WRITE_ONCE(rz_ioac_reset, true);
@@ -3826,43 +3966,7 @@ int rz_mnt_guard_init(void) {
         }
     }
 
-    if (rz_unmount_mode != RZ_UMOUNT_NONE && READ_ONCE(rz_mountinfo_remap) &&
-        rz_native_ns_supported()) {
-        int maxa = max_t(int, 64, num_possible_cpus() * 2);
-
-        rz_show_mountinfo_probe.kp.addr = NULL;
-        rz_show_mountinfo_probe.kp.flags = 0;
-        rz_show_mountinfo_probe.maxactive = maxa;
-        if (register_kretprobe(&rz_show_mountinfo_probe) == 0) {
-            rz_mountinfo_probes_active = true;
-        } else {
-            rz_pr_warn("rezygisk_mnt_guard: show_mountinfo kretprobe unavailable\n");
-        }
-    }
-
-    if (rz_unmount_mode != RZ_UMOUNT_NONE && rz_mountinfo_probes_active) {
-        /* Prefer put_mnt_ns because static free_mnt_ns can be inlined into
-           put_mnt_ns under Clang LTO while keeping a dead symbol in kallsyms. */
-        rz_ns_free_probe.symbol_name = "put_mnt_ns";
-        rz_ns_free_probe.pre_handler = rz_put_mnt_ns_pre_handler;
-        rz_ns_free_probe.addr = NULL;
-        rz_ns_free_probe.flags = 0;
-        if (register_kprobe(&rz_ns_free_probe) == 0) {
-            rz_ns_free_probe_active = true;
-            rz_ns_free_probe_sym = "put_mnt_ns";
-        } else {
-            rz_ns_free_probe.symbol_name = "free_mnt_ns";
-            rz_ns_free_probe.pre_handler = rz_free_mnt_ns_pre_handler;
-            rz_ns_free_probe.addr = NULL;
-            rz_ns_free_probe.flags = 0;
-            if (register_kprobe(&rz_ns_free_probe) == 0) {
-                rz_ns_free_probe_active = true;
-                rz_ns_free_probe_sym = "free_mnt_ns";
-            } else {
-                rz_pr_warn("rezygisk_mnt_guard: mnt_ns free kprobe unavailable\n");
-            }
-        }
-    }
+    rz_sync_mountinfo_probes();
 
     rz_active = true;
     rz_pr_info("rezygisk_mnt_guard: loaded copy_patch=%s setuid_patch=%s unmount_mode=%s\n",
@@ -3884,16 +3988,7 @@ void rz_mnt_guard_exit(void) {
     bool copy_live = false;
     bool inflight_left = false;
 
-    if (rz_ns_free_probe_active) {
-        unregister_kprobe(&rz_ns_free_probe);
-        rz_ns_free_probe_active = false;
-        rz_ns_free_probe_sym = "none";
-    }
-
-    if (rz_mountinfo_probes_active) {
-        unregister_kretprobe(&rz_show_mountinfo_probe);
-        rz_mountinfo_probes_active = false;
-    }
+    rz_unregister_mountinfo_probes();
 
     if (rz_setuid_kprobe_active) {
         unregister_kprobe(&rz_setuid_probe);
