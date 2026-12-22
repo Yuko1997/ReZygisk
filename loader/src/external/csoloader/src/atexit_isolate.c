@@ -27,10 +27,13 @@ void *rz_test_realloc(void *ptr, size_t size);
 #else
 extern int __cxa_atexit(void (*fn)(void *), void *arg, void *dso);
 extern void __cxa_finalize(void *dso);
+extern int __cxa_thread_atexit_impl(void (*fn)(void *), void *arg, void *dso) __attribute__((weak));
 #define real_cxa_atexit(fn, arg, dso) __cxa_atexit((fn), (arg), (dso))
 #define real_cxa_finalize(dso) __cxa_finalize((dso))
 #define atexit_realloc(ptr, sz) realloc((ptr), (sz))
 #endif
+
+static bool g_atexit_requires_resident = false;
 
 static struct rz_atexit_entry *g_entries = NULL;
 static size_t g_count = 0;
@@ -129,6 +132,29 @@ void rz_cxa_finalize(void *dso) {
   }
 
   real_cxa_finalize(dso);
+}
+
+int rz_cxa_thread_atexit(void (*fn)(void *), void *arg, void *dso) {
+  (void)dso;
+  if (!fn) return -1;
+
+#ifdef RZ_ATEXIT_HOST_TEST
+  return real_cxa_atexit(fn, arg, NULL);
+#else
+  /* Pass NULL dso_handle so bionic linker64 skips soinfo lookup/abort for
+     csoloader-mapped modules that do not exist in the system linker list. */
+  if (__cxa_thread_atexit_impl)
+    return __cxa_thread_atexit_impl(fn, arg, NULL);
+  return -1;
+#endif
+}
+
+void csoloader_atexit_mark_resident(void) {
+  __atomic_store_n(&g_atexit_requires_resident, true, __ATOMIC_RELEASE);
+}
+
+bool csoloader_atexit_requires_resident(void) {
+  return __atomic_load_n(&g_atexit_requires_resident, __ATOMIC_ACQUIRE);
 }
 
 void rz_atexit_drop_range(void *base, size_t size) {

@@ -43,6 +43,7 @@ struct linker {
 
   size_t main_map_size;
   bool is_linked;
+  bool uses_rz_thread_atexit;
 };
 
 void *linker_load_library_manually(const char *lib_path, struct loaded_dep *dep_info);

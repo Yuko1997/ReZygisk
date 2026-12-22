@@ -496,6 +496,7 @@ void linker_destroy(struct linker *linker) {
 
   linker->dep_count = 0;
   linker->is_linked = false;
+  linker->uses_rz_thread_atexit = false;
   linker->main_map_size = 0;
 }
 
@@ -508,6 +509,10 @@ void linker_abandon(struct linker *linker) {
     unregister_custom_library_for_backtrace(linker->img);
   }
 
+  if (linker->uses_rz_thread_atexit) {
+    csoloader_atexit_mark_resident();
+  }
+
   _linker_unregister(linker);
 
   _linker_unregister_tls_segment((struct loaded_dep *)linker);
@@ -516,6 +521,7 @@ void linker_abandon(struct linker *linker) {
 
   linker->dep_count = 0;
   linker->is_linked = false;
+  linker->uses_rz_thread_atexit = false;
   linker->main_map_size = 0;
 }
 
@@ -1222,6 +1228,16 @@ static bool _linker_process_unified_relocation(struct linker *linker, struct loa
           LOGD("Special case for __cxa_finalize: using isolated atexit registry");
 
           *target_addr = (ElfW(Addr))rz_cxa_finalize;
+
+          return true;
+        }
+
+        if (strcmp(sym_name, "__cxa_thread_atexit_impl") == 0 ||
+            strcmp(sym_name, "__cxa_thread_atexit") == 0) {
+          LOGD("Special case for %s: passing NULL dso_handle to avoid linker64 abort", sym_name);
+
+          linker->uses_rz_thread_atexit = true;
+          *target_addr = (ElfW(Addr))rz_cxa_thread_atexit;
 
           return true;
         }
