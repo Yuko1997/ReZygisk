@@ -87,6 +87,7 @@ struct zygisk_context {
   bool info_flags_resolved;
   bool ran_any_module;
   bool fds_snapshot_valid;
+  uint64_t skip_module_mask;
   uint8_t allowed_fds[MAX_FD_SIZE];
   int exempted_fds[MAX_EXEMPTED_FDS];
   size_t exempted_fds_count;
@@ -549,10 +550,8 @@ static void sync_art_pages(void) {
   for (size_t i = 0; i < jni_hook_list_count; i++) {
     struct jni_hook_entry *entry = &jni_hook_list[i];
 
-    /* Fast path: if the page matches completely, skip word scan and avoid CoW. */
-    if (memcmp((const void *)entry->orig, (const void *)entry->backup, pagesize) == 0)
-      continue;
-
+    /* Single-pass word scan: unchanged pages perform zero writes (no CoW) and
+       mutated pages are only read once instead of memcmp + rescan. */
     for (size_t offset = 0; offset < pagesize; offset += sizeof(uintptr_t)) {
       uintptr_t orig_val = *(uintptr_t *)(entry->orig + offset);
       uintptr_t backup_val = *(uintptr_t *)(entry->backup + offset);
@@ -1358,22 +1357,25 @@ static bool rz_module_is_server_only(const char *lib_path) {
 
 #define RZ_MODULE_SCOPE_CONF "/data/adb/modules/rezygisk/module_scope.conf"
 
-static char *rz_lookup_module_scope(const char *lib_path) {
-  const char *z = strstr(lib_path, "/zygisk/");
-  if (!z) return NULL;
+struct rz_scope_entry {
+  char *mod_id;
+  char *scope_pkgs;
+};
 
-  /* Extract <module_id> from /data/adb/modules/<module_id>/zygisk/... */
-  const char *mod_end = z;
-  const char *mod_start = mod_end;
-  while (mod_start > lib_path && mod_start[-1] != '/') mod_start--;
-  size_t mod_len = (size_t)(mod_end - mod_start);
-  if (mod_len == 0) return NULL;
+struct rz_scope_table {
+  struct rz_scope_entry *entries;
+  size_t count;
+};
+
+static void rz_scope_table_load(struct rz_scope_table *tbl) {
+  tbl->entries = NULL;
+  tbl->count = 0;
 
   FILE *fp = fopen(RZ_MODULE_SCOPE_CONF, "r");
-  if (!fp) return NULL;
+  if (!fp) return;
 
+  size_t cap = 0;
   char line[1024];
-  char *result = NULL;
   while (fgets(line, sizeof(line), fp) != NULL) {
     char *p = line;
     while (*p == ' ' || *p == '\t') p++;
@@ -1386,8 +1388,8 @@ static char *rz_lookup_module_scope(const char *lib_path) {
     char *key_end = eq;
     while (key_end > p && (key_end[-1] == ' ' || key_end[-1] == '\t'))
       key_end--;
-    if ((size_t)(key_end - p) != mod_len || memcmp(p, mod_start, mod_len) != 0)
-      continue;
+    size_t key_len = (size_t)(key_end - p);
+    if (key_len == 0) continue;
 
     char *val = eq + 1;
     while (*val == ' ' || *val == '\t') val++;
@@ -1396,12 +1398,63 @@ static char *rz_lookup_module_scope(const char *lib_path) {
                         val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
       val[--vlen] = '\0';
     }
-    if (vlen > 0) result = strdup(val);
-    break;
+    if (vlen == 0) continue;
+
+    if (tbl->count == cap) {
+      size_t new_cap = cap ? cap * 2 : 8;
+      struct rz_scope_entry *ne = realloc(tbl->entries, new_cap * sizeof(*ne));
+      if (!ne) break;
+      tbl->entries = ne;
+      cap = new_cap;
+    }
+
+    char *mod_id = strndup(p, key_len);
+    char *scope_pkgs = strdup(val);
+    if (!mod_id || !scope_pkgs) {
+      free(mod_id);
+      free(scope_pkgs);
+      break;
+    }
+    tbl->entries[tbl->count].mod_id = mod_id;
+    tbl->entries[tbl->count].scope_pkgs = scope_pkgs;
+    tbl->count++;
   }
 
   fclose(fp);
-  return result;
+}
+
+static char *rz_scope_table_take(struct rz_scope_table *tbl, const char *lib_path) {
+  if (!tbl || tbl->count == 0) return NULL;
+
+  const char *z = strstr(lib_path, "/zygisk/");
+  if (!z) return NULL;
+
+  const char *mod_end = z;
+  const char *mod_start = mod_end;
+  while (mod_start > lib_path && mod_start[-1] != '/') mod_start--;
+  size_t mod_len = (size_t)(mod_end - mod_start);
+  if (mod_len == 0) return NULL;
+
+  for (size_t i = 0; i < tbl->count; i++) {
+    struct rz_scope_entry *e = &tbl->entries[i];
+    if (!e->mod_id || !e->scope_pkgs) continue;
+    if (strlen(e->mod_id) == mod_len && memcmp(e->mod_id, mod_start, mod_len) == 0) {
+      char *res = e->scope_pkgs;
+      e->scope_pkgs = NULL;
+      return res;
+    }
+  }
+  return NULL;
+}
+
+static void rz_scope_table_free(struct rz_scope_table *tbl) {
+  for (size_t i = 0; i < tbl->count; i++) {
+    free(tbl->entries[i].mod_id);
+    free(tbl->entries[i].scope_pkgs);
+  }
+  free(tbl->entries);
+  tbl->entries = NULL;
+  tbl->count = 0;
 }
 
 static bool rz_scope_matches_process(const char *scope_pkgs,
@@ -1463,6 +1516,9 @@ static bool load_modules_only(void) {
     return false;
   }
 
+  struct rz_scope_table scope_tbl;
+  rz_scope_table_load(&scope_tbl);
+
   for (size_t i = 0; i < ms.modules_count; i++) {
     const char *lib_path = ms.modules[i];
     bool is_lsposed = (strstr(lib_path, "/zygisk_lsposed/") != NULL);
@@ -1487,7 +1543,7 @@ static bool load_modules_only(void) {
 
     /* INFO: Lazy-load zygisk_lsposed and scope-configured modules in matching
                children only so zygote64 and unrelated apps never map/unmap them. */
-    char *scope_pkgs = is_lsposed ? NULL : rz_lookup_module_scope(lib_path);
+    char *scope_pkgs = is_lsposed ? NULL : rz_scope_table_take(&scope_tbl, lib_path);
     if (is_lsposed || scope_pkgs) {
       m->lazy_path = strdup(lib_path);
       if (!m->lazy_path) {
@@ -1536,6 +1592,7 @@ static bool load_modules_only(void) {
     zygisk_module_length++;
   }
 
+  rz_scope_table_free(&scope_tbl);
   free_modules(&ms);
 
   return true;
@@ -1545,8 +1602,10 @@ static bool rz_ensure_module_loaded(struct rezygisk_module *m) {
   if (!m->lazy_load || m->lazy_loaded) return true;
   if (!m->lazy_path) return false;
 
+#ifndef NDEBUG
   struct timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
+#endif
 
   if (!csoloader_load(&m->lib, m->lazy_path)) {
     LOGE("Failed to lazy-load module [%s]", m->lazy_path);
@@ -1563,10 +1622,12 @@ static bool rz_ensure_module_loaded(struct rezygisk_module *m) {
   m->zygisk_module_entry = (void (*)(void *, void *))entry;
   m->lazy_loaded = true;
 
+#ifndef NDEBUG
   clock_gettime(CLOCK_MONOTONIC, &t1);
   long long us = (long long)(t1.tv_sec - t0.tv_sec) * 1000000LL +
                  (long long)(t1.tv_nsec - t0.tv_nsec) / 1000LL;
   LOGD("Lazy-loaded [%s] in %lld us", m->lazy_path, us);
+#endif
   return true;
 }
 
@@ -1574,10 +1635,12 @@ static void rz_run_modules_pre(struct zygisk_context *ctx) {
   bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
   bool is_app = FLAG_GET(ctx, APP_SPECIALIZE);
   bool is_server = FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE);
+  ctx->skip_module_mask = 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
     if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only) ||
         (m->scope_pkgs && !rz_scope_matches_process(m->scope_pkgs, ctx->process, is_server))) {
+      if (i < 64) ctx->skip_module_mask |= (1ULL << i);
       m->unload = true;
       continue;
     }
@@ -1604,8 +1667,11 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
   size_t modules_unloaded = 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
-    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only) ||
-        (m->scope_pkgs && !rz_scope_matches_process(m->scope_pkgs, ctx->process, is_server))) {
+    bool skipped = (i < 64)
+                       ? ((ctx->skip_module_mask & (1ULL << i)) != 0)
+                       : ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only) ||
+                          (m->scope_pkgs && !rz_scope_matches_process(m->scope_pkgs, ctx->process, is_server)));
+    if (skipped) {
       if (m->lazy_load && !m->lazy_loaded) continue;
       if (csoloader_unload(&m->lib)) modules_unloaded++;
       continue;
