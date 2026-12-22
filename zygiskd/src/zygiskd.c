@@ -782,7 +782,8 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 
       uint32_t flags = 0;
-      if (__atomic_exchange_n(&state->first_process, false, __ATOMIC_ACQ_REL)) {
+      bool took_first = __atomic_exchange_n(&state->first_process, false, __ATOMIC_ACQ_REL);
+      if (took_first) {
         flags |= PROCESS_IS_FIRST_STARTED;
       }
 
@@ -845,6 +846,9 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 
       ret = write_uint32_t(client_fd, flags);
+      if (took_first && ret != (ssize_t)sizeof(flags)) {
+        __atomic_store_n(&state->first_process, true, __ATOMIC_RELEASE);
+      }
       ASSURE_SIZE_WRITE("GetProcessFlags", "flags", ret, sizeof(flags), break);
       break;
     }

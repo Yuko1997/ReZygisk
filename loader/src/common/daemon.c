@@ -89,7 +89,7 @@ bool rezygiskd_zygote_injected() {
   return true;
 }
 
-#define REZYGISKD_FLAGS_TIMEOUT_MS 250
+#define REZYGISKD_FLAGS_TIMEOUT_MS 150
 
 static int64_t rz_now_ms(void) {
   struct timespec ts;
@@ -97,16 +97,16 @@ static int64_t rz_now_ms(void) {
   return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
-static int rz_remaining_ms(int64_t deadline_ms) {
+static int rz_remaining_ms(int64_t deadline_ms, int max_timeout_ms) {
   int64_t now = rz_now_ms();
   if (now < 0) return 0;
   int64_t rem = deadline_ms - now;
   if (rem <= 0) return 0;
-  if (rem > REZYGISKD_FLAGS_TIMEOUT_MS) return REZYGISKD_FLAGS_TIMEOUT_MS;
+  if (rem > max_timeout_ms) return max_timeout_ms;
   return (int)rem;
 }
 
-static int rezygiskd_connect_timeout(int64_t deadline_ms) {
+static int rezygiskd_connect_timeout(int64_t deadline_ms, int max_timeout_ms) {
   struct sockaddr_un addr = {
     .sun_family = AF_UNIX,
     .sun_path = { 0 }
@@ -129,7 +129,7 @@ static int rezygiskd_connect_timeout(int64_t deadline_ms) {
   }
 
   for (;;) {
-    int timeout_ms = rz_remaining_ms(deadline_ms);
+    int timeout_ms = rz_remaining_ms(deadline_ms, max_timeout_ms);
     if (timeout_ms <= 0) {
       LOGE("connect timed out");
       close(fd);
@@ -162,7 +162,7 @@ static int rezygiskd_connect_timeout(int64_t deadline_ms) {
   }
 }
 
-static bool rz_write_all_timeout(int fd, const void *buf, size_t count, int64_t deadline_ms) {
+static bool rz_write_all_timeout(int fd, const void *buf, size_t count, int64_t deadline_ms, int max_timeout_ms) {
   size_t written = 0;
   while (written < count) {
     ssize_t ret = write(fd, (const char *)buf + written, count - written);
@@ -177,7 +177,7 @@ static bool rz_write_all_timeout(int fd, const void *buf, size_t count, int64_t 
       return false;
     }
 
-    int timeout_ms = rz_remaining_ms(deadline_ms);
+    int timeout_ms = rz_remaining_ms(deadline_ms, max_timeout_ms);
     if (timeout_ms <= 0) {
       LOGE("write timed out");
       return false;
@@ -197,7 +197,7 @@ static bool rz_write_all_timeout(int fd, const void *buf, size_t count, int64_t 
   return true;
 }
 
-static bool rz_read_all_timeout(int fd, void *buf, size_t count, int64_t deadline_ms) {
+static bool rz_read_all_timeout(int fd, void *buf, size_t count, int64_t deadline_ms, int max_timeout_ms) {
   size_t read_bytes = 0;
   while (read_bytes < count) {
     ssize_t ret = read(fd, (char *)buf + read_bytes, count - read_bytes);
@@ -212,7 +212,7 @@ static bool rz_read_all_timeout(int fd, void *buf, size_t count, int64_t deadlin
       return false;
     }
 
-    int timeout_ms = rz_remaining_ms(deadline_ms);
+    int timeout_ms = rz_remaining_ms(deadline_ms, max_timeout_ms);
     if (timeout_ms <= 0) {
       LOGE("read timed out");
       return false;
@@ -232,14 +232,15 @@ static bool rz_read_all_timeout(int fd, void *buf, size_t count, int64_t deadlin
   return true;
 }
 
-bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t *out_flags) {
+bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t *out_flags, int timeout_ms) {
   if (!process || !out_flags) return false;
+  if (timeout_ms <= 0) timeout_ms = REZYGISKD_FLAGS_TIMEOUT_MS;
 
   int64_t now_ms = rz_now_ms();
   if (now_ms < 0) return false;
-  int64_t deadline_ms = now_ms + REZYGISKD_FLAGS_TIMEOUT_MS;
+  int64_t deadline_ms = now_ms + timeout_ms;
 
-  int fd = rezygiskd_connect_timeout(deadline_ms);
+  int fd = rezygiskd_connect_timeout(deadline_ms, timeout_ms);
   if (fd == -1) return false;
 
   uint8_t action = (uint8_t)GetProcessFlags;
@@ -260,7 +261,7 @@ bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t 
   memcpy(buf + off, &str_len, sizeof(str_len)); off += sizeof(str_len);
   memcpy(buf + off, process, str_len);
 
-  bool wrote = rz_write_all_timeout(fd, buf, total, deadline_ms);
+  bool wrote = rz_write_all_timeout(fd, buf, total, deadline_ms, timeout_ms);
   if (buf != stack_buf) free(buf);
   if (!wrote) {
     LOGE("Failed to write GetProcessFlags request");
@@ -269,7 +270,7 @@ bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t 
   }
 
   uint32_t res = 0;
-  if (!rz_read_all_timeout(fd, &res, sizeof(res), deadline_ms)) {
+  if (!rz_read_all_timeout(fd, &res, sizeof(res), deadline_ms, timeout_ms)) {
     LOGE("Failed to read process flags from ReZygiskd");
     close(fd);
     return false;

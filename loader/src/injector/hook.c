@@ -85,6 +85,7 @@ struct zygisk_context {
   uint32_t flags;
   uint32_t info_flags;
   bool info_flags_resolved;
+  bool first_flags_uncertain;
   bool ran_any_module;
   bool fds_snapshot_valid;
   uint64_t skip_module_mask;
@@ -1702,7 +1703,17 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
     LOGD("Modules unloaded: %zu/%zu", modules_unloaded, zygisk_module_length);
 }
 
-static void rz_resolve_process_flags(struct zygisk_context *ctx) {
+#define RZ_FLAGS_PREFORK_TIMEOUT_MS 50
+#define RZ_FLAGS_CHILD_TIMEOUT_MS   150
+#define RZ_FLAGS_BACKOFF_MS         2000
+
+static int64_t rz_monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void rz_resolve_process_flags(struct zygisk_context *ctx, int timeout_ms) {
   if (ctx->info_flags_resolved) return;
 
   uid_t uid = *ctx->args.app->uid;
@@ -1730,7 +1741,7 @@ static void rz_resolve_process_flags(struct zygisk_context *ctx) {
   }
 
   uint32_t flags = 0;
-  if (!rezygiskd_get_process_flags(uid, ctx->process, &flags)) {
+  if (!rezygiskd_get_process_flags(uid, ctx->process, &flags, timeout_ms)) {
     LOGW("Failed to resolve process flags for [%s] (uid=%u); will retry", ctx->process, uid);
     return;
   }
@@ -1743,7 +1754,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
   FLAG_SET(ctx, APP_SPECIALIZE);
 
   if (!ctx->info_flags_resolved) {
-    rz_resolve_process_flags(ctx);
+    rz_resolve_process_flags(ctx, RZ_FLAGS_CHILD_TIMEOUT_MS);
   }
   if (!ctx->info_flags_resolved) return;
   bool kernel_mnt_takeover = (ctx->info_flags & PROCESS_KERNEL_MNT_GUARD_TAKEOVER) != 0;
@@ -1757,7 +1768,8 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
              denylist.
   */
   if (!kernel_mnt_takeover &&
-      (ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED &&
+      ((ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED ||
+       ctx->first_flags_uncertain) &&
       (ctx->info_flags & PROCESS_ON_DENYLIST) == 0 &&
       (ctx->info_flags & PROCESS_IS_MANAGER) == 0
   ) {
@@ -1880,13 +1892,31 @@ static void rz_nativeForkSystemServer_post(struct zygisk_context *ctx) {
 }
 
 static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
+  static int64_t prefork_backoff_until_ms = 0;
+  static bool prefork_first_done = false;
+
   ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
   LOGV("pre forkAndSpecialize [%s]", ctx->process);
   FLAG_SET(ctx, APP_FORK_AND_SPECIALIZE);
 
   /* INFO: Resolve process flags in zygote before fork() so the child avoids
-              blocking Unix socket IPC, context switches, and scheduling overhead. */
-  rz_resolve_process_flags(ctx);
+              blocking Unix socket IPC, with a short timeout and circuit breaker
+              when rezygiskd is stalled. Use the longer timeout before the first
+              successful pre-fork query so first_process isn't dropped on boot. */
+  int64_t now_ms = rz_monotonic_ms();
+  if (now_ms >= 0 && now_ms >= prefork_backoff_until_ms) {
+    int timeout_ms = prefork_first_done ? RZ_FLAGS_PREFORK_TIMEOUT_MS : RZ_FLAGS_CHILD_TIMEOUT_MS;
+    rz_resolve_process_flags(ctx, timeout_ms);
+    if (ctx->info_flags_resolved) {
+      prefork_backoff_until_ms = 0;
+      prefork_first_done = true;
+    } else {
+      prefork_backoff_until_ms = now_ms + RZ_FLAGS_BACKOFF_MS;
+      if (!prefork_first_done) ctx->first_flags_uncertain = true;
+    }
+  } else if (!prefork_first_done) {
+    ctx->first_flags_uncertain = true;
+  }
 
   rz_fork_pre(ctx);
   if (!is_zygote_child(ctx)) {
