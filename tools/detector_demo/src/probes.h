@@ -163,5 +163,6 @@ void rzd_signal_capture(void);
 void rzd_lab_dump(const char *out_path, bool deep);
 int rzd_alpha_milli(void);
 int rzd_alpha_proc_milli(void);
+void rzd_birth_state(const char *report_path);
 
 #endif

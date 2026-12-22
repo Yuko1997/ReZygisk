@@ -561,6 +561,7 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
     if (early) pre = (*env)->GetStringUTFChars(env, early, NULL);
 
     rzd_prescan_store(pre);
+    rzd_birth_state(path);
     write_sibling(path, "lab-early.txt", pre);
     rzd_history(&ctx);
     rzd_probe_family(&ctx);

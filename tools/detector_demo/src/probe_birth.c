@@ -162,6 +162,138 @@ static struct rzd_birth birth;
  */
 #define RZD_PROJECT_GATE_RATIO 4110u
 
+/*
+ * The first launch after a boot pays for a zygote that has not settled yet and
+ * reads 100 to 300 pages below the rest of that boot; a single launch is
+ * therefore a poor sample. Three readings from the same boot are enough to
+ * drop that transient with a median, and the boot id keeps readings from
+ * different boots out of the same median.
+ */
+struct birth_rec {
+    long pid;
+    unsigned long ratio;
+    unsigned long faults;
+    unsigned long runs;
+    unsigned long yields;
+};
+
+static char birth_state_path[512];
+static char birth_boot[64];
+
+void rzd_birth_state(const char *report_path) {
+    const char *slash;
+    size_t dir;
+    char boot[64];
+
+    birth_state_path[0] = '\0';
+    birth_boot[0] = '\0';
+    if (!report_path || !report_path[0]) return;
+    slash = strrchr(report_path, '/');
+    if (!slash) return;
+    dir = (size_t)(slash - report_path) + 1;
+    if (dir + 32 >= sizeof(birth_state_path)) return;
+    memcpy(birth_state_path, report_path, dir);
+    snprintf(birth_state_path + dir, sizeof(birth_state_path) - dir,
+             "timing-history.txt");
+    if (rzd_slurp("/proc/sys/kernel/random/boot_id", boot, sizeof(boot), NULL) > 0) {
+        size_t n = strlen(boot);
+
+        while (n && (boot[n - 1] == '\n' || boot[n - 1] == '\r')) boot[--n] = '\0';
+        snprintf(birth_boot, sizeof(birth_boot), "%s", boot);
+    }
+}
+
+static int birth_cmp(const void *a, const void *b) {
+    unsigned long x = *(const unsigned long *)a;
+    unsigned long y = *(const unsigned long *)b;
+
+    return (x > y) - (x < y);
+}
+
+/*
+ * Returns how many readings the median covers: the earlier ones from this boot
+ * plus the one taken now. Values are replaced by the median when at least two
+ * readings exist.
+ */
+static int birth_history(unsigned long *ratio, unsigned long *faults,
+                         unsigned long *runs, unsigned long *yields) {
+    struct birth_rec rec[3];
+    int have = 0;
+    int kept = 0;
+    FILE *fp;
+    char line[256];
+
+    if (!birth_state_path[0]) return 1;
+    fp = fopen(birth_state_path, "r");
+    if (fp) {
+        while (have < 2 && fgets(line, sizeof(line), fp)) {
+            char boot[64] = "";
+            struct birth_rec r;
+
+            if (sscanf(line,
+                       "boot=%63s pid=%ld ratio=%lu faults=%lu runs=%lu yields=%lu",
+                       boot, &r.pid, &r.ratio, &r.faults, &r.runs,
+                       &r.yields) != 6)
+                continue;
+            if (strcmp(boot, birth_boot) != 0) continue;
+            if (r.pid == (long)getpid()) continue;
+            rec[have++] = r;
+        }
+        fclose(fp);
+    }
+    rec[have].pid = (long)getpid();
+    rec[have].ratio = *ratio;
+    rec[have].faults = *faults;
+    rec[have].runs = *runs;
+    rec[have].yields = *yields;
+    have++;
+
+    {
+        unsigned long v[3];
+        int n = have;
+
+        v[0] = rec[0].ratio;
+        if (n > 1) v[1] = rec[1].ratio;
+        if (n > 2) v[2] = rec[2].ratio;
+        qsort(v, (size_t)n, sizeof(v[0]), birth_cmp);
+        *ratio = (n & 1) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+
+        v[0] = rec[0].faults;
+        if (n > 1) v[1] = rec[1].faults;
+        if (n > 2) v[2] = rec[2].faults;
+        qsort(v, (size_t)n, sizeof(v[0]), birth_cmp);
+        *faults = (n & 1) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+
+        v[0] = rec[0].runs;
+        if (n > 1) v[1] = rec[1].runs;
+        if (n > 2) v[2] = rec[2].runs;
+        qsort(v, (size_t)n, sizeof(v[0]), birth_cmp);
+        *runs = (n & 1) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+
+        v[0] = rec[0].yields;
+        if (n > 1) v[1] = rec[1].yields;
+        if (n > 2) v[2] = rec[2].yields;
+        qsort(v, (size_t)n, sizeof(v[0]), birth_cmp);
+        *yields = (n & 1) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+
+        kept = n;
+    }
+
+    fp = fopen(birth_state_path, "w");
+    if (fp) {
+        int i;
+        int start = kept > 3 ? kept - 3 : 0;
+
+        for (i = start; i < kept; i++)
+            fprintf(fp,
+                    "boot=%s pid=%ld ratio=%lu faults=%lu runs=%lu yields=%lu\n",
+                    birth_boot, rec[i].pid, rec[i].ratio, rec[i].faults,
+                    rec[i].runs, rec[i].yields);
+        fclose(fp);
+    }
+    return kept;
+}
+
 int rzd_alpha_milli(void) {
     return RZD_PROJECT_ALPHA_THREAD;
 }
@@ -688,6 +820,11 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
     unsigned long control_faults = 0;
     unsigned long long task_per_fault;
     unsigned long ratio_x1000;
+    unsigned long med_ratio = 0;
+    unsigned long med_faults = birth.task_minflt;
+    unsigned long med_runs = birth.sched_count;
+    unsigned long med_yields = birth.yield_count;
+    int samples = 1;
     int rc;
     bool gate;
 
@@ -762,12 +899,6 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
                 birth.sched_count > prescan.runs ? birth.sched_count - prescan.runs
                                                 : 0ul);
 
-    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_ALONE ||
-           (birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG &&
-            birth.sched_count >= RZD_BIRTH_RUNS_FLOOR &&
-            birth.status_err == 0 &&
-            birth.yield_count >= RZD_BIRTH_YIELDS_STRONG);
-
     if (prescan.seen && prescan.proc_ok) {
         unsigned long other_pre =
             prescan.proc_minflt > prescan.minflt
@@ -811,35 +942,41 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
                 project_ratio =
                     (unsigned long)(lp_pre * 1000 / (long long)control_faults);
 
-            if (project_ratio >= RZD_PROJECT_GATE_RATIO)
+            med_ratio = project_ratio;
+            samples = birth_history(&med_ratio, &med_faults, &med_runs,
+                                    &med_yields);
+
+            if (med_ratio >= RZD_PROJECT_GATE_RATIO)
                 rzd_add(ctx, "timing.projection", RZD_STRONG,
                         "L = F + alpha/1000 * B reads %lld on the process total "
                         "at the first java line, %lu per mille of a plain exec's "
                         "%lu fault(s) (thread line %lld, alpha thread %d, process "
-                        "%d); clean launches on both devices stayed at or below "
-                        "4090 and loaded launches started at 4148, so this line "
-                        "clearing %u means the work was paid inside this process "
-                        "rather than by the app",
+                        "%d), median of %d launch(es) in this boot %lu; clean "
+                        "launches on both devices stayed at or below 4090 and "
+                        "loaded launches started at 4148, so this line clearing "
+                        "%u means the work was paid inside this process rather "
+                        "than by the app",
                         lp_pre, project_ratio, control_faults, lt_pre,
-                        RZD_PROJECT_ALPHA_THREAD, RZD_PROJECT_ALPHA_PROC,
-                        RZD_PROJECT_GATE_RATIO);
-            else if (project_ratio + 20 >= RZD_PROJECT_GATE_RATIO)
+                        RZD_PROJECT_ALPHA_THREAD, RZD_PROJECT_ALPHA_PROC, samples,
+                        med_ratio, RZD_PROJECT_GATE_RATIO);
+            else if (med_ratio + 20 >= RZD_PROJECT_GATE_RATIO)
                 rzd_add(ctx, "timing.projection", RZD_INFO,
                         "L reads %lld on the process total, %lu per mille of the "
-                        "%lu fault exec control, inside the 20 per mille band "
-                        "below the %u gate; a reading this close cannot be "
-                        "separated on this install",
-                        lp_pre, project_ratio, control_faults,
+                        "%lu fault exec control, median of %d launch(es) in this "
+                        "boot %lu, inside the 20 per mille band below the %u gate; "
+                        "a reading this close cannot be separated on this install",
+                        lp_pre, project_ratio, control_faults, samples, med_ratio,
                         RZD_PROJECT_GATE_RATIO);
             else
                 rzd_add(ctx, "timing.projection", RZD_INFO,
                         "L = F + alpha/1000 * B reads %lld on the process total "
-                        "(%lu per mille of %lu exec faults) and %lld on the "
-                        "thread line; clean launches on both devices read 3750 "
-                        "to 4090 and loaded launches 4148 to 4553, while "
-                        "JNI_OnLoad reads %lld and %lld here",
-                        lp_pre, project_ratio, control_faults, lt_pre, lp_jni,
-                        lt_jni);
+                        "(%lu per mille of %lu exec faults, median of %d "
+                        "launch(es) in this boot %lu) and %lld on the thread "
+                        "line; clean launches on both devices read 3750 to 4090 "
+                        "and loaded launches 4148 to 4553, while JNI_OnLoad reads "
+                        "%lld and %lld here",
+                        lp_pre, project_ratio, control_faults, samples, med_ratio,
+                        lt_pre, lp_jni, lt_jni);
         }
 
         rzd_add(ctx, "inherit.status", RZD_INFO,
@@ -867,6 +1004,12 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
                 "rollup %d), so the share other threads took cannot be priced",
                 (int)prescan.stat_ok, (int)prescan.rollup_ok);
     }
+
+    gate = med_faults >= RZD_BIRTH_FAULTS_ALONE ||
+           (med_faults >= RZD_BIRTH_FAULTS_STRONG &&
+            med_runs >= RZD_BIRTH_RUNS_FLOOR &&
+            birth.status_err == 0 &&
+            med_yields >= RZD_BIRTH_YIELDS_STRONG);
 
     /*
      * The bands below price a thread that the zygote hands straight to an app on
@@ -900,12 +1043,13 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
         rzd_add(ctx, "timing.birth", RZD_STRONG,
                 "this thread faulted %lu pages before its first line, %lu per "
                 "mille of the fault count a plain exec pays here, was scheduled "
-                "in %lu times and blocked %lu time(s), and a thread the zygote "
-                "hands straight to an app stays below both counts on every build "
+                "in %lu times and blocked %lu time(s), median of %d launch(es) "
+                "in this boot reads %lu/%lu/%lu, and a thread the zygote hands "
+                "straight to an app stays below both counts on every build "
                 "measured here, so code that does not belong to the app touched "
                 "memory inside this process before the detector started",
                 birth.task_minflt, ratio_x1000, birth.sched_count,
-                birth.yield_count);
+                birth.yield_count, samples, med_faults, med_runs, med_yields);
     /*
      * The two counts trade against each other on this machine: a launch that
      * faults a cold cache arrives few times, and a launch the system keeps
