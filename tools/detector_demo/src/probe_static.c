@@ -18,6 +18,13 @@
 #include <unistd.h>
 
 #define RZD_PAGE 4096u
+#define RZD_FAULT_AROUND 65536u
+
+static size_t runtime_page(void) {
+    long v = sysconf(_SC_PAGESIZE);
+
+    return v > 0 ? (size_t)v : RZD_PAGE;
+}
 #define RZD_PTE_PAGES 1024
 #define RZD_GOT_OBJECTS 16
 
@@ -98,22 +105,39 @@ static void probe_pte(struct rzd_ctx *ctx) {
         if (!match) continue;
         segments++;
 
-        for (p = m->start; p + RZD_PAGE <= m->end; p += RZD_PAGE) {
-            long before;
-            long after;
-            unsigned long off = (unsigned long)(p - m->start);
+        unsigned long page = runtime_page();
+        long before = thread_minflt();
+        int pass;
 
-            before = thread_minflt();
+        /*
+         * The kernel fills up to 64 KiB around a faulting file page, so a
+         * sequential walk reads fifteen neighbours that the fault before it
+         * already brought in. Each 64 KiB bucket is therefore entered through
+         * its first page before the pages behind it are read.
+         */
+        for (pass = 0; pass < 2; pass++)
+        for (p = m->start; p + page <= m->end; p += page) {
+            unsigned long off = (unsigned long)(p - m->start);
+            bool head = (off % RZD_FAULT_AROUND) == 0;
+            long after;
+
+            if ((pass == 0) != head) continue;
+            if (before < 0) before = thread_minflt();
             sink ^= *(volatile unsigned char *)p;
             after = thread_minflt();
             pages++;
 
-            if (before < 0 || after < before) continue;
+            if (before < 0 || after < before) {
+                before = after;
+                continue;
+            }
             if (after == before) {
                 warm++;
+                before = after;
                 continue;
             }
             faults++;
+            before = after;
             if (!first_path[0]) {
                 first_path = m->path;
             }
@@ -429,6 +453,27 @@ static void probe_smaps(struct rzd_ctx *ctx) {
         segments++;
         total_pd += cur.pd;
         total_sd += cur.sd;
+        if (cur.pd >= 4) dirty_pd++;
+        if (cur.map.perms[2] == 'x' && cur.sd >= 4) {
+            exec_segments++;
+            exec_sd += cur.sd;
+            if (!first_exec[0]) {
+                snprintf(first_exec, sizeof(first_exec), "%s", cur.map.path);
+                first_exec_kib = cur.sd;
+            }
+        }
+        if (smaps_used + 320 < sizeof(smaps_dump)) {
+            int wrote = snprintf(smaps_dump + smaps_used,
+                                 sizeof(smaps_dump) - smaps_used,
+                                 "%s %s 0x%lx 0x%lx 0x%llx %lu %lu %lu %lu\n",
+                                 cur.map.path, cur.map.perms,
+                                 (unsigned long)cur.map.start,
+                                 (unsigned long)cur.map.end,
+                                 (unsigned long long)cur.map.offset, cur.pd,
+                                 cur.sd, cur.rss, cur.pss);
+
+            if (wrote > 0) smaps_used += (size_t)wrote;
+        }
     }
     fclose(fp);
 
@@ -467,6 +512,8 @@ static int scan_jmprel(struct got_state *st, const char *name, uintptr_t image,
     const ElfW(Rela) *jmprel = NULL;
     size_t pltrelsz = 0;
     unsigned long pltrel = 0;
+    const ElfW(Rela) *rela = NULL;
+    size_t relasz = 0;
     size_t i;
     size_t j;
 
@@ -484,16 +531,17 @@ static int scan_jmprel(struct got_state *st, const char *name, uintptr_t image,
         if (dyn->d_tag == DT_JMPREL) jmprel = (const ElfW(Rela) *)(bias + dyn->d_un.d_ptr);
         else if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
         else if (dyn->d_tag == DT_PLTREL) pltrel = dyn->d_un.d_val;
+        else if (dyn->d_tag == DT_RELA) rela = (const ElfW(Rela) *)(bias + dyn->d_un.d_ptr);
+        else if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
     }
-    if (!jmprel || pltrelsz < sizeof(ElfW(Rela))) return 0;
-    if (pltrel != DT_RELA) return 0;
-
     st->objects++;
+    if (jmprel && pltrel == DT_RELA)
     for (j = 0; j < pltrelsz / sizeof(ElfW(Rela)); j++) {
         uintptr_t slot = bias + jmprel[j].r_offset;
         uintptr_t value = 0;
         const char *owner = "";
 
+        if (!rzd_map_lookup(st->maps, st->n_maps, slot)) continue;
         memcpy(&value, (const void *)slot, sizeof(value));
         st->slots++;
         if (value == 0) continue;
@@ -507,6 +555,36 @@ static int scan_jmprel(struct got_state *st, const char *name, uintptr_t image,
                         name, (unsigned long)slot, (unsigned long)value, owner);
                 st->reported++;
             }
+        }
+    }
+    /*
+     * Full RELRO moves most function pointers out of the jump table and into
+     * GLOB_DAT and RELATIVE entries, which a jump table walk never reaches.
+     */
+    for (j = 0; rela && j < relasz / sizeof(ElfW(Rela)); j++) {
+        unsigned int type = (unsigned int)ELF64_R_TYPE(rela[j].r_info);
+        uintptr_t slot = bias + rela[j].r_offset;
+        uintptr_t value = 0;
+        const char *owner = "";
+
+        if (type != R_AARCH64_GLOB_DAT) continue;
+        if (!rzd_map_lookup(st->maps, st->n_maps, slot)) continue;
+        memcpy(&value, (const void *)slot, sizeof(value));
+        st->slots++;
+        if (value == 0) continue;
+        /*
+         * A global data slot may name a function or an object, so any mapped
+         * target is legitimate; only a pointer into no mapping at all is a
+         * value that outlived the image it was written for.
+         */
+        if (rzd_map_lookup(st->maps, st->n_maps, value)) continue;
+        st->outside++;
+        if (st->reported < 4) {
+            rzd_add(st->ctx, "page.got", RZD_STRONG,
+                    "%s relocates slot 0x%lx (type %u) to 0x%lx, which no "
+                    "mapping owns at all (%s)",
+                    name, (unsigned long)slot, type, (unsigned long)value, owner);
+            st->reported++;
         }
     }
     return 0;
@@ -597,6 +675,7 @@ static void probe_artmethod(struct rzd_ctx *ctx, void *env_ptr) {
     int public_ok = 0;
     int main_ok = 0;
     int class_exc = 0;
+    int calibrated = 0;
     char class_name[96] = "";
     size_t i;
 
@@ -655,11 +734,33 @@ static void probe_artmethod(struct rzd_ctx *ctx, void *env_ptr) {
         if (main_id) main_ok = 1;
         else (*env)->ExceptionClear(env);
     }
+    {
+        jclass mine = (*env)->FindClass(env, "dev/rz/detector/MainActivity");
+        jmethodID own = mine
+                            ? (*env)->GetStaticMethodID(env, mine, "nativeAlpha", "()I")
+                            : NULL;
+
+        if (own) {
+            const struct rzd_map *mm = rzd_map_lookup(maps, n_maps, (uintptr_t)own);
+
+            if (mm && mm->perms[0] == 'r' && mm->end >= (uintptr_t)own + 32) {
+                uint64_t data = 0;
+                const char *owner = "";
+
+                memcpy(&data, (const void *)((uintptr_t)own + 16), sizeof(data));
+                calibrated = data && exec_owner(maps, n_maps, (uintptr_t)data,
+                                                &owner) != NULL;
+            }
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
 
     for (i = 0; i < sizeof(zygote_entries) / sizeof(zygote_entries[0]); i++) {
         jmethodID id = (*env)->GetStaticMethodID(env, zygote,
                                                  zygote_entries[i].name,
                                                  zygote_entries[i].sig);
+        const struct rzd_map *mm;
         uintptr_t art;
         uint64_t data = 0;
         uint64_t entry = 0;
@@ -670,6 +771,8 @@ static void probe_artmethod(struct rzd_ctx *ctx, void *env_ptr) {
             continue;
         }
         art = (uintptr_t)id;
+        mm = rzd_map_lookup(maps, n_maps, art);
+        if (!mm || mm->perms[0] != 'r' || mm->end < art + 32) continue;
         memcpy(&data, (const void *)(art + 16), sizeof(data));
         memcpy(&entry, (const void *)(art + 24), sizeof(entry));
         found++;
@@ -700,11 +803,12 @@ static void probe_artmethod(struct rzd_ctx *ctx, void *env_ptr) {
         rzd_add(ctx, "page.artmethod", RZD_INFO,
                 "none of the %d known Zygote entry signatures resolve on this "
                 "runtime (public method %s, main %s, class exception %d, class "
-                "name %s), so the slots stay "
+                "name %s, own offset calibration %s), so the slots stay "
                 "unobserved",
                 (int)(sizeof(zygote_entries) / sizeof(zygote_entries[0])),
                 public_ok ? "resolves" : "fails", main_ok ? "resolves" : "fails",
-                class_exc, class_name[0] ? class_name : "-");
+                class_exc, class_name[0] ? class_name : "-",
+                calibrated ? "holds" : "fails");
     else if (outside == 0)
         rzd_add(ctx, "page.artmethod", RZD_INFO,
                 "%d of %d Zygote entry method(s) resolved and both pointers of "

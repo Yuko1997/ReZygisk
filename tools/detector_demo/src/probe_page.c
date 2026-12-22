@@ -23,6 +23,12 @@
  */
 
 #define RZD_PAGE_SIZE 4096u
+
+static size_t runtime_page(void) {
+    long v = sysconf(_SC_PAGESIZE);
+
+    return v > 0 ? (size_t)v : RZD_PAGE_SIZE;
+}
 #define RZD_COW_DIRTY_FLOOR 4u
 #define RZD_TLS_KEY_PROBE 24
 
@@ -83,9 +89,10 @@ static bool relro_candidate(const struct rzd_map *map) {
 
 static bool page_present(uintptr_t addr) {
     unsigned char vec = 0;
-    uintptr_t base = addr & ~(uintptr_t)(RZD_PAGE_SIZE - 1);
+    size_t page = runtime_page();
+    uintptr_t base = addr & ~(uintptr_t)(page - 1);
 
-    if (mincore((void *)base, RZD_PAGE_SIZE, &vec) != 0) return false;
+    if (mincore((void *)base, page, &vec) != 0) return false;
     return (vec & 1) != 0;
 }
 
@@ -111,12 +118,13 @@ struct cow_state {
 };
 
 static void cow_warmth(struct cow_state *st) {
-    size_t pages = (size_t)((st->map.end - st->map.start) / RZD_PAGE_SIZE);
+    size_t page = runtime_page();
+    size_t pages = (size_t)((st->map.end - st->map.start) / page);
     size_t i;
 
     if (st->map.perms[2] != 'x') return;
     if (pages == 0 || pages > st->vec_pages) return;
-    if (mincore((void *)st->map.start, pages * RZD_PAGE_SIZE, st->vec) != 0) return;
+    if (mincore((void *)st->map.start, pages * page, st->vec) != 0) return;
 
     for (i = 0; i < pages; i++) {
         st->exec_pages++;
@@ -328,20 +336,24 @@ void rzd_probe_page(struct rzd_ctx *ctx) {
     hot[n_hot].name = "getpriority";
     hot[n_hot++].addr = (uintptr_t)&getpriority;
 
-    for (i = 0; i < n_hot; i++)
-        if (!page_present(hot[i].addr)) absent++;
+    {
+        int first = -1;
 
-    if (absent) {
-        rzd_add(ctx, "page.mincore", RZD_STRONG,
-                "%d of %d function(s) invoked here read as absent from the page "
-                "they just ran on, first %s at 0x%lx",
-                absent, n_hot, hot[n_hot - 1].name,
-                (unsigned long)hot[n_hot - 1].addr);
-    } else {
-        rzd_add(ctx, "page.mincore", RZD_INFO,
-                "%d function(s) invoked here stay present on the page they ran on; "
-                "%lu of %lu executable core page(s) read as cached",
-                n_hot, st.exec_present, st.exec_pages);
+        for (i = 0; i < n_hot; i++) {
+            if (page_present(hot[i].addr)) continue;
+            absent++;
+            if (first < 0) first = (int)i;
+        }
+        if (absent && first >= 0)
+            rzd_add(ctx, "page.mincore", RZD_STRONG,
+                    "%d of %d function(s) invoked here read as absent from the "
+                    "page they just ran on, first %s at 0x%lx",
+                    absent, n_hot, hot[first].name, (unsigned long)hot[first].addr);
+        else
+            rzd_add(ctx, "page.mincore", RZD_INFO,
+                    "%d function(s) invoked here stay present on the page they "
+                    "ran on; %lu of %lu executable core page(s) read as cached",
+                    n_hot, st.exec_present, st.exec_pages);
     }
 
     free(st.vec);

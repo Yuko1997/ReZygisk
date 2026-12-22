@@ -162,5 +162,6 @@ void rzd_probe_static(struct rzd_ctx *ctx, void *env);
 void rzd_signal_capture(void);
 void rzd_lab_dump(const char *out_path, bool deep);
 int rzd_alpha_milli(void);
+int rzd_alpha_proc_milli(void);
 
 #endif

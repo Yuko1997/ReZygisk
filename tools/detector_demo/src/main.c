@@ -461,6 +461,12 @@ static jint native_alpha(JNIEnv *env, jclass cls) {
     return (jint)rzd_alpha_milli();
 }
 
+static jint native_alpha_proc(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jint)rzd_alpha_proc_milli();
+}
+
 /*
  * The number of pages a non zero digit run ends at, scanning back from the
  * token that follows it. Birth lines carry several figures and the only stable
@@ -594,7 +600,7 @@ static jstring native_run(JNIEnv *env, jclass cls, jstring out_path,
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
-    JNINativeMethod methods[4];
+    JNINativeMethod methods[5];
     JNIEnv *env = NULL;
     jclass cls;
 
@@ -615,10 +621,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     methods[3].name = "nativeAlpha";
     methods[3].signature = "()I";
     methods[3].fnPtr = (void *)native_alpha;
+    methods[4].name = "nativeAlphaProc";
+    methods[4].signature = "()I";
+    methods[4].fnPtr = (void *)native_alpha_proc;
 
     cls = (*env)->FindClass(env, "dev/rz/detector/MainActivity");
     if (!cls) return JNI_ERR;
-    if ((*env)->RegisterNatives(env, cls, methods, 4) != 0) return JNI_ERR;
+    if ((*env)->RegisterNatives(env, cls, methods, 5) != 0) return JNI_ERR;
 
     rzd_birth_capture();
     rzd_signal_capture();

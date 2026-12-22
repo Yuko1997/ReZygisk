@@ -4,6 +4,14 @@
 
 ### 检测与报告
 
+- `timing.projection` 分斜率：新增 `nativeAlphaProc()` 导出进程总斜率 `+458`，`timing.delta` 的主线程行继续用 `-749`。此前两行都用线程斜率，给进程总减去 `0.749·B` 放大方差。`RoleSamples` 同时改成先按轮算 `L = F + α/1000·B` 再取中位，`probe − az_iso` 改为同轮配对差的中位数，跨轮负载漂移一并消掉。实测两侧仍在 439–467（线程）与 824–845（进程），该通道维持结构观测。
+- `control_cost()` 改为跑三次取缺页中位数，丢弃首次冷缓存：`/system/bin/sh` 的 exec 对照在 440–468 页之间浮动，单次取值会把 ±10 页的抖动直接摊到 `L_p / ctrl` 的分母上。
+- `page.pte` 三项修正：页大小改 `sysconf(_SC_PAGESIZE)`；按 64 KiB 桶先读桶首页、再读桶内其余页，规避内核对文件映射的 fault-around（此前顺序读会把前一次缺页带进来的 15 页误判为热的）；`before` 复用上一页的 `after`，`getrusage` 调用减半。CPH2449 两侧都读到 660 页全在位、0 缺页。
+- `page.shared` 补上最后一个 VMA 的结算：收尾分支此前只累加 `segments`、`total_pd`、`total_sd`，漏掉 `exec_segments`、`exec_sd` 与 `dirty_pd`，最后一段落盘行也不会写出。
+- `page.mincore` 报出首个不在位的函数，此前恒打 `hot[n_hot-1]`（`getpriority`），与真实缺页项无关。
+- `page.got` 增扫 `DT_RELA`：Full RELRO 下大量函数指针在 `R_AARCH64_GLOB_DAT` 槽里，只走 `DT_JMPREL` 看不到。判定条件为目标指针必须落在某个已映射区，指向任何映射之外才计分；首版按「可执行段」判定，`R_AARCH64_RELATIVE` 指向数据段，真机上直接打出 4 条 `STRONG`、`self_score` 冲到 240。
+- `page.artmethod` 在解引用 `art + 16` / `art + 24` 之前校验该指针落在可读映射内，并用自身的 `nativeAlpha` 做偏移校准：CPH2449 上 JNI 槽指向 `librzdetector.so`、quick 槽指向 `libart.so`，两项都成立；`Zygote` 的四个方法在 app 域仍取不到，探针继续报不可观测。
+- `README.md` 从 513 行压到 213 行：判据清单按家族合并成四张表，删去逐轮实测流水账，保留判据名、等级、门值与观测边界；尾部加 `Duck-Detector-Refactoring` 致谢。
 - 记录判读约定（不写入报告判定）：同一轮 `timing.projection` 与 `timing.birth` 同时 `STRONG` 时，界面标题显示 `检测到注入`。实测单 ZN、关闭 LSPosed 两条都不出现；YukiZygisk 或 ReZygisk + LSPosed 出现同一对；ZN + HMA 偶发单条、按假阳性处理。该对判据可能来自第三方 Zygisk 模块，不指向 ReZygisk；报告的 `self_score` 仍为 80、`self_verdict` 仍为 `SUSPICIOUS`。
 - 新增 `timing.faults`：在 `instantiateClassLoader` 与 `JNI_OnLoad` 同时读主线程缺页与进程总缺页，把 runtime 线程已经吃掉的页单独报出。本机两态这段差都落在 425–470 页，主线程计数只是进程总账的一部分。
 - 新增 `timing.projection`：在矩形门之外增加 `L = F + α/1000 · B`，再除以同机 `exec` 对照的缺页数。α 由关闭态八轮 `timing.prescan` 样本按 `-Cov(F,B)/Var(B)` 拟合：主线程 `-0.749`、进程总 `+0.458`，符号相反，直接对应主线程阻塞后后台线程接手共享页。门取 **4110**：CPH2449 与 emulator-5554 合起来，关闭态 `L_p / ctrl` 为 3750–4090、开启态为 4149–4553。

@@ -103,6 +103,7 @@ public class MainActivity extends Activity {
     static native boolean nativeIsZygoteRole();
     static native String nativePreloadReport();
     static native int nativeAlpha();
+    static native int nativeAlphaProc();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

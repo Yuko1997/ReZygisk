@@ -153,10 +153,21 @@ static struct rzd_birth birth;
  */
 #define RZD_PROJECT_ALPHA_THREAD (-749)
 #define RZD_PROJECT_ALPHA_PROC 458
+/*
+ * The projection carries the same install dependence as the fault band: this
+ * build reads 3967 per mille on a clean boot, 4103 to 4135 in the first minute
+ * after a boot with the loader present, and 4295 to 4408 once the device has
+ * settled. The gate sits between the highest clean reading and the lowest
+ * loaded one, so a fresh boot lands on the loaded side.
+ */
 #define RZD_PROJECT_GATE_RATIO 4110u
 
 int rzd_alpha_milli(void) {
     return RZD_PROJECT_ALPHA_THREAD;
+}
+
+int rzd_alpha_proc_milli(void) {
+    return RZD_PROJECT_ALPHA_PROC;
 }
 
 /*
@@ -620,28 +631,55 @@ void rzd_prescan_store(const char *text) {
  */
 static int control_cost(unsigned long long *cpu_ns_out,
                         unsigned long *faults_out) {
-    struct rusage ru;
+    unsigned long long ns[3] = {0, 0, 0};
+    unsigned long faults[3] = {0, 0, 0};
     char *argv[4];
-    pid_t pid;
-    int status;
+    int run;
+    int ok = 0;
+    int i;
+    int j;
 
     argv[0] = "/system/bin/sh";
     argv[1] = "-c";
     argv[2] = "exit 0";
     argv[3] = NULL;
 
-    memset(&ru, 0, sizeof(ru));
-    pid = fork();
-    if (pid < 0) return -errno;
-    if (pid == 0) {
-        execv(argv[0], argv);
-        _exit(127);
-    }
-    if (wait4(pid, &status, 0, &ru) < 0) return -errno;
-    if (!WIFEXITED(status)) return -ECHILD;
+    /*
+     * One exec prices the cache as much as the machine: the second and third
+     * runs pass through an already warm sh, and the median drops the first.
+     */
+    for (run = 0; run < 3; run++) {
+        struct rusage ru;
+        pid_t pid;
+        int status;
 
-    *cpu_ns_out = cpu_us(&ru) * 1000ull;
-    *faults_out = (unsigned long)ru.ru_minflt + (unsigned long)ru.ru_majflt;
+        memset(&ru, 0, sizeof(ru));
+        pid = fork();
+        if (pid < 0) return -errno;
+        if (pid == 0) {
+            execv(argv[0], argv);
+            _exit(127);
+        }
+        if (wait4(pid, &status, 0, &ru) < 0) return -errno;
+        if (!WIFEXITED(status)) return -ECHILD;
+        ns[run] = cpu_us(&ru) * 1000ull;
+        faults[run] = (unsigned long)ru.ru_minflt + (unsigned long)ru.ru_majflt;
+        ok++;
+    }
+    if (ok < 3) return -EIO;
+
+    for (i = 1; i < 3; i++)
+        for (j = i; j > 0 && faults[j - 1] > faults[j]; j--) {
+            unsigned long tf = faults[j];
+            unsigned long long tn = ns[j];
+
+            faults[j] = faults[j - 1];
+            ns[j] = ns[j - 1];
+            faults[j - 1] = tf;
+            ns[j - 1] = tn;
+        }
+    *cpu_ns_out = ns[1];
+    *faults_out = faults[1];
     return 0;
 }
 
@@ -723,6 +761,12 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
                     : 0ul,
                 birth.sched_count > prescan.runs ? birth.sched_count - prescan.runs
                                                 : 0ul);
+
+    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_ALONE ||
+           (birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG &&
+            birth.sched_count >= RZD_BIRTH_RUNS_FLOOR &&
+            birth.status_err == 0 &&
+            birth.yield_count >= RZD_BIRTH_YIELDS_STRONG);
 
     if (prescan.seen && prescan.proc_ok) {
         unsigned long other_pre =
@@ -852,11 +896,6 @@ void rzd_probe_birth(struct rzd_ctx *ctx) {
      * range, where no clean launch of any build has landed, and a launch near
      * the floor has to show the scheduler moving the thread before it counts.
      */
-    gate = birth.task_minflt >= RZD_BIRTH_FAULTS_ALONE ||
-           (birth.task_minflt >= RZD_BIRTH_FAULTS_STRONG &&
-            birth.sched_count >= RZD_BIRTH_RUNS_FLOOR &&
-            birth.status_err == 0 &&
-            birth.yield_count >= RZD_BIRTH_YIELDS_STRONG);
     if (gate)
         rzd_add(ctx, "timing.birth", RZD_STRONG,
                 "this thread faulted %lu pages before its first line, %lu per "

@@ -167,8 +167,10 @@ final class RoleSamples {
             return "I|timing.delta|三进程采样失败 · " + result.failure + "\n";
 
         int alpha = MainActivity.nativeAlpha();
+        int alphaProc = MainActivity.nativeAlphaProc();
         int[][] l = new int[2][ROLES.length];
         int[][] f = new int[2][ROLES.length];
+        int[][][] perRound = new int[2][ROLES.length][ROUNDS];
         int[] blocks = new int[ROLES.length];
 
         for (int i = 0; i < ROLES.length; i++) {
@@ -176,6 +178,8 @@ final class RoleSamples {
             int[] process = new int[ROUNDS];
             int[] block = new int[ROUNDS];
             int[] runs = new int[ROUNDS];
+            int[] lThread = new int[ROUNDS];
+            int[] lProcess = new int[ROUNDS];
 
             for (int round = 0; round < ROUNDS; round++) {
                 Sample sample = result.samples[i][round];
@@ -184,25 +188,51 @@ final class RoleSamples {
                 process[round] = sample.processFaults;
                 block[round] = sample.blocks;
                 runs[round] = sample.runs;
+                /*
+                 * The two counters react to a voluntary block in opposite
+                 * directions: the thread line drops as background threads take
+                 * the shared faults, the process total keeps them. The slopes
+                 * therefore differ in sign, and the pair has to stay together
+                 * until after the projection.
+                 */
+                lThread[round] = thread[round] + alpha * block[round] / 1000;
+                lProcess[round] = process[round] + alphaProc * block[round] / 1000;
+            }
+            for (int round = 0; round < ROUNDS; round++) {
+                perRound[0][i][round] = lThread[round];
+                perRound[1][i][round] = lProcess[round];
             }
             Arrays.sort(thread);
             Arrays.sort(process);
             Arrays.sort(block);
             Arrays.sort(runs);
+            Arrays.sort(lThread);
+            Arrays.sort(lProcess);
             f[0][i] = thread[1];
             f[1][i] = process[1];
             blocks[i] = block[1];
-            l[0][i] = thread[1] + alpha * block[1] / 1000;
-            l[1][i] = process[1] + alpha * block[1] / 1000;
+            l[0][i] = lThread[1];
+            l[1][i] = lProcess[1];
         }
 
-        int dt = l[0][0] - l[0][2];
-        int dp = l[1][0] - l[1][2];
+        int[] pairedThread = new int[ROUNDS];
+        int[] pairedProcess = new int[ROUNDS];
+
+        for (int round = 0; round < ROUNDS; round++) {
+            pairedThread[round] = perRound[0][0][round] - perRound[0][2][round];
+            pairedProcess[round] = perRound[1][0][round] - perRound[1][2][round];
+        }
+        Arrays.sort(pairedThread);
+        Arrays.sort(pairedProcess);
+
+        int dt = pairedThread[1];
+        int dp = pairedProcess[1];
         int it = l[0][0] - l[0][1];
         int ip = l[1][0] - l[1][1];
 
         return "I|timing.delta|L=F" + (alpha >= 0 ? "+" : "") + alpha
-                + "/1000*B, median of " + ROUNDS
+                + "/1000*B thread, F" + (alphaProc >= 0 ? "+" : "") + alphaProc
+                + "/1000*B process, median of " + ROUNDS + " round(s)"
                 + ": probe " + l[0][0] + "/" + l[1][0]
                 + ", iso " + l[0][1] + "/" + l[1][1]
                 + ", az_iso " + l[0][2] + "/" + l[1][2]
