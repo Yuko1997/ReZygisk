@@ -1161,8 +1161,8 @@ struct rz_linux_dirent64 {
   char d_name[];
 };
 
-static void rz_snapshot_allowed_fds(struct zygisk_context *ctx) {
-  ctx->fds_snapshot_valid = false;
+static void rz_snapshot_allowed_fds(struct zygisk_context *ctx, bool record_allowed) {
+  if (record_allowed) ctx->fds_snapshot_valid = false;
 
   int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dfd < 0) {
@@ -1192,7 +1192,7 @@ static void rz_snapshot_allowed_fds(struct zygisk_context *ctx) {
       int fd = parse_int(d->d_name);
       if (fd >= 0 && fd != dfd) {
         if (fd >= MAX_FD_SIZE) close(fd);
-        else ctx->allowed_fds[fd] = 1;
+        else if (record_allowed) ctx->allowed_fds[fd] = 1;
       }
       pos += d->d_reclen;
     }
@@ -1200,8 +1200,10 @@ static void rz_snapshot_allowed_fds(struct zygisk_context *ctx) {
   }
 
   close(dfd);
-  ctx->fds_snapshot_valid = ok;
+  if (record_allowed) ctx->fds_snapshot_valid = ok;
 }
+
+static bool rz_has_eligible_module(const struct zygisk_context *ctx);
 
 static void rz_fork_pre(struct zygisk_context *ctx) {
   static bool zygote_mntent_pinned = false;
@@ -1217,12 +1219,27 @@ static void rz_fork_pre(struct zygisk_context *ctx) {
   if (__builtin_expect(!zygote_app_mntent_pinned && FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE), 0)) {
     rz_pin_zygote_mntent_tls(&zygote_app_mntent_pinned);
   }
+  /* INFO: If flags are resolved and no module can run in this process, skip
+              both procfs fd scans completely. */
+  if (!FLAG_GET(ctx, SKIP_FD_SANITIZATION) &&
+      (ctx->info_flags_resolved || FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) &&
+      !rz_has_eligible_module(ctx)) {
+    FLAG_SET(ctx, SKIP_FD_SANITIZATION);
+  }
   ctx->pid = new_fork();
-  if (ctx->pid != 0 || FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
+  if (ctx->pid != 0) return;
+
+  /* INFO: Even when fd sanitization is skipped (no eligible module), still
+              close high fds (>= MAX_FD_SIZE) in the child without recording
+              allowed_fds or running the second scan. */
+  if (FLAG_GET(ctx, SKIP_FD_SANITIZATION)) {
+    rz_snapshot_allowed_fds(ctx, false);
+    return;
+  }
 
   /* INFO: Snapshot allowed fds strictly in the child process so zygote's own
               high fds are never closed and no pre-fork fd race exists. */
-  rz_snapshot_allowed_fds(ctx);
+  rz_snapshot_allowed_fds(ctx, true);
 }
 
 static void mark_fds_allowed(struct zygisk_context *ctx, JNIEnv *env, jintArray fdsArray) {
@@ -1630,6 +1647,22 @@ static bool rz_ensure_module_loaded(struct rezygisk_module *m) {
   LOGD("Lazy-loaded [%s] in %lld us", m->lazy_path, us);
 #endif
   return true;
+}
+
+static bool rz_has_eligible_module(const struct zygisk_context *ctx) {
+  bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
+  bool is_server = FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE);
+  bool is_app = FLAG_GET(ctx, APP_SPECIALIZE) || FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE);
+
+  for (size_t i = 0; i < zygisk_module_length; i++) {
+    const struct rezygisk_module *m = &zygisk_modules[i];
+    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only) ||
+        (m->scope_pkgs && !rz_scope_matches_process(m->scope_pkgs, ctx->process, is_server))) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 static void rz_run_modules_pre(struct zygisk_context *ctx) {
