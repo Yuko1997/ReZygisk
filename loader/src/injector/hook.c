@@ -8,6 +8,7 @@
 #include <regex.h>
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mntent.h>
@@ -85,6 +86,7 @@ struct zygisk_context {
   uint32_t info_flags;
   bool info_flags_resolved;
   bool ran_any_module;
+  bool fds_snapshot_valid;
   uint8_t allowed_fds[MAX_FD_SIZE];
   int exempted_fds[MAX_EXEMPTED_FDS];
   size_t exempted_fds_count;
@@ -1160,19 +1162,33 @@ struct rz_linux_dirent64 {
 };
 
 static void rz_snapshot_allowed_fds(struct zygisk_context *ctx) {
+  ctx->fds_snapshot_valid = false;
+
   int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dfd < 0) {
     PLOGE("Failed to open /proc/self/fd");
     return;
   }
 
+  bool ok = true;
   char buf[2048];
   for (;;) {
     long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
-    if (nread <= 0) break;
+    if (nread < 0) {
+      if (errno == EINTR) continue;
+      PLOGE("Failed to read /proc/self/fd");
+      ok = false;
+      break;
+    }
+    if (nread == 0) break;
 
     for (long pos = 0; pos < nread;) {
       struct rz_linux_dirent64 *d = (struct rz_linux_dirent64 *)(buf + pos);
+      if (d->d_reclen == 0 || pos + d->d_reclen > nread) {
+        LOGE("Corrupt getdents64 entry while snapshotting fds");
+        ok = false;
+        break;
+      }
       int fd = parse_int(d->d_name);
       if (fd >= 0 && fd != dfd) {
         if (fd >= MAX_FD_SIZE) close(fd);
@@ -1180,9 +1196,11 @@ static void rz_snapshot_allowed_fds(struct zygisk_context *ctx) {
       }
       pos += d->d_reclen;
     }
+    if (!ok) break;
   }
 
   close(dfd);
+  ctx->fds_snapshot_valid = ok;
 }
 
 static void rz_fork_pre(struct zygisk_context *ctx) {
@@ -1199,12 +1217,12 @@ static void rz_fork_pre(struct zygisk_context *ctx) {
   if (__builtin_expect(!zygote_app_mntent_pinned && FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE), 0)) {
     rz_pin_zygote_mntent_tls(&zygote_app_mntent_pinned);
   }
-  /* INFO: Snapshot allowed fds in zygote before fork() so the child does not
-              pay procfs/getdents64 faults in its own birth accounting. */
-  if (!FLAG_GET(ctx, SKIP_FD_SANITIZATION)) {
-    rz_snapshot_allowed_fds(ctx);
-  }
   ctx->pid = new_fork();
+  if (ctx->pid != 0 || FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
+
+  /* INFO: Snapshot allowed fds strictly in the child process so zygote's own
+              high fds are never closed and no pre-fork fd race exists. */
+  rz_snapshot_allowed_fds(ctx);
 }
 
 static void mark_fds_allowed(struct zygisk_context *ctx, JNIEnv *env, jintArray fdsArray) {
@@ -1257,6 +1275,12 @@ static void rz_sanitize_fds(struct zygisk_context *ctx) {
               opened no persistent fd after fork (IPC ran pre-fork in zygote). */
   if (ctx->exempted_fds_count == 0 && !ctx->ran_any_module) return;
 
+  /* INFO: Never close child fds against an empty or incomplete allowed_fds table. */
+  if (!ctx->fds_snapshot_valid) {
+    LOGE("Skipping fd sanitization because allowed_fds snapshot failed");
+    return;
+  }
+
   /* INFO: Close all forbidden fds to prevent crashing (stack getdents64, no heap alloc). */
   int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dfd < 0) {
@@ -1268,10 +1292,16 @@ static void rz_sanitize_fds(struct zygisk_context *ctx) {
   char buf[2048];
   for (;;) {
     long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
-    if (nread <= 0) break;
+    if (nread < 0) {
+      if (errno == EINTR) continue;
+      PLOGE("Failed to read /proc/self/fd");
+      break;
+    }
+    if (nread == 0) break;
 
     for (long pos = 0; pos < nread;) {
       struct rz_linux_dirent64 *d = (struct rz_linux_dirent64 *)(buf + pos);
+      if (d->d_reclen == 0 || pos + d->d_reclen > nread) break;
       int fd = parse_int(d->d_name);
       if (fd >= 0 && fd < MAX_FD_SIZE && fd != dfd && !ctx->allowed_fds[fd]) {
         close(fd);
@@ -1441,7 +1471,7 @@ static bool load_modules_only(void) {
     struct stat st;
     if (stat(lib_path, &st) != 0) {
       PLOGE("Failed to stat module [%s]", lib_path);
-      rezygiskd_remove_module(i);
+      rezygiskd_remove_module(zygisk_module_length);
       continue;
     }
 
@@ -1463,6 +1493,7 @@ static bool load_modules_only(void) {
       if (!m->lazy_path) {
         LOGE("Failed to duplicate lazy path for [%s]", lib_path);
         free(scope_pkgs);
+        rezygiskd_remove_module(zygisk_module_length);
         continue;
       }
       m->scope_pkgs = scope_pkgs;
@@ -1479,7 +1510,7 @@ static bool load_modules_only(void) {
 
     if (!csoloader_load(&m->lib, lib_path)) {
       LOGE("Failed to load module [%s]", lib_path);
-      rezygiskd_remove_module(i);
+      rezygiskd_remove_module(zygisk_module_length);
       continue;
     }
 
@@ -1487,8 +1518,15 @@ static bool load_modules_only(void) {
     if (!entry) {
       LOGE("Failed to find entry point in module [%s]", lib_path);
       csoloader_unload(&m->lib);
-      rezygiskd_remove_module(i);
+      rezygiskd_remove_module(zygisk_module_length);
       continue;
+    }
+
+    if (m->server_only) {
+      m->lazy_path = strdup(lib_path);
+      if (!m->lazy_path) {
+        LOGW("Failed to duplicate reload path for server_only module [%s]", lib_path);
+      }
     }
 
     m->zygisk_module_entry = (void (*)(void *, void *))entry;
@@ -1625,7 +1663,13 @@ static void rz_resolve_process_flags(struct zygisk_context *ctx) {
     (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
   }
 
-  ctx->info_flags = rezygiskd_get_process_flags(uid, ctx->process);
+  uint32_t flags = 0;
+  if (!rezygiskd_get_process_flags(uid, ctx->process, &flags)) {
+    LOGW("Failed to resolve process flags for [%s] (uid=%u); will retry", ctx->process, uid);
+    return;
+  }
+
+  ctx->info_flags = flags;
   ctx->info_flags_resolved = true;
 }
 
@@ -1743,7 +1787,7 @@ static void rz_unload_server_only_in_zygote(void) {
   size_t unloaded = 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
-    if (!m->server_only || (m->lazy_load && !m->lazy_loaded)) continue;
+    if (!m->server_only || !m->lazy_path || (m->lazy_load && !m->lazy_loaded)) continue;
     /* Keep slot index intact so api.impl IDs for subsequent modules stay
        aligned with rezygiskd's module table (e.g. connect_companion / get_module_dir). */
     if (csoloader_unload(&m->lib)) {
@@ -1869,7 +1913,14 @@ static void rz_cleanup(struct zygisk_context *ctx) {
     memset(&zygisk_modules[i], 0, sizeof(zygisk_modules[i]));
   }
 
-  enable_unloader = true;
+  if (csoloader_atexit_requires_resident()) {
+    LOGD("Keeping libzygisk resident because an abandoned module uses __cxa_thread_atexit");
+    unhook_functions();
+    should_unmap_zygisk = false;
+    enable_unloader = false;
+  } else {
+    enable_unloader = true;
+  }
   pthread_mutex_destroy(&ctx->hook_info_lock);
 }
 
@@ -1946,8 +1997,16 @@ static void hook_unloader(void) {
 }
 
 static void unhook_functions(void) {
-  if (!plti_unhook_all(&plti_ctx)) {
-    LOGE("Failed to unhook all PLT hooks cleanly");
+  PLT_HOOK_UNREGISTER("libandroid_runtime.so", fork, false);
+  PLT_HOOK_UNREGISTER("libandroid_runtime.so", strdup, false);
+  if (old__ZNK18FileDescriptorInfo14ReopenOrDetach)
+    PLT_HOOK_UNREGISTER("libandroid_runtime.so", _ZNK18FileDescriptorInfo14ReopenOrDetach, true);
+  else if (old__ZNK18FileDescriptorInfo10ReopenFile)
+    PLT_HOOK_UNREGISTER("libandroid_runtime.so", _ZNK18FileDescriptorInfo10ReopenFile, true);
+  else {
+    LOGE("Failed to unregister _ZNK18FileDescriptorInfo14ReopenOrDetach or _ZNK18FileDescriptorInfo10ReopenFile");
+
     should_unmap_zygisk = false;
   }
+  PLT_HOOK_UNREGISTER("libart.so", pthread_attr_setstacksize, false);
 }

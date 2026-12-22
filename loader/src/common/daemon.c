@@ -2,6 +2,9 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
+#include <errno.h>
+#include <poll.h>
+#include <time.h>
 
 #include <linux/un.h>
 #include <sys/socket.h>
@@ -86,9 +89,158 @@ bool rezygiskd_zygote_injected() {
   return true;
 }
 
-uint32_t rezygiskd_get_process_flags(uid_t uid, const char *const process) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return 0;
+#define REZYGISKD_FLAGS_TIMEOUT_MS 250
+
+static int64_t rz_now_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int rz_remaining_ms(int64_t deadline_ms) {
+  int64_t now = rz_now_ms();
+  if (now < 0) return 0;
+  int64_t rem = deadline_ms - now;
+  if (rem <= 0) return 0;
+  if (rem > REZYGISKD_FLAGS_TIMEOUT_MS) return REZYGISKD_FLAGS_TIMEOUT_MS;
+  return (int)rem;
+}
+
+static int rezygiskd_connect_timeout(int64_t deadline_ms) {
+  struct sockaddr_un addr = {
+    .sun_family = AF_UNIX,
+    .sun_path = { 0 }
+  };
+  strcpy(addr.sun_path, TMP_PATH "/" SOCKET_FILE_NAME);
+
+  int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd == -1) {
+    PLOGE("socket");
+    return -1;
+  }
+
+  int ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+  if (ret == 0) return fd;
+
+  if (errno != EINPROGRESS && errno != EAGAIN && errno != EINTR) {
+    PLOGE("connect");
+    close(fd);
+    return -1;
+  }
+
+  for (;;) {
+    int timeout_ms = rz_remaining_ms(deadline_ms);
+    if (timeout_ms <= 0) {
+      LOGE("connect timed out");
+      close(fd);
+      return -1;
+    }
+
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      PLOGE("poll(connect)");
+      close(fd);
+      return -1;
+    }
+    if (pr == 0) {
+      LOGE("connect timed out");
+      close(fd);
+      return -1;
+    }
+
+    int so_err = 0;
+    socklen_t so_len = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+      if (so_err != 0) errno = so_err;
+      PLOGE("connect failed");
+      close(fd);
+      return -1;
+    }
+    return fd;
+  }
+}
+
+static bool rz_write_all_timeout(int fd, const void *buf, size_t count, int64_t deadline_ms) {
+  size_t written = 0;
+  while (written < count) {
+    ssize_t ret = write(fd, (const char *)buf + written, count - written);
+    if (ret > 0) {
+      written += (size_t)ret;
+      continue;
+    }
+    if (ret == 0) return false;
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+      PLOGE("write");
+      return false;
+    }
+
+    int timeout_ms = rz_remaining_ms(deadline_ms);
+    if (timeout_ms <= 0) {
+      LOGE("write timed out");
+      return false;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      PLOGE("poll(write)");
+      return false;
+    }
+    if (pr == 0) {
+      LOGE("write timed out");
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool rz_read_all_timeout(int fd, void *buf, size_t count, int64_t deadline_ms) {
+  size_t read_bytes = 0;
+  while (read_bytes < count) {
+    ssize_t ret = read(fd, (char *)buf + read_bytes, count - read_bytes);
+    if (ret > 0) {
+      read_bytes += (size_t)ret;
+      continue;
+    }
+    if (ret == 0) return false;
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+      PLOGE("read");
+      return false;
+    }
+
+    int timeout_ms = rz_remaining_ms(deadline_ms);
+    if (timeout_ms <= 0) {
+      LOGE("read timed out");
+      return false;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      PLOGE("poll(read)");
+      return false;
+    }
+    if (pr == 0) {
+      LOGE("read timed out");
+      return false;
+    }
+  }
+  return true;
+}
+
+bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t *out_flags) {
+  if (!process || !out_flags) return false;
+
+  int64_t now_ms = rz_now_ms();
+  if (now_ms < 0) return false;
+  int64_t deadline_ms = now_ms + REZYGISKD_FLAGS_TIMEOUT_MS;
+
+  int fd = rezygiskd_connect_timeout(deadline_ms);
+  if (fd == -1) return false;
 
   uint8_t action = (uint8_t)GetProcessFlags;
   uint32_t uid32 = (uint32_t)uid;
@@ -99,7 +251,7 @@ uint32_t rezygiskd_get_process_flags(uid_t uid, const char *const process) {
   uint8_t *buf = total <= sizeof(stack_buf) ? stack_buf : (uint8_t *)malloc(total);
   if (!buf) {
     close(fd);
-    return 0;
+    return false;
   }
 
   size_t off = 0;
@@ -108,20 +260,25 @@ uint32_t rezygiskd_get_process_flags(uid_t uid, const char *const process) {
   memcpy(buf + off, &str_len, sizeof(str_len)); off += sizeof(str_len);
   memcpy(buf + off, process, str_len);
 
-  ssize_t wr = write_loop(fd, buf, total);
+  bool wrote = rz_write_all_timeout(fd, buf, total, deadline_ms);
   if (buf != stack_buf) free(buf);
-  if (wr != (ssize_t)total) {
+  if (!wrote) {
     LOGE("Failed to write GetProcessFlags request");
     close(fd);
-    return 0;
+    return false;
   }
 
   uint32_t res = 0;
-  safe_read(read_uint32_t(fd, &res), "process flags", return 0);
+  if (!rz_read_all_timeout(fd, &res, sizeof(res), deadline_ms)) {
+    LOGE("Failed to read process flags from ReZygiskd");
+    close(fd);
+    return false;
+  }
 
   close(fd);
 
-  return res;
+  *out_flags = res;
+  return true;
 }
 
 void rezygiskd_get_info(struct rezygisk_info *info) {
