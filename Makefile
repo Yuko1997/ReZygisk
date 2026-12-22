@@ -66,7 +66,7 @@ $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(MODULE_INPUTS)
 
 
 	@echo "Copying module files..."
-	@cp module/src/verify.sh module/src/sepolicy.rule module/src/rezygisk.sh module/src/kernel-modules.conf module/src/uid_hide_sync.sh $(MODULE_OUT)/
+	@cp module/src/verify.sh module/src/sepolicy.rule module/src/rezygisk.sh module/src/kernel-modules.conf module/src/module_scope.conf module/src/uid_hide_sync.sh $(MODULE_OUT)/
 
 	@if [ -d kernel/prebuilt/arm64 ]; then \
 		echo "Copying prebuilt kernel modules..."; \
