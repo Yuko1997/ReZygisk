@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 
 #include <unistd.h>
@@ -81,6 +82,8 @@ struct zygisk_context {
   int pid;
   uint32_t flags;
   uint32_t info_flags;
+  bool info_flags_resolved;
+  bool ran_any_module;
   uint8_t allowed_fds[MAX_FD_SIZE];
   int exempted_fds[MAX_EXEMPTED_FDS];
   size_t exempted_fds_count;
@@ -1143,6 +1146,40 @@ static void rz_pin_zygote_mntent_tls(bool *done) {
   endmntent(fp);
 }
 
+struct rz_linux_dirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[];
+};
+
+static void rz_snapshot_allowed_fds(struct zygisk_context *ctx) {
+  int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    PLOGE("Failed to open /proc/self/fd");
+    return;
+  }
+
+  char buf[2048];
+  for (;;) {
+    long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
+    if (nread <= 0) break;
+
+    for (long pos = 0; pos < nread;) {
+      struct rz_linux_dirent64 *d = (struct rz_linux_dirent64 *)(buf + pos);
+      int fd = parse_int(d->d_name);
+      if (fd >= 0 && fd != dfd) {
+        if (fd >= MAX_FD_SIZE) close(fd);
+        else ctx->allowed_fds[fd] = 1;
+      }
+      pos += d->d_reclen;
+    }
+  }
+
+  close(dfd);
+}
+
 static void rz_fork_pre(struct zygisk_context *ctx) {
   static bool zygote_mntent_pinned = false;
   static bool zygote_app_mntent_pinned = false;
@@ -1157,36 +1194,12 @@ static void rz_fork_pre(struct zygisk_context *ctx) {
   if (__builtin_expect(!zygote_app_mntent_pinned && FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE), 0)) {
     rz_pin_zygote_mntent_tls(&zygote_app_mntent_pinned);
   }
+  /* INFO: Snapshot allowed fds in zygote before fork() so the child does not
+              pay procfs/getdents64 faults in its own birth accounting. */
+  if (!FLAG_GET(ctx, SKIP_FD_SANITIZATION)) {
+    rz_snapshot_allowed_fds(ctx);
+  }
   ctx->pid = new_fork();
-  if (ctx->pid != 0 || FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
-
-  /* INFO: Record all open fds */
-  DIR *dir = opendir("/proc/self/fd");
-  if (!dir) {
-    PLOGE("Failed to open /proc/self/fd");
-
-    return;
-  }
-
-  struct dirent *entry;
-  while ((entry = readdir(dir))) {
-    int fd = parse_int(entry->d_name);
-    if (fd == -1) continue;
-
-    if (fd >= MAX_FD_SIZE) {
-      close(fd);
-
-      continue;
-    }
-
-    ctx->allowed_fds[fd] = 1;
-  }
-
-  /* INFO: The dirfd should not be allowed */
-  int dfd = dirfd(dir);
-  if (dfd >= 0 && dfd < MAX_FD_SIZE) ctx->allowed_fds[dfd] = 0;
-
-  closedir(dir);
 }
 
 static void mark_fds_allowed(struct zygisk_context *ctx, JNIEnv *env, jintArray fdsArray) {
@@ -1235,26 +1248,35 @@ static void rz_sanitize_fds(struct zygisk_context *ctx) {
 
   if (ctx->pid != 0) return;
 
-  /* INFO: Close all forbidden fds to prevent crashing */
-  DIR *dir = opendir("/proc/self/fd");
-  if (!dir) {
+  /* INFO: If no module executed and no fd was exempted in the child, ReZygisk
+              opened no persistent fd after fork (IPC ran pre-fork in zygote). */
+  if (ctx->exempted_fds_count == 0 && !ctx->ran_any_module) return;
+
+  /* INFO: Close all forbidden fds to prevent crashing (stack getdents64, no heap alloc). */
+  int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
     PLOGE("Failed to open /proc/self/fd");
 
     return;
   }
 
-  int dfd = dirfd(dir);
-  struct dirent *entry;
-  while ((entry = readdir(dir))) {
-    int fd = parse_int(entry->d_name);
-    if (fd < 0 || fd >= MAX_FD_SIZE || fd == dfd || ctx->allowed_fds[fd]) continue;
+  char buf[2048];
+  for (;;) {
+    long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
+    if (nread <= 0) break;
 
-    close(fd);
-
-    LOGW("Closed leaked fd: %d", fd);
+    for (long pos = 0; pos < nread;) {
+      struct rz_linux_dirent64 *d = (struct rz_linux_dirent64 *)(buf + pos);
+      int fd = parse_int(d->d_name);
+      if (fd >= 0 && fd < MAX_FD_SIZE && fd != dfd && !ctx->allowed_fds[fd]) {
+        close(fd);
+        LOGW("Closed leaked fd: %d", fd);
+      }
+      pos += d->d_reclen;
+    }
   }
 
-  closedir(dir);
+  close(dfd);
 }
 
 static void rz_fork_post(struct zygisk_context *ctx __attribute__((unused))) {
@@ -1345,6 +1367,7 @@ static void rz_run_modules_pre(struct zygisk_context *ctx) {
       continue;
     }
 
+    ctx->ran_any_module = true;
     rz_module_call_on_load(m, ctx->env);
 
     if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_pre_app_specialize(m, ctx->args.app);
@@ -1388,27 +1411,11 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
     LOGD("Modules unloaded: %zu/%zu", modules_unloaded, zygisk_module_length);
 }
 
-static void rz_app_specialize_pre(struct zygisk_context *ctx) {
-  FLAG_SET(ctx, APP_SPECIALIZE);
+static void rz_resolve_process_flags(struct zygisk_context *ctx) {
+  if (ctx->info_flags_resolved) return;
 
-  /* INFO: Isolated services have different UIDs than the main apps. Because
-              numerous root implementations base themselves in the UID of the
-              app, we need to ensure that the UID sent to ReZygiskd to search
-              is the app's and not the isolated service, or else it will be
-              able to bypass DenyList.
-
-           All apps, and isolated processes, of *third-party* applications will
-             have their app_data_dir set. The system applications might not have
-             one, however it is unlikely they will create an isolated process,
-             and even if so, it should not impact in detections, performance or
-             any area.
-  */
   uid_t uid = *ctx->args.app->uid;
   if (IS_ISOLATED_SERVICE(uid) && ctx->args.app->app_data_dir) {
-    /* INFO: If the app is an isolated service, we use the UID of the
-               app's process data directory, which is the UID of the
-               app itself, which root implementations actually use.
-    */
     const char *data_dir = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, NULL);
     if (!data_dir) {
       LOGE("Failed to get app data directory");
@@ -1432,6 +1439,16 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
   }
 
   ctx->info_flags = rezygiskd_get_process_flags(uid, ctx->process);
+  ctx->info_flags_resolved = true;
+}
+
+static void rz_app_specialize_pre(struct zygisk_context *ctx) {
+  FLAG_SET(ctx, APP_SPECIALIZE);
+
+  if (!ctx->info_flags_resolved) {
+    rz_resolve_process_flags(ctx);
+  }
+  if (!ctx->info_flags_resolved) return;
   bool kernel_mnt_takeover = (ctx->info_flags & PROCESS_KERNEL_MNT_GUARD_TAKEOVER) != 0;
   /* INFO: To ensure we are really using a clean mount namespace, we use
               the first process it as reference for clean mount namespace,
@@ -1550,8 +1567,15 @@ static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
   LOGV("pre forkAndSpecialize [%s]", ctx->process);
   FLAG_SET(ctx, APP_FORK_AND_SPECIALIZE);
 
+  /* INFO: Resolve process flags in zygote before fork() so the child avoids
+              blocking Unix socket IPC, context switches, and scheduling overhead. */
+  rz_resolve_process_flags(ctx);
+
   rz_fork_pre(ctx);
-  if (!is_zygote_child(ctx)) return;
+  if (!is_zygote_child(ctx)) {
+    (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->nice_name, ctx->process);
+    return;
+  }
 
   rz_app_specialize_pre(ctx);
   rz_sanitize_fds(ctx);
@@ -1585,9 +1609,8 @@ static void rz_cleanup(struct zygisk_context *ctx) {
   should_unmap_zygisk = true;
 
   /* INFO: Restore all ART pages that were stashed by ReZygisk before restoring the JNI hooks. */
-  sync_art_pages();
-
   if (jni_hook_list) {
+    sync_art_pages();
     size_t pagesize = (size_t)getpagesize();
 
     for (size_t i = 0; i < jni_hook_list_count; i++) {
