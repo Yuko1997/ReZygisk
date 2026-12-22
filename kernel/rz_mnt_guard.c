@@ -196,7 +196,7 @@ struct rz_umount_tw {
 static struct rz_guard_syms rz_syms;
 static struct rz_inline_hook rz_copy_mnt_hook = { .label = "copy_mnt_ns" };
 static struct rz_inline_hook rz_setuid_hook = {
-    .label = "security_task_fix_setuid",
+    .label = "cap_task_fix_setuid",
 };
 
 bool rz_mnt_guard_enabled = true;
@@ -281,6 +281,8 @@ static bool rz_profile_required;
 static bool rz_policy_synced;
 static bool rz_setuid_kprobe_active;
 static bool rz_setuid_inline_active;
+static const char *rz_setuid_hook_target = "none";
+static atomic64_t rz_setuid_calls = ATOMIC64_INIT(0);
 
 static DEFINE_PER_CPU(u64, rz_inflight_inc_pcpu);
 static DEFINE_PER_CPU(u64, rz_inflight_dec_pcpu);
@@ -335,34 +337,126 @@ static unsigned int rz_native_ns_failures_streak;
 static int rz_native_root_group_id;
 
 #define RZ_MAX_GAP_IDS 16
+#define RZ_MAX_GAP_NS 64
 
-struct rz_gap_ids_snap {
-    struct rcu_head rcu;
+struct rz_ns_gap_entry {
+    struct mnt_namespace *ns;
     unsigned int count;
     int ids[RZ_MAX_GAP_IDS];
 };
 
-static DEFINE_SPINLOCK(rz_gap_ids_lock);
-static struct rz_gap_ids_snap __rcu *rz_gap_ids_ptr;
+struct rz_gap_table_snap {
+    struct rcu_head rcu;
+    unsigned int count;
+    struct rz_ns_gap_entry entries[RZ_MAX_GAP_NS];
+};
 
-static void rz_record_gap_id(int gid) {
+static DEFINE_SPINLOCK(rz_gap_ids_lock);
+static struct rz_gap_table_snap __rcu *rz_gap_table_ptr;
+
+static bool rz_ns_has_group_id_locked(struct mnt_namespace *ns, int gid) {
+    struct mount *m;
+
+    list_for_each_entry(m, &ns->list, mnt_list) {
+        int m_gid = m->mnt_master ? m->mnt_master->mnt_group_id
+                                  : m->mnt_group_id;
+
+        if (m_gid == gid || m->mnt_group_id == gid) return true;
+    }
+    return false;
+}
+
+static void rz_record_gap_id(struct mnt_namespace *ns, int gid) {
     unsigned long flags;
-    struct rz_gap_ids_snap *old_snap, *new_snap;
+    struct rz_gap_table_snap *old_snap, *new_snap;
+    struct rz_ns_gap_entry *entry = NULL;
     unsigned int i, pos, count;
 
-    if (gid <= 1) return;
+    if (!ns || gid <= 1) return;
 
     spin_lock_irqsave(&rz_gap_ids_lock, flags);
-    old_snap = rcu_dereference_protected(rz_gap_ids_ptr,
+    old_snap = rcu_dereference_protected(rz_gap_table_ptr,
                                          lockdep_is_held(&rz_gap_ids_lock));
     count = old_snap ? old_snap->count : 0;
+
     for (i = 0; i < count; i++) {
-        if (old_snap->ids[i] == gid) {
-            spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
-            return;
+        if (old_snap->entries[i].ns == ns) {
+            unsigned int j;
+
+            for (j = 0; j < old_snap->entries[i].count; j++) {
+                if (old_snap->entries[i].ids[j] == gid) {
+                    spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+                    return;
+                }
+            }
+            if (old_snap->entries[i].count >= RZ_MAX_GAP_IDS) {
+                spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+                return;
+            }
+            break;
         }
     }
-    if (count >= RZ_MAX_GAP_IDS) {
+
+    new_snap = kzalloc(sizeof(*new_snap), GFP_ATOMIC);
+    if (!new_snap) {
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        return;
+    }
+    if (old_snap && count > 0) memcpy(new_snap->entries, old_snap->entries,
+                                      count * sizeof(new_snap->entries[0]));
+    new_snap->count = count;
+
+    if (i < count) {
+        entry = &new_snap->entries[i];
+    } else if (count < RZ_MAX_GAP_NS) {
+        entry = &new_snap->entries[count];
+        entry->ns = ns;
+        entry->count = 0;
+        new_snap->count = count + 1;
+    } else {
+        /* Evict oldest entry (slot 0) to bound table memory. */
+        memmove(&new_snap->entries[0], &new_snap->entries[1],
+                (RZ_MAX_GAP_NS - 1) * sizeof(new_snap->entries[0]));
+        entry = &new_snap->entries[RZ_MAX_GAP_NS - 1];
+        entry->ns = ns;
+        entry->count = 0;
+        new_snap->count = RZ_MAX_GAP_NS;
+    }
+
+    pos = entry->count;
+    while (pos > 0 && entry->ids[pos - 1] > gid) {
+        entry->ids[pos] = entry->ids[pos - 1];
+        pos--;
+    }
+    entry->ids[pos] = gid;
+    entry->count++;
+
+    rcu_assign_pointer(rz_gap_table_ptr, new_snap);
+    spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+
+    if (old_snap) kfree_rcu(old_snap, rcu);
+}
+
+static void rz_transfer_ns_gaps(struct mnt_namespace *old_ns,
+                                struct mnt_namespace *new_ns) {
+    unsigned long flags;
+    struct rz_gap_table_snap *old_snap, *new_snap;
+    unsigned int i, count;
+
+    if (!old_ns || !new_ns || old_ns == new_ns) return;
+
+    spin_lock_irqsave(&rz_gap_ids_lock, flags);
+    old_snap = rcu_dereference_protected(rz_gap_table_ptr,
+                                         lockdep_is_held(&rz_gap_ids_lock));
+    if (!old_snap || old_snap->count == 0) {
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        return;
+    }
+    count = old_snap->count;
+    for (i = 0; i < count; i++) {
+        if (old_snap->entries[i].ns == old_ns) break;
+    }
+    if (i >= count) {
         spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
         return;
     }
@@ -372,35 +466,92 @@ static void rz_record_gap_id(int gid) {
         spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
         return;
     }
-    if (old_snap && count > 0)
-        memcpy(new_snap->ids, old_snap->ids, count * sizeof(new_snap->ids[0]));
+    memcpy(new_snap->entries, old_snap->entries,
+           count * sizeof(new_snap->entries[0]));
+    new_snap->count = count;
+    new_snap->entries[i].ns = new_ns;
 
-    pos = count;
-    while (pos > 0 && new_snap->ids[pos - 1] > gid) {
-        new_snap->ids[pos] = new_snap->ids[pos - 1];
-        pos--;
-    }
-    new_snap->ids[pos] = gid;
-    new_snap->count = count + 1;
-
-    rcu_assign_pointer(rz_gap_ids_ptr, new_snap);
+    rcu_assign_pointer(rz_gap_table_ptr, new_snap);
     spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
 
-    if (old_snap) kfree_rcu(old_snap, rcu);
+    kfree_rcu(old_snap, rcu);
 }
 
-static unsigned int rz_snapshot_gap_ids(int *out, unsigned int max_out) {
-    const struct rz_gap_ids_snap *snap;
+static unsigned int rz_snapshot_gap_ids(struct mnt_namespace *ns, int *out,
+                                        unsigned int max_out) {
+    const struct rz_gap_table_snap *snap;
     unsigned int count = 0;
+    unsigned int i;
+    int nat_gid = READ_ONCE(rz_native_root_group_id);
+
+    if (!ns || max_out == 0) return 0;
 
     rcu_read_lock();
-    snap = rcu_dereference(rz_gap_ids_ptr);
+    snap = rcu_dereference(rz_gap_table_ptr);
     if (snap && snap->count > 0) {
-        count = min(snap->count, max_out);
-        memcpy(out, snap->ids, count * sizeof(out[0]));
+        for (i = 0; i < snap->count; i++) {
+            if (snap->entries[i].ns == ns) {
+                count = min(snap->entries[i].count, max_out);
+                if (count > 0)
+                    memcpy(out, snap->entries[i].ids, count * sizeof(out[0]));
+                break;
+            }
+        }
     }
     rcu_read_unlock();
+
+    if (nat_gid > 1 && ns != READ_ONCE(rz_native_mnt_ns)) {
+        bool exists = false;
+
+        for (i = 0; i < count; i++) {
+            if (out[i] == nat_gid) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && count < max_out) {
+            unsigned int pos = count;
+
+            while (pos > 0 && out[pos - 1] > nat_gid) {
+                out[pos] = out[pos - 1];
+                pos--;
+            }
+            out[pos] = nat_gid;
+            count++;
+        }
+    }
     return count;
+}
+
+static unsigned int rz_snapshot_gap_ids_summary(int *out, unsigned int max_out,
+                                                unsigned int *out_ns_count) {
+    const struct rz_gap_table_snap *snap;
+    unsigned int out_cnt = 0;
+    unsigned int ns_cnt = 0;
+    unsigned int i, j, k;
+
+    rcu_read_lock();
+    snap = rcu_dereference(rz_gap_table_ptr);
+    if (snap) {
+        ns_cnt = snap->count;
+        for (i = 0; i < snap->count; i++) {
+            for (j = 0; j < snap->entries[i].count; j++) {
+                int gid = snap->entries[i].ids[j];
+                bool seen = false;
+
+                for (k = 0; k < out_cnt; k++) {
+                    if (out[k] == gid) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen && out_cnt < max_out) out[out_cnt++] = gid;
+            }
+        }
+    }
+    rcu_read_unlock();
+    if (out_ns_count) *out_ns_count = ns_cnt;
+    return out_cnt;
 }
 
 static atomic64_t rz_native_ns_created = ATOMIC64_INIT(0);
@@ -1714,7 +1865,10 @@ static unsigned int rz_privatize_and_filter(struct mnt_namespace *ns,
                                             bool privatize,
                                             bool privatize_candidates,
                                             bool *root_shared,
-                                            bool *had_transient_skip) {
+                                            bool *had_transient_skip,
+                                            int *out_cacerts_gids,
+                                            unsigned int *out_cacerts_count,
+                                            unsigned int max_cacerts_gids) {
     struct mount *root = ns->root;
     struct mount *mnt;
     unsigned int written = 0;
@@ -1775,8 +1929,10 @@ static unsigned int rz_privatize_and_filter(struct mnt_namespace *ns,
                 if (had_transient_skip) *had_transient_skip = true;
                 continue;
             }
-            if (is_cacerts_tmpfs && saved_gid > 1)
-                rz_record_gap_id(saved_gid);
+            if (is_cacerts_tmpfs && saved_gid > 1 && out_cacerts_gids &&
+                out_cacerts_count && *out_cacerts_count < max_cacerts_gids) {
+                out_cacerts_gids[(*out_cacerts_count)++] = saved_gid;
+            }
         }
         candidates[written++] = mnt;
     }
@@ -1821,7 +1977,7 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
         atomic64_inc(&rz_guarded_namespaces);
         if (do_privatize)
             rz_privatize_and_filter(ns, NULL, 0, true, false,
-                                    &ignored_root_shared, NULL);
+                                    &ignored_root_shared, NULL, NULL, NULL, 0);
         *normalized = true;
         if (start_ns)
             rz_note_guard_ns((u32)div_u64(ktime_get_ns() - start_ns,
@@ -1861,7 +2017,8 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
                 atomic64_inc(&rz_skipped_no_candidates);
                 if (do_privatize)
                     rz_privatize_and_filter(ns, NULL, 0, true, false,
-                                            &ignored_root_shared, NULL);
+                                            &ignored_root_shared, NULL, NULL,
+                                            NULL, 0);
             }
             completed = true;
             break;
@@ -1869,11 +2026,13 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
 
         {
             bool transient_skip = false;
+            int cacerts_gids[RZ_MAX_GAP_IDS];
+            unsigned int cacerts_gid_cnt = 0;
 
-            count = rz_privatize_and_filter(ns, candidates, count,
-                                            do_privatize && pass == 0,
-                                            !do_privatize, &root_shared,
-                                            &transient_skip);
+            count = rz_privatize_and_filter(
+                ns, candidates, count, do_privatize && pass == 0, !do_privatize,
+                &root_shared, &transient_skip, cacerts_gids, &cacerts_gid_cnt,
+                ARRAY_SIZE(cacerts_gids));
             if (!count) {
                 if (!transient_skip) completed = true;
                 break;
@@ -1906,6 +2065,14 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
             atomic64_inc(&rz_unmount_passes);
 
             down_write(rz_syms.namespace_sem);
+            if (before_mounts > after_mounts && cacerts_gid_cnt > 0) {
+                unsigned int gi;
+
+                for (gi = 0; gi < cacerts_gid_cnt; gi++) {
+                    if (!rz_ns_has_group_id_locked(ns, cacerts_gids[gi]))
+                        rz_record_gap_id(ns, cacerts_gids[gi]);
+                }
+            }
             if (!truncated) {
                 if (!transient_skip) completed = true;
                 break;
@@ -2349,7 +2516,7 @@ static void rz_maybe_create_native_ns(struct mnt_namespace *src_ns,
 
     down_write(rz_syms.namespace_sem);
     rz_privatize_and_filter(clean_ns, NULL, 0, true, false,
-                            &ignored_root_shared, NULL);
+                            &ignored_root_shared, NULL, NULL, NULL, 0);
     top_root = rz_top_stacked_root(clean_ns->root);
     if (!top_root || !top_root->mnt.mnt_root) {
         up_write(rz_syms.namespace_sem);
@@ -2395,7 +2562,6 @@ static void rz_maybe_create_native_ns(struct mnt_namespace *src_ns,
         rz_call_change_mnt_propagation(top_root, MS_SHARED);
         write_sequnlock(rz_syms.mount_lock);
         WRITE_ONCE(rz_native_root_group_id, top_root->mnt_group_id);
-        rz_record_gap_id(top_root->mnt_group_id);
     }
 
     list_for_each_entry(mnt, &clean_ns->list, mnt_list) {
@@ -2665,6 +2831,7 @@ static void rz_unmount_current_ns(bool allow_unshare) {
          */
         if (!ret && did_remove && allow_unshare && rz_syms.ksys_unshare &&
             !in_atomic() && current->mm && thread_group_empty(current)) {
+            struct mnt_namespace *old_ns = ns;
             int err = rz_call_ksys_unshare(CLONE_NEWNS);
 
             nsp = current->nsproxy;
@@ -2673,9 +2840,11 @@ static void rz_unmount_current_ns(bool allow_unshare) {
                 (!rz_syms.init_nsproxy || ns != rz_syms.init_nsproxy->mnt_ns)) {
                 bool ignored_root_shared = false;
 
+                rz_transfer_ns_gaps(old_ns, ns);
                 down_write(rz_syms.namespace_sem);
                 rz_privatize_and_filter(ns, NULL, 0, true, false,
-                                        &ignored_root_shared, NULL);
+                                        &ignored_root_shared, NULL, NULL, NULL,
+                                        0);
                 up_write(rz_syms.namespace_sem);
                 atomic64_inc(&rz_setuid_unshared);
             }
@@ -2774,6 +2943,7 @@ static noinline int __nocfi rz_guard_setuid_lsm(struct cred *new,
     int ret;
 
     rz_inflight_inc();
+    atomic64_inc(&rz_setuid_calls);
     ret = rz_call_orig_setuid(new, old, flags);
     /*
      * Run synchronously before commit_creds() so old_cred still holds
@@ -2804,12 +2974,13 @@ static int rz_setuid_pre_handler(struct kprobe *p, struct pt_regs *regs) {
     int flags = (int)regs->regs[2];
 
     (void)p;
+    atomic64_inc(&rz_setuid_calls);
     rz_maybe_queue_setuid_tw(new_cred, old_cred, flags);
     return 0;
 }
 
 static struct kprobe rz_setuid_probe = {
-    .symbol_name = "security_task_fix_setuid",
+    .symbol_name = "cap_task_fix_setuid",
     .pre_handler = rz_setuid_pre_handler,
 };
 
@@ -2876,7 +3047,7 @@ static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
         return 1;
     }
 
-    gap_count = rz_snapshot_gap_ids(inst->gap_ids, RZ_MAX_GAP_IDS);
+    gap_count = rz_snapshot_gap_ids(target_ns, inst->gap_ids, RZ_MAX_GAP_IDS);
     if (gap_count == 0) {
         RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
         RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
@@ -3113,7 +3284,14 @@ static int rz_resolve_symbols(unsigned long *out_copy_mnt_ns,
         rz_profile_required = true;
         if (rz_syms.task_work_add && rz_syms.init_nsproxy) {
             rz_unmount_mode = RZ_UMOUNT_SETUID_TW;
-            *out_setuid_lsm = rz_resolve("security_task_fix_setuid");
+            *out_setuid_lsm = rz_resolve("cap_task_fix_setuid");
+            if (*out_setuid_lsm) {
+                rz_setuid_hook_target = "cap_task_fix_setuid";
+            } else {
+                *out_setuid_lsm = rz_resolve("security_task_fix_setuid");
+                if (*out_setuid_lsm)
+                    rz_setuid_hook_target = "security_task_fix_setuid";
+            }
         } else {
             rz_unmount_mode = RZ_UMOUNT_NONE;
         }
@@ -3172,6 +3350,8 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
                  rz_setuid_inline_active
                      ? rz_setuid_hook.patch_mode
                      : (rz_setuid_kprobe_active ? "kprobe" : "none"));
+    rz_sb_printf(sb, "setuid_hook_target=%s\n", rz_setuid_hook_target);
+    rz_sb_printf(sb, "setuid_calls=%llu\n", atomic64_read(&rz_setuid_calls));
     rz_sb_printf(sb, "require_private_root=%u\n",
                  READ_ONCE(rz_require_private_root) ? 1 : 0);
     rz_sb_printf(sb, "skip_system_daemons=%u\n",
@@ -3296,9 +3476,12 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
                  READ_ONCE(rz_native_root_group_id));
     {
         int snap[RZ_MAX_GAP_IDS];
-        unsigned int n = rz_snapshot_gap_ids(snap, RZ_MAX_GAP_IDS);
+        unsigned int ns_cnt = 0;
+        unsigned int n =
+            rz_snapshot_gap_ids_summary(snap, RZ_MAX_GAP_IDS, &ns_cnt);
         unsigned int gi;
 
+        rz_sb_printf(sb, "mountinfo_gap_ns=%u\n", ns_cnt);
         rz_sb_printf(sb, "mountinfo_gap_ids=");
         for (gi = 0; gi < n; gi++)
             rz_sb_printf(sb, "%s%d", gi ? "," : "", snap[gi]);
@@ -3406,11 +3589,15 @@ int rz_mnt_guard_init(void) {
     }
 
     if (rz_unmount_mode == RZ_UMOUNT_SETUID_TW) {
+        if (setuid_addr) {
+            rz_setuid_hook.label = rz_setuid_hook_target;
+            rz_setuid_probe.symbol_name = rz_setuid_hook_target;
+        }
         if (setuid_addr &&
             rz_install_inline_hook(&rz_setuid_hook, setuid_addr,
                                    rz_guard_setuid_lsm) == 0) {
             rz_setuid_inline_active = true;
-        } else if (register_kprobe(&rz_setuid_probe) == 0) {
+        } else if (setuid_addr && register_kprobe(&rz_setuid_probe) == 0) {
             rz_setuid_kprobe_active = true;
         } else {
             rz_pr_warn("rezygisk_mnt_guard: setuid hook unavailable; falling back to userspace\n");
@@ -3537,15 +3724,15 @@ void rz_mnt_guard_exit(void) {
         rz_pending_work_initialized = false;
     }
     if (!inflight_left) {
-        struct rz_gap_ids_snap *old_gap;
+        struct rz_gap_table_snap *old_gap;
         unsigned long flags;
 
         rz_flush_pending_ns();
         rz_uid_clear_exempt();
         spin_lock_irqsave(&rz_gap_ids_lock, flags);
-        old_gap = rcu_dereference_protected(rz_gap_ids_ptr,
+        old_gap = rcu_dereference_protected(rz_gap_table_ptr,
                                             lockdep_is_held(&rz_gap_ids_lock));
-        rcu_assign_pointer(rz_gap_ids_ptr, NULL);
+        rcu_assign_pointer(rz_gap_table_ptr, NULL);
         spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
         if (old_gap) kfree_rcu(old_gap, rcu);
         mutex_lock(&rz_native_ns_lock);
