@@ -164,6 +164,7 @@ struct rezygisk_module {
 
   bool unload;
   bool is_lsposed;
+  bool server_only;
 };
 
 /*

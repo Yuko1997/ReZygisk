@@ -1288,6 +1288,43 @@ static void rz_fork_post(struct zygisk_context *ctx __attribute__((unused))) {
   g_ctx = NULL;
 }
 
+static bool rz_module_is_server_only(const char *lib_path) {
+  const char *z = strstr(lib_path, "/zygisk/");
+  if (!z) return false;
+
+  size_t prefix_len = (size_t)(z - lib_path);
+  char pkg_dir[PATH_MAX];
+  if (prefix_len + sizeof("/packages") > sizeof(pkg_dir)) return false;
+
+  memcpy(pkg_dir, lib_path, prefix_len);
+  memcpy(pkg_dir + prefix_len, "/packages", sizeof("/packages"));
+
+  int dfd = open(pkg_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) return false;
+
+  bool has_android = false;
+  bool has_other = false;
+  char buf[1024];
+  for (;;) {
+    long nread = syscall(SYS_getdents64, dfd, buf, sizeof(buf));
+    if (nread <= 0) break;
+
+    for (long pos = 0; pos < nread;) {
+      struct rz_linux_dirent64 *d = (struct rz_linux_dirent64 *)(buf + pos);
+      const char *name = d->d_name;
+      if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
+        if (strcmp(name, "android") == 0) has_android = true;
+        else has_other = true;
+      }
+      pos += d->d_reclen;
+    }
+    if (has_other) break;
+  }
+
+  close(dfd);
+  return has_android && !has_other;
+}
+
 static bool load_modules_only(void) {
   struct zygisk_modules ms;
   if (!rezygiskd_read_modules(&ms)) {
@@ -1354,6 +1391,9 @@ static bool load_modules_only(void) {
 
     zygisk_modules[zygisk_module_length].unload = false;
     zygisk_modules[zygisk_module_length].is_lsposed = (strstr(lib_path, "/zygisk_lsposed/") != NULL);
+    zygisk_modules[zygisk_module_length].server_only = rz_module_is_server_only(lib_path);
+    if (zygisk_modules[zygisk_module_length].server_only)
+      LOGD("Module [%s] marked server_only (packages/android)", lib_path);
     zygisk_module_length++;
   }
 
@@ -1364,9 +1404,10 @@ static bool load_modules_only(void) {
 
 static void rz_run_modules_pre(struct zygisk_context *ctx) {
   bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
+  bool is_app = FLAG_GET(ctx, APP_SPECIALIZE);
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
-    if (skip_lsposed && m->is_lsposed) {
+    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only)) {
       m->unload = true;
       continue;
     }
@@ -1374,7 +1415,7 @@ static void rz_run_modules_pre(struct zygisk_context *ctx) {
     ctx->ran_any_module = true;
     rz_module_call_on_load(m, ctx->env);
 
-    if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_pre_app_specialize(m, ctx->args.app);
+    if (is_app) rz_module_call_pre_app_specialize(m, ctx->args.app);
     else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_pre_server_specialize(m, ctx->args.server);
   }
 }
@@ -1382,16 +1423,17 @@ static void rz_run_modules_pre(struct zygisk_context *ctx) {
 static void rz_run_modules_post(struct zygisk_context *ctx) {
   FLAG_SET(ctx, POST_SPECIALIZE);
   bool skip_lsposed = (ctx->info_flags & PROCESS_SKIP_LSPOSED) != 0;
+  bool is_app = FLAG_GET(ctx, APP_SPECIALIZE);
 
   size_t modules_unloaded = 0;
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
-    if (skip_lsposed && m->is_lsposed) {
+    if ((skip_lsposed && m->is_lsposed) || (is_app && m->server_only)) {
       if (csoloader_unload(&m->lib)) modules_unloaded++;
       continue;
     }
 
-    if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_post_app_specialize(m, ctx->args.app);
+    if (is_app) rz_module_call_post_app_specialize(m, ctx->args.app);
     else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_post_server_specialize(m, ctx->args.server);
 
     if (!m->unload) {
@@ -1556,11 +1598,32 @@ static void rz_nativeForkSystemServer_pre(struct zygisk_context *ctx) {
   rz_sanitize_fds(ctx);
 }
 
+static void rz_unload_server_only_in_zygote(void) {
+  size_t write_idx = 0;
+  size_t unloaded = 0;
+  for (size_t i = 0; i < zygisk_module_length; i++) {
+    if (zygisk_modules[i].server_only) {
+      if (csoloader_unload(&zygisk_modules[i].lib)) unloaded++;
+      continue;
+    }
+    if (write_idx != i) {
+      zygisk_modules[write_idx] = zygisk_modules[i];
+      zygisk_modules[write_idx].api.impl = ENCODE_ID((void *)write_idx);
+    }
+    write_idx++;
+  }
+  zygisk_module_length = write_idx;
+  if (unloaded > 0)
+    LOGD("Unloaded %zu server_only module(s) from zygote after system_server fork", unloaded);
+}
+
 static void rz_nativeForkSystemServer_post(struct zygisk_context *ctx) {
   if (ctx->pid == 0) {
     LOGV("post forkSystemServer");
 
     rz_run_modules_post(ctx);
+  } else if (ctx->pid > 0) {
+    rz_unload_server_only_in_zygote();
   }
 
   rz_fork_post(ctx);
