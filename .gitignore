@@ -5,6 +5,7 @@
 build
 AGENTS.md
 *.ko
+kernel/prebuilt/**/build-manifest.json
 docs
 work
 tools
