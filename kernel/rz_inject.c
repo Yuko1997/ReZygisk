@@ -42,8 +42,10 @@
 #define RZ_ARM64_BTI_C 0xd503245fu
 #define RZ_ARM64_SVC_0 0xd4000001u
 #define RZ_PR_SET_VMA  0x53564d41ULL
-#define RZ_TRAMP_PAGES 2u
-#define RZ_SIGFRAME_OFF 0x0b00u
+#define RZ_TRAMP_PAGES    2u
+#define RZ_TRAMP_CODE_MAX 0x300u
+#define RZ_SIGFRAME_OFF   0x0b00u
+#define RZ_INJECT_MAX_MAP_SIZE (256ULL * 1024ULL * 1024ULL)
 
 enum rz_inject_ctx_state {
     RZ_CTX_PENDING   = 0,
@@ -168,6 +170,8 @@ static int rz_inject_validate_layout(const struct rz_inject_ctx *ctx) {
         return -EINVAL;
     if ((ctx->min_vaddr & ~PAGE_MASK) || (ctx->map_size & ~PAGE_MASK))
         return -EINVAL;
+    if (ctx->map_size > RZ_INJECT_MAX_MAP_SIZE)
+        return -EINVAL;
     if (check_add_overflow(ctx->min_vaddr, ctx->map_size, &vaddr_end))
         return -EOVERFLOW;
     if (ctx->entry_offset < ctx->min_vaddr || ctx->entry_offset >= vaddr_end)
@@ -179,6 +183,9 @@ static int rz_inject_validate_layout(const struct rz_inject_ctx *ctx) {
         u64 file_end_off;
 
         if (seg->filesz > seg->memsz) return -EINVAL;
+        if (seg->filesz > 0 &&
+            (seg->vaddr & ~PAGE_MASK) != (seg->offset & ~PAGE_MASK))
+            return -EINVAL;
         if (seg->vaddr < ctx->min_vaddr) return -EINVAL;
         if (check_add_overflow(seg->vaddr, seg->memsz, &seg_end))
             return -EOVERFLOW;
@@ -434,6 +441,7 @@ static void rz_inj_tw_cb(struct callback_head *head) {
     struct rz_rt_sigframe *sf;
     u32 *insns;
     size_t idx = 0;
+    size_t code_bytes;
     size_t fpsimd_off;
     size_t k;
     int err;
@@ -455,12 +463,16 @@ static void rz_inj_tw_cb(struct callback_head *head) {
     if (in_syscall(regs)) {
         long retval = (long)regs->regs[0];
 
+        if (retval == -ERESTART_RESTARTBLOCK) {
+            /* Do not hijack restart_block syscalls: running EL0 code could
+               overwrite current->restart_block before rt_sigreturn restarts. */
+            ctx->err = -EAGAIN;
+            complete(&ctx->done);
+            goto out_drop;
+        }
         if (retval == -ERESTARTNOHAND || retval == -ERESTARTSYS ||
             retval == -ERESTARTNOINTR) {
             regs->regs[0] = regs->orig_x0;
-            regs->pc -= 4;
-        } else if (retval == -ERESTART_RESTARTBLOCK) {
-            regs->regs[8] = __NR_restart_syscall;
             regs->pc -= 4;
         }
         regs->syscallno = -1;
@@ -637,6 +649,16 @@ static void rz_inj_tw_cb(struct callback_head *head) {
     insns[idx++] = 0xd2801168; /* mov x8, #139 (__NR_rt_sigreturn) */
     insns[idx++] = RZ_ARM64_SVC_0;
 
+    code_bytes = idx * sizeof(u32);
+    if (WARN_ON_ONCE(code_bytes > RZ_TRAMP_CODE_MAX)) {
+        kfree(page_buf);
+        if (remote_base) rz_inj_call_vm_munmap(remote_base, ctx->map_size);
+        rz_inj_call_vm_munmap(map_addr, RZ_TRAMP_PAGES * PAGE_SIZE);
+        ctx->err = -ENOSPC;
+        complete(&ctx->done);
+        goto out_drop;
+    }
+
     /* Literal pool at 0x300 */
     *(u64 *)(page_buf + 0x300) = RZ_PR_SET_VMA;
     *(u64 *)(page_buf + 0x308) = (u64)map_addr;
@@ -700,7 +722,7 @@ static void rz_inj_tw_cb(struct callback_head *head) {
             unsigned long kaddr = (unsigned long)kmap_local_page(tramp_page);
             unsigned long line = rz_dcache_line_size();
             unsigned long start = round_down(kaddr, line);
-            unsigned long end = round_up(kaddr + 0x300, line);
+            unsigned long end = round_up(kaddr + code_bytes, line);
             unsigned long addr;
 
             for (addr = start; addr < end; addr += line)

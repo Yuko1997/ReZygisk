@@ -7,6 +7,7 @@
 #define RZ_ARM64_PATCH_B4      1
 #define RZ_ARM64_PATCH_LDR16   4
 #define RZ_ARM64_BTI_C         0xd503245fu
+#define RZ_ARM64_BTI_JC        0xd50324dfu
 #define RZ_ARM64_NOP           0xd503201fu
 
 struct rz_arm64_hook_ops {

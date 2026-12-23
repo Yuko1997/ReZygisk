@@ -232,6 +232,22 @@ static int rz_unshare_mnt_ns(bool allow_cred_override) {
     return err;
 }
 
+static void rz_maybe_reset_ioac(void) {
+#ifdef CONFIG_TASK_XACCT
+    if (READ_ONCE(rz_mg_ioac_reset) && current->sighand && current->signal) {
+        unsigned long flags;
+        struct task_struct *t;
+
+        spin_lock_irqsave(&current->sighand->siglock, flags);
+        memset(&current->signal->ioac, 0, sizeof(current->signal->ioac));
+        for_each_thread(current, t)
+            memset(&t->ioac, 0, sizeof(t->ioac));
+        spin_unlock_irqrestore(&current->sighand->siglock, flags);
+        atomic64_inc(&rz_ioac_resets);
+    }
+#endif
+}
+
 static void rz_unmount_current_ns(bool allow_unshare,
                                   bool allow_cred_override) {
     struct nsproxy *nsp;
@@ -251,7 +267,10 @@ static void rz_unmount_current_ns(bool allow_unshare,
     if (rz_mg_syms.init_nsproxy && ns == rz_mg_syms.init_nsproxy->mnt_ns) {
         int err;
 
-        if (rz_mg_try_switch_native_ns()) return;
+        if (rz_mg_try_switch_native_ns()) {
+            rz_maybe_reset_ioac();
+            return;
+        }
 
         if (!allow_unshare ||
             (!rz_mg_syms.ksys_unshare && !rz_mg_syms.switch_task_namespaces) ||
@@ -347,19 +366,7 @@ static void rz_unmount_current_ns(bool allow_unshare,
         }
     }
 
-#ifdef CONFIG_TASK_XACCT
-    if (READ_ONCE(rz_mg_ioac_reset) && current->sighand && current->signal) {
-        unsigned long flags;
-        struct task_struct *t;
-
-        spin_lock_irqsave(&current->sighand->siglock, flags);
-        memset(&current->signal->ioac, 0, sizeof(current->signal->ioac));
-        for_each_thread(current, t)
-            memset(&t->ioac, 0, sizeof(t->ioac));
-        spin_unlock_irqrestore(&current->sighand->siglock, flags);
-        atomic64_inc(&rz_ioac_resets);
-    }
-#endif
+    rz_maybe_reset_ioac();
 }
 
 static void rz_umount_task_work(struct callback_head *work) {

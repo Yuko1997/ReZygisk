@@ -30,8 +30,25 @@ struct rz_pending_ns {
 static LIST_HEAD(rz_pending_list);
 static DEFINE_SPINLOCK(rz_pending_lock);
 static struct delayed_work rz_pending_work;
+static unsigned long rz_pending_next_jiffies;
+static bool rz_pending_timer_armed;
 static bool rz_pending_work_ready;
 static bool rz_pending_work_initialized;
+
+static void rz_pending_arm_locked(unsigned long target_jiffies) {
+    unsigned long now = jiffies;
+    unsigned long delay;
+
+    if (!READ_ONCE(rz_pending_work_ready)) return;
+    if (rz_pending_timer_armed &&
+        !time_before(target_jiffies, rz_pending_next_jiffies))
+        return;
+
+    delay = time_after(target_jiffies, now) ? (target_jiffies - now) : 0;
+    rz_pending_next_jiffies = target_jiffies;
+    rz_pending_timer_armed = true;
+    mod_delayed_work(system_wq, &rz_pending_work, delay);
+}
 
 static atomic64_t rz_pending_namespaces = ATOMIC64_INIT(0);
 static atomic64_t rz_pending_overflow = ATOMIC64_INIT(0);
@@ -70,6 +87,7 @@ static void rz_pending_work_fn(struct work_struct *work) {
 
     spin_lock_irqsave(&rz_pending_lock, flags);
     list_splice_init(&rz_pending_list, &local);
+    rz_pending_timer_armed = false;
     spin_unlock_irqrestore(&rz_pending_lock, flags);
 
     if (list_empty(&local)) return;
@@ -129,12 +147,6 @@ static void rz_pending_work_fn(struct work_struct *work) {
             atomic64_dec(&rz_pending_namespaces);
             rz_mg_call_put_mnt_ns(pending->ns);
             kfree(pending);
-        } else {
-            unsigned long rem = time_after(pending->next_jiffies, now)
-                                    ? (pending->next_jiffies - now)
-                                    : HZ;
-            if (!has_remaining || rem < next_delay) next_delay = rem;
-            has_remaining = true;
         }
     }
 
@@ -142,15 +154,22 @@ static void rz_pending_work_fn(struct work_struct *work) {
 
     spin_lock_irqsave(&rz_pending_lock, flags);
     if (!list_empty(&local)) list_splice_tail(&local, &rz_pending_list);
-    has_remaining = !list_empty(&rz_pending_list);
-    spin_unlock_irqrestore(&rz_pending_lock, flags);
-
+    has_remaining = false;
+    next_delay = 0;
+    list_for_each_entry(pending, &rz_pending_list, node) {
+        if (!has_remaining || time_before(pending->next_jiffies, next_delay)) {
+            next_delay = pending->next_jiffies;
+            has_remaining = true;
+        }
+    }
     if (has_remaining && READ_ONCE(rz_pending_work_ready))
-        schedule_delayed_work(&rz_pending_work, next_delay ? next_delay : HZ);
+        rz_pending_arm_locked(next_delay);
+    spin_unlock_irqrestore(&rz_pending_lock, flags);
 }
 
 void rz_mg_pending_init(void) {
     INIT_DELAYED_WORK(&rz_pending_work, rz_pending_work_fn);
+    rz_pending_timer_armed = false;
     rz_pending_work_initialized = true;
     WRITE_ONCE(rz_pending_work_ready, true);
 }
@@ -163,6 +182,7 @@ void rz_mg_pending_stop(void) {
 void rz_mg_pending_cancel_sync(void) {
     if (rz_pending_work_initialized) {
         cancel_delayed_work_sync(&rz_pending_work);
+        rz_pending_timer_armed = false;
         rz_pending_work_initialized = false;
     }
 }
@@ -174,6 +194,7 @@ void rz_mg_pending_flush(void) {
 
     spin_lock_irqsave(&rz_pending_lock, flags);
     list_splice_init(&rz_pending_list, &local);
+    rz_pending_timer_armed = false;
     spin_unlock_irqrestore(&rz_pending_lock, flags);
 
     list_for_each_entry_safe(pending, tmp, &local, node) {
@@ -216,9 +237,8 @@ void rz_mg_queue_pending_ns(struct mnt_namespace *ns) {
     }
     list_add_tail(&pending->node, &rz_pending_list);
     atomic64_inc(&rz_pending_namespaces);
+    rz_pending_arm_locked(pending->next_jiffies);
     spin_unlock_irqrestore(&rz_pending_lock, flags);
-
-    schedule_delayed_work(&rz_pending_work, HZ);
 }
 
 void rz_mg_normalize_mnt_ns(struct mnt_namespace *ns) {

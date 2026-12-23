@@ -239,7 +239,9 @@ bool rz_mg_maybe_create_native_ns(struct mnt_namespace *src_ns,
 
     WRITE_ONCE(rz_native_root_mnt, top_root);
     WRITE_ONCE(rz_native_mnt_ns, clean_ns);
-    WRITE_ONCE(rz_native_nsproxy, tpl_nsp);
+    /* Publish tpl_nsp last with release semantics so lock-free readers that
+       observe it via smp_load_acquire() also see root_mnt and clean_ns. */
+    smp_store_release(&rz_native_nsproxy, tpl_nsp);
     rz_mg_mountinfo_set_native_target(clean_ns,
                                       READ_ONCE(rz_native_root_group_id));
     if (min_id <= max_id) {
@@ -271,6 +273,12 @@ fail:
     return false;
 }
 
+/*
+ * Lifetime contract: lock-free reads of rz_native_nsproxy / rz_native_mnt_ns /
+ * rz_native_root_mnt are safe only because callers run under rz_mg_inflight
+ * (or rz_mg_tw_inflight), and rz_mnt_guard_exit() waits for both counters to
+ * reach zero after hook restoration before invoking rz_mg_native_ns_cleanup().
+ */
 bool rz_mg_try_switch_native_ns(void) {
     struct nsproxy *tpl;
     struct mnt_namespace *clean_ns;
@@ -279,10 +287,11 @@ bool rz_mg_try_switch_native_ns(void) {
     struct fs_struct *fs;
     struct path root;
 
-    tpl = READ_ONCE(rz_native_nsproxy);
+    tpl = smp_load_acquire(&rz_native_nsproxy);
+    if (!tpl) return false;
     clean_ns = READ_ONCE(rz_native_mnt_ns);
     eff_root = READ_ONCE(rz_native_root_mnt);
-    if (!tpl || !clean_ns || !eff_root || !rz_mg_native_ns_supported())
+    if (!clean_ns || !eff_root || !rz_mg_native_ns_supported())
         return false;
     if (in_atomic() || !current->mm || !thread_group_empty(current))
         return false;

@@ -65,6 +65,7 @@ static int rz_mi_native_root_group_id;
 
 static atomic64_t rz_mountinfo_remap_calls = ATOMIC64_INIT(0);
 static atomic64_t rz_mountinfo_remap_rewrites = ATOMIC64_INIT(0);
+static atomic64_t rz_mountinfo_gap_collisions = ATOMIC64_INIT(0);
 static DEFINE_MUTEX(rz_mountinfo_probe_lock);
 static DEFINE_PER_CPU(u64, rz_mi_inflight_inc_pcpu);
 static DEFINE_PER_CPU(u64, rz_mi_inflight_dec_pcpu);
@@ -613,10 +614,16 @@ static noinline void rz_show_mountinfo_rewrite(struct seq_file *m,
             int shift = 0;
 
             for (g = 0; g < gap_count; g++) {
-                if (orig_id > gap_ids[g])
+                if (orig_id > gap_ids[g]) {
                     shift++;
-                else
+                } else if (orig_id == gap_ids[g]) {
+                    /* Unexpected live reference to a recorded gap ID; abort
+                       remapping this line so shifted IDs cannot collide. */
+                    atomic64_inc(&rz_mountinfo_gap_collisions);
+                    return;
+                } else {
                     break;
+                }
             }
             if (shift > 0) {
                 int virt_id = orig_id - shift;
@@ -958,6 +965,8 @@ void rz_mg_mountinfo_format_status(struct rz_strbuf *sb) {
                  atomic64_read(&rz_mountinfo_remap_calls));
     rz_sb_printf(sb, "mountinfo_remap_rewrites=%llu\n",
                  atomic64_read(&rz_mountinfo_remap_rewrites));
+    rz_sb_printf(sb, "mountinfo_gap_collisions=%llu\n",
+                 atomic64_read(&rz_mountinfo_gap_collisions));
     rz_sb_printf(sb, "mountinfo_gap_id=%d\n",
                  READ_ONCE(rz_mi_native_root_group_id));
 

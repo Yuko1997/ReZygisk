@@ -44,7 +44,9 @@
 #define RZ_UID_HIDE_ABI         1u
 #define RZ_UID_HIDE_MAX_RULES   4096u
 #define RZ_UID_HASH_BUCKETS     128u
-#define RZ_FAKE_UID_BASE        20001u
+/* Place fake UIDs outside app (10000..19999), SDK sandbox (20000..29999),
+   and isolated (90000..99999) ranges. */
+#define RZ_FAKE_UID_BASE        70001u
 #define RZ_USER_UID_STRIDE      100000u
 
 #define RZ_USE_KCFI (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
@@ -1038,6 +1040,7 @@ int rz_uid_hide_format_status(struct rz_strbuf *sb) {
     rz_sb_printf(sb, "compat_hooks=%u\n", n32);
     rz_sb_printf(sb, "policy_synced=%u\n", READ_ONCE(rz_uid_policy_synced) ? 1 : 0);
     rz_sb_printf(sb, "rules=%u\n", rcount);
+    rz_sb_printf(sb, "fake_uid_base=%u\n", RZ_FAKE_UID_BASE);
     rz_sb_printf(sb, "queries=%llu\n", (unsigned long long)queries);
     rz_sb_printf(sb, "hits=%llu\n", (unsigned long long)hits);
     rz_sb_printf(sb, "last_error=%d\n", atomic_read(&rz_uid_last_err));
@@ -1050,11 +1053,15 @@ int rz_uid_hide_handle_cmd(char *cmd) {
     if (!rz_rules) return -ENODEV;
 
     if (!strcmp(cmd, "enable=1") || !strcmp(cmd, "enable on")) {
+        bool prev;
         int err;
 
         mutex_lock(&rz_uid_hide_lock);
+        prev = READ_ONCE(rz_uid_hide_enabled);
         WRITE_ONCE(rz_uid_hide_enabled, true);
         err = rz_uid_install_hooks_locked();
+        if (err && !READ_ONCE(rz_uid_hooks_active))
+            WRITE_ONCE(rz_uid_hide_enabled, prev);
         mutex_unlock(&rz_uid_hide_lock);
         return err;
     } else if (!strcmp(cmd, "enable=0") || !strcmp(cmd, "enable off")) {

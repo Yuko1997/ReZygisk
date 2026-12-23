@@ -191,6 +191,10 @@ static bool rz_is_relocatable_insn(u32 insn) {
 }
 
 static bool rz_insn_may_write_reg(u32 insn, unsigned int reg) {
+    /* MRS Xt, <sysreg> (0xd53xxxxx) writes general-purpose register Rt. */
+    if ((insn & 0xfff00000u) == 0xd5300000u)
+        return (insn & 0x1fu) == reg;
+    /* Other 0xd5xxxxxx system/hint/barrier/MSR instructions do not write GPRs. */
     if ((insn & 0xff000000u) == 0xd5000000u) return false;
     if ((insn & 0x1fu) == reg) return true;
     if (((insn >> 10) & 0x1fu) == reg) return true;
@@ -548,8 +552,10 @@ int rz_arm64_hook_install(struct rz_inline_hook *h,
         return -EFAULT;
     }
 
-    /* Preserve initial BTI C at +0 and patch at +4 to keep indirect calls valid. */
-    h->entry_offset = (first_word == RZ_ARM64_BTI_C) ? 4 : 0;
+    /* Preserve initial BTI C/JC at +0 and patch at +4 to keep indirect calls valid.
+       Do NOT skip PACIASP/PACIBSP here because they sign LR (x30) in place. */
+    h->entry_offset =
+        (first_word == RZ_ARM64_BTI_C || first_word == RZ_ARM64_BTI_JC) ? 4 : 0;
     h->patch_addr = func_addr + h->entry_offset;
 
     if (rz_compat_copy_from_kernel_nofault(h->orig_insns, (void *)h->patch_addr,
