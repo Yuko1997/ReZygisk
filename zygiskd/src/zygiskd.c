@@ -700,11 +700,28 @@ struct work_item {
   uint64_t accept_ns;
 };
 
+enum first_process_state {
+  FIRST_PROC_AVAILABLE = 0,
+  FIRST_PROC_CLAIMED = 1,
+  FIRST_PROC_DONE = 2
+};
+
+#define FIRST_PROC_LEASE_TIMEOUT_NS (5000ULL * 1000000ULL)
+
+static uint64_t monotonic_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 struct server_state {
   struct Context context;
   struct root_impl impl;
   char *restrict *argv;
-  bool first_process;
+  int first_process_state;
+  pthread_mutex_t first_process_lock;
+  uint32_t first_process_claim_gen;
+  uint64_t first_process_claim_ns;
 
   pthread_mutex_t queue_lock;
   pthread_cond_t queue_not_empty;
@@ -715,6 +732,81 @@ struct server_state {
   size_t q_count;
   bool stopping;
 };
+
+static uint32_t next_first_process_gen_locked(struct server_state *state) {
+  state->first_process_claim_gen++;
+  if (state->first_process_claim_gen == 0) state->first_process_claim_gen = 1;
+  return state->first_process_claim_gen;
+}
+
+static uint32_t claim_first_process(struct server_state *state) {
+  if (__atomic_load_n(&state->first_process_state, __ATOMIC_ACQUIRE) == FIRST_PROC_DONE) {
+    return 0;
+  }
+
+  pthread_mutex_lock(&state->first_process_lock);
+  if (state->first_process_state == FIRST_PROC_DONE) {
+    pthread_mutex_unlock(&state->first_process_lock);
+    return 0;
+  }
+
+  uint64_t now = monotonic_ns();
+  if (state->first_process_state == FIRST_PROC_CLAIMED &&
+      (now == 0 || state->first_process_claim_ns == 0 ||
+       now < state->first_process_claim_ns ||
+       now - state->first_process_claim_ns < FIRST_PROC_LEASE_TIMEOUT_NS)) {
+    pthread_mutex_unlock(&state->first_process_lock);
+    return 0;
+  }
+
+  uint32_t gen = next_first_process_gen_locked(state);
+  state->first_process_claim_ns = now;
+  __atomic_store_n(&state->first_process_state, FIRST_PROC_CLAIMED, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&state->first_process_lock);
+  return gen;
+}
+
+static uint32_t prepare_first_process_confirm(struct server_state *state) {
+  if (__atomic_load_n(&state->first_process_state, __ATOMIC_ACQUIRE) == FIRST_PROC_DONE) {
+    return 0;
+  }
+
+  pthread_mutex_lock(&state->first_process_lock);
+  if (state->first_process_state == FIRST_PROC_DONE) {
+    pthread_mutex_unlock(&state->first_process_lock);
+    return 0;
+  }
+
+  uint32_t gen = next_first_process_gen_locked(state);
+  state->first_process_claim_ns = monotonic_ns();
+  __atomic_store_n(&state->first_process_state, FIRST_PROC_CLAIMED, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&state->first_process_lock);
+  return gen;
+}
+
+static void release_first_process(struct server_state *state, uint32_t gen) {
+  if (gen == 0) return;
+
+  pthread_mutex_lock(&state->first_process_lock);
+  if (state->first_process_state == FIRST_PROC_CLAIMED &&
+      state->first_process_claim_gen == gen) {
+    state->first_process_claim_ns = 0;
+    __atomic_store_n(&state->first_process_state, FIRST_PROC_AVAILABLE, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&state->first_process_lock);
+}
+
+static void finish_first_process(struct server_state *state, uint32_t gen) {
+  pthread_mutex_lock(&state->first_process_lock);
+  if (state->first_process_state != FIRST_PROC_DONE &&
+      (gen == 0 ||
+       (state->first_process_state == FIRST_PROC_CLAIMED &&
+        state->first_process_claim_gen == gen))) {
+    state->first_process_claim_ns = 0;
+    __atomic_store_n(&state->first_process_state, FIRST_PROC_DONE, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&state->first_process_lock);
+}
 
 static void set_client_timeouts(int client_fd) {
   struct timeval tv = {
@@ -782,10 +874,6 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 
       uint32_t flags = 0;
-      if (!g_kernel_mnt_takeover &&
-          __atomic_load_n(&state->first_process, __ATOMIC_ACQUIRE)) {
-        flags |= PROCESS_IS_FIRST_STARTED;
-      }
 
 #ifdef DEBUG
       uint64_t t0 = now_monotonic_ns();
@@ -798,6 +886,13 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
         }
         if (uid_should_umount(uid, (const char *const)process)) {
           flags |= PROCESS_ON_DENYLIST;
+        }
+      }
+      uint32_t first_claim_gen = 0;
+      if (!g_kernel_mnt_takeover && (flags & PROCESS_IS_MANAGER) == 0) {
+        first_claim_gen = claim_first_process(state);
+        if (first_claim_gen != 0) {
+          flags |= PROCESS_IS_FIRST_STARTED;
         }
       }
 #ifdef DEBUG
@@ -846,6 +941,9 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 
       ret = write_uint32_t(client_fd, flags);
+      if (first_claim_gen != 0 && ret != (ssize_t)sizeof(flags)) {
+        release_first_process(state, first_claim_gen);
+      }
       ASSURE_SIZE_WRITE("GetProcessFlags", "flags", ret, sizeof(flags), break);
       break;
     }
@@ -1085,6 +1183,10 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       ret = read_uint8_t(client_fd, &mns_state);
       ASSURE_SIZE_READ("UpdateMountNamespace", "mns_state", ret, sizeof(mns_state), break);
 
+      uint8_t dry_run = 0;
+      ret = read_uint8_t(client_fd, &dry_run);
+      ASSURE_SIZE_READ("UpdateMountNamespace", "dry_run", ret, sizeof(dry_run), break);
+
       uint32_t our_pid = (uint32_t)getpid();
       ret = write_uint32_t(client_fd, our_pid);
       ASSURE_SIZE_WRITE("UpdateMountNamespace", "our_pid", ret, sizeof(our_pid), break);
@@ -1101,12 +1203,44 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
         break;
       }
 
+      uint32_t confirm_gen = 0;
       if ((enum MountNamespaceState)mns_state == Clean) {
-        __atomic_store_n(&state->first_process, false, __ATOMIC_RELEASE);
+        if (dry_run) {
+          /* dry_run captures the reference clean ns snapshot without switching
+             the caller's ns; once saved, first_process setup is complete. */
+          finish_first_process(state, 0);
+        } else {
+          confirm_gen = prepare_first_process_confirm(state);
+        }
       }
 
       ret = write_uint32_t(client_fd, (uint32_t)ns_fd);
-      ASSURE_SIZE_WRITE("UpdateMountNamespace", "ns_fd", ret, sizeof(ns_fd), break);
+      if (ret != (ssize_t)sizeof(ns_fd)) {
+        release_first_process(state, confirm_gen);
+        ASSURE_SIZE_WRITE("UpdateMountNamespace", "ns_fd", ret, sizeof(ns_fd), break);
+      }
+
+      ret = write_uint32_t(client_fd, confirm_gen);
+      if (ret != (ssize_t)sizeof(confirm_gen)) {
+        release_first_process(state, confirm_gen);
+        ASSURE_SIZE_WRITE("UpdateMountNamespace", "confirm_gen", ret, sizeof(confirm_gen), break);
+      }
+      break;
+    }
+    case ConfirmFirstProcess: {
+      uint32_t gen = 0;
+      ssize_t ret = read_uint32_t(client_fd, &gen);
+      ASSURE_SIZE_READ("ConfirmFirstProcess", "gen", ret, sizeof(gen), break);
+
+      uint8_t ok = 0;
+      ret = read_uint8_t(client_fd, &ok);
+      ASSURE_SIZE_READ("ConfirmFirstProcess", "ok", ret, sizeof(ok), break);
+
+      if (ok) {
+        finish_first_process(state, gen);
+      } else {
+        release_first_process(state, gen);
+      }
       break;
     }
     case RemoveModule: {
@@ -1200,8 +1334,9 @@ void zygiskd_start(char *restrict argv[]) {
   struct server_state state;
   memset(&state, 0, sizeof(state));
   state.argv = argv;
-  state.first_process = true;
+  state.first_process_state = FIRST_PROC_AVAILABLE;
   pthread_rwlock_init(&state.context.modules_lock, NULL);
+  pthread_mutex_init(&state.first_process_lock, NULL);
   pthread_mutex_init(&state.queue_lock, NULL);
   pthread_cond_init(&state.queue_not_empty, NULL);
   pthread_cond_init(&state.queue_not_full, NULL);
@@ -1349,6 +1484,7 @@ void zygiskd_start(char *restrict argv[]) {
 
   free_modules(&state.context);
   pthread_rwlock_destroy(&state.context.modules_lock);
+  pthread_mutex_destroy(&state.first_process_lock);
   pthread_mutex_destroy(&state.queue_lock);
   pthread_cond_destroy(&state.queue_not_empty);
   pthread_cond_destroy(&state.queue_not_full);

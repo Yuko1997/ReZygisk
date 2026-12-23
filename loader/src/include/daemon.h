@@ -14,7 +14,8 @@ enum rezygiskd_actions {
   GetModuleDir,
   ZygoteRestart,
   UpdateMountNamespace,
-  RemoveModule
+  RemoveModule,
+  ConfirmFirstProcess
 };
 
 struct zygisk_modules {
@@ -65,7 +66,9 @@ int rezygiskd_get_module_dir(size_t index);
 
 void rezygiskd_zygote_restart();
 
-bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_t buf_size);
+bool rezygiskd_update_mns(enum mount_namespace_state nms_state, bool dry_run, char *buf, size_t buf_size, uint32_t *out_confirm_gen);
+
+void rezygiskd_confirm_first_process(uint32_t claim_gen, bool ok);
 
 bool rezygiskd_remove_module(size_t index);
 

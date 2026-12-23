@@ -500,17 +500,21 @@ void rezygiskd_zygote_restart() {
   close(fd);
 }
 
-bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_t buf_size) {
+bool rezygiskd_update_mns(enum mount_namespace_state nms_state, bool dry_run, char *buf, size_t buf_size, uint32_t *out_confirm_gen) {
+  if (out_confirm_gen) *out_confirm_gen = 0;
+
   int fd = rezygiskd_connect(1);
   if (fd == -1) return false;
 
   uint8_t action = (uint8_t)UpdateMountNamespace;
   uint32_t pid = (uint32_t)getpid();
   uint8_t state = (uint8_t)nms_state;
-  uint8_t req[sizeof(action) + sizeof(pid) + sizeof(state)];
+  uint8_t dry = dry_run ? 1u : 0u;
+  uint8_t req[sizeof(action) + sizeof(pid) + sizeof(state) + sizeof(dry)];
   memcpy(req, &action, sizeof(action));
   memcpy(req + sizeof(action), &pid, sizeof(pid));
   memcpy(req + sizeof(action) + sizeof(pid), &state, sizeof(state));
+  memcpy(req + sizeof(action) + sizeof(pid) + sizeof(state), &dry, sizeof(dry));
   safe_write(write_loop(fd, req, sizeof(req)), "UpdateMountNamespace request", return false);
 
   uint32_t target_pid = 0;
@@ -527,11 +531,32 @@ bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_
     return false;
   }
 
+  uint32_t confirm_gen = 0;
+  safe_read(read_uint32_t(fd, &confirm_gen), "confirm gen", return false);
+  if (out_confirm_gen) *out_confirm_gen = confirm_gen;
+
   snprintf(buf, buf_size, "/proc/%u/fd/%u", target_pid, target_fd);
 
   close(fd);
 
   return true;
+}
+
+void rezygiskd_confirm_first_process(uint32_t claim_gen, bool ok) {
+  if (claim_gen == 0) return;
+
+  int fd = rezygiskd_connect(1);
+  if (fd == -1) return;
+
+  uint8_t action = (uint8_t)ConfirmFirstProcess;
+  uint8_t result = ok ? 1u : 0u;
+  uint8_t req[sizeof(action) + sizeof(claim_gen) + sizeof(result)];
+  memcpy(req, &action, sizeof(action));
+  memcpy(req + sizeof(action), &claim_gen, sizeof(claim_gen));
+  memcpy(req + sizeof(action) + sizeof(claim_gen), &result, sizeof(result));
+  safe_write(write_loop(fd, req, sizeof(req)), "ConfirmFirstProcess request", return);
+
+  close(fd);
 }
 
 bool rezygiskd_remove_module(size_t index) {

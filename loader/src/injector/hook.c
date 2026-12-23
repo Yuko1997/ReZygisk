@@ -175,17 +175,22 @@ static bool plt_hook_list_add(const char *lib_path, const char *symbol, void *ne
 
 static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
   char ns_path[PATH_MAX];
-  if (!rezygiskd_update_mns(mns_state, ns_path, sizeof(ns_path))) {
+  uint32_t confirm_gen = 0;
+  if (!rezygiskd_update_mns(mns_state, dry_run, ns_path, sizeof(ns_path), &confirm_gen)) {
     PLOGE("Failed to update mount namespace");
 
     return false;
   }
 
+  /* dry_run only captures/caches the reference namespace snapshot in zygiskd;
+     it does not switch the calling process's mount namespace. */
   if (dry_run) return true;
 
   int updated_ns = open(ns_path, O_RDONLY);
   if (updated_ns == -1) {
     PLOGE("Failed to open mount namespace [%s]", ns_path);
+
+    if (confirm_gen != 0) rezygiskd_confirm_first_process(confirm_gen, false);
 
     return false;
   }
@@ -200,11 +205,13 @@ static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
     PLOGE("Failed to set mount namespace [%s]", ns_path);
 
     close(updated_ns);
+    if (confirm_gen != 0) rezygiskd_confirm_first_process(confirm_gen, false);
 
     return false;
   }
 
   close(updated_ns);
+  if (confirm_gen != 0) rezygiskd_confirm_first_process(confirm_gen, true);
 
   return true;
 }
@@ -1700,16 +1707,18 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
 
   size_t modules_unloaded = 0;
   if (is_app && !ctx->info_flags_resolved) {
-    /* pre_app_specialize was skipped when flags failed to resolve; unload any
-       already-loaded modules without invoking unmatched post callbacks. */
+    /* pre_app_specialize was skipped when flags failed to resolve; abandon
+       inherited/loaded modules without running unmatched post callbacks,
+       destructors, atexit hooks, or unmapping zygote-initialized mappings. */
+    size_t modules_abandoned = 0;
     for (size_t i = 0; i < zygisk_module_length; i++) {
       struct rezygisk_module *m = &zygisk_modules[i];
-      if (m->lazy_load && !m->lazy_loaded) continue;
-      if (csoloader_unload(&m->lib)) modules_unloaded++;
+      if ((m->lazy_load && !m->lazy_loaded) || !m->lib.img) continue;
+      if (csoloader_abandon(&m->lib)) modules_abandoned++;
     }
     if (zygisk_module_length > 0)
-      LOGD("Flags unresolved; skipped post callbacks and unloaded %zu/%zu modules",
-           modules_unloaded, zygisk_module_length);
+      LOGD("Flags unresolved; skipped post callbacks and abandoned %zu/%zu modules",
+           modules_abandoned, zygisk_module_length);
     return;
   }
   for (size_t i = 0; i < zygisk_module_length; i++) {

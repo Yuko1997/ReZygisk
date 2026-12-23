@@ -508,12 +508,24 @@ void linker_destroy(struct linker *linker) {
 
   linker->dep_count = 0;
   linker->is_linked = false;
-  linker->uses_rz_thread_atexit = false;
   linker->main_map_size = 0;
 }
 
 /* INFO: Free resources related to the library without unloading it */
 void linker_abandon(struct linker *linker) {
+  bool has_live_thread_dtor = false;
+  if (linker->img && linker->main_map_size > 0 &&
+      rz_atexit_range_has_thread_dtor(linker->img->base, linker->main_map_size)) {
+    has_live_thread_dtor = true;
+  }
+  for (int i = 0; !has_live_thread_dtor && i < linker->dep_count; i++) {
+    struct loaded_dep *dep = &linker->dependencies[i];
+    if (dep->img && dep->is_manual_load && dep->map_size > 0 &&
+        rz_atexit_range_has_thread_dtor(dep->img->base, dep->map_size)) {
+      has_live_thread_dtor = true;
+    }
+  }
+
   _linker_release_dependencies(linker, false, false);
 
   if (linker->img && linker->is_linked) {
@@ -521,7 +533,7 @@ void linker_abandon(struct linker *linker) {
     unregister_custom_library_for_backtrace(linker->img);
   }
 
-  if (linker->uses_rz_thread_atexit) {
+  if (has_live_thread_dtor) {
     csoloader_atexit_mark_resident();
   }
 
@@ -533,7 +545,6 @@ void linker_abandon(struct linker *linker) {
 
   linker->dep_count = 0;
   linker->is_linked = false;
-  linker->uses_rz_thread_atexit = false;
   linker->main_map_size = 0;
 }
 
@@ -1248,7 +1259,6 @@ static bool _linker_process_unified_relocation(struct linker *linker, struct loa
             strcmp(sym_name, "__cxa_thread_atexit") == 0) {
           LOGD("Special case for %s: passing NULL dso_handle to avoid linker64 abort", sym_name);
 
-          linker->uses_rz_thread_atexit = true;
           *target_addr = (ElfW(Addr))rz_cxa_thread_atexit;
 
           return true;

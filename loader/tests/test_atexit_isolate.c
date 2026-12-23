@@ -14,6 +14,9 @@ static int g_mock_real_finalize_calls = 0;
 static void *g_mock_last_finalize_dso = (void *)(uintptr_t)0xdeadbeef;
 static bool g_force_realloc_fail = false;
 
+static int g_mock_thread_dtor_ret = 0;
+static int g_mock_thread_dtor_calls = 0;
+
 struct mock_atexit_record {
   void (*fn)(void *);
   void *arg;
@@ -22,6 +25,20 @@ struct mock_atexit_record {
 
 static struct mock_atexit_record g_mock_rehomed[128];
 static size_t g_mock_rehomed_count = 0;
+static struct mock_atexit_record g_mock_thread_dtors[128];
+static size_t g_mock_thread_dtor_count = 0;
+
+int rz_test_real_cxa_thread_atexit_impl(void (*fn)(void *), void *arg, void *dso) {
+  g_mock_thread_dtor_calls++;
+  assert(dso == NULL);
+  if (g_mock_thread_dtor_ret != 0) return g_mock_thread_dtor_ret;
+  assert(g_mock_thread_dtor_count < 128);
+  g_mock_thread_dtors[g_mock_thread_dtor_count].fn = fn;
+  g_mock_thread_dtors[g_mock_thread_dtor_count].arg = arg;
+  g_mock_thread_dtors[g_mock_thread_dtor_count].dso = dso;
+  g_mock_thread_dtor_count++;
+  return 0;
+}
 
 int rz_test_real_cxa_atexit(void (*fn)(void *), void *arg, void *dso) {
   g_mock_real_atexit_calls++;
@@ -59,6 +76,10 @@ static void reset_test_state(void) {
   g_force_realloc_fail = false;
   g_mock_rehomed_count = 0;
   memset(g_mock_rehomed, 0, sizeof(g_mock_rehomed));
+  g_mock_thread_dtor_ret = 0;
+  g_mock_thread_dtor_calls = 0;
+  g_mock_thread_dtor_count = 0;
+  memset(g_mock_thread_dtors, 0, sizeof(g_mock_thread_dtors));
   g_exec_count = 0;
   memset(g_exec_log, 0, sizeof(g_exec_log));
 }
@@ -298,6 +319,69 @@ static void test_drop_range_before_rehome_order(void) {
   assert(g_mock_rehomed_count == 2);
 }
 
+static bool g_saw_live_during_dtor = false;
+
+static void thread_dtor_cb(void *arg) {
+  uintptr_t fn_addr = (uintptr_t)thread_dtor_cb;
+  if (rz_atexit_range_has_thread_dtor((void *)fn_addr, 16) &&
+      csoloader_atexit_requires_resident()) {
+    g_saw_live_during_dtor = true;
+  }
+  record_cb(arg);
+}
+
+static void test_thread_dtor_refcount_and_resident_reset(void) {
+  reset_test_state();
+  uintptr_t fn_addr = (uintptr_t)thread_dtor_cb;
+  int dummy_dso = 0;
+
+  /* Initially no live thread dtor and not resident. */
+  assert(!rz_atexit_range_has_thread_dtor((void *)fn_addr, 16));
+  assert(!csoloader_atexit_requires_resident());
+
+  /* Failed registration rolls back refcount and resident state. */
+  g_mock_thread_dtor_ret = -1;
+  assert(rz_cxa_thread_atexit(thread_dtor_cb, (void *)(intptr_t)1, &dummy_dso) == -1);
+  assert(g_mock_thread_dtor_calls == 1);
+  assert(g_thread_dtor_count == 0);
+  assert(!rz_atexit_range_has_thread_dtor((void *)fn_addr, 16));
+  assert(!csoloader_atexit_requires_resident());
+
+  /* Two registrations for the same fn hold refcount 2. */
+  g_mock_thread_dtor_ret = 0;
+  assert(rz_cxa_thread_atexit(thread_dtor_cb, (void *)(intptr_t)10, &dummy_dso) == 0);
+  assert(rz_cxa_thread_atexit(thread_dtor_cb, (void *)(intptr_t)20, &dummy_dso) == 0);
+  assert(g_mock_thread_dtor_count == 2);
+  assert(g_thread_dtor_count == 1);
+  assert(g_thread_dtor_fns[0].refs == 2);
+  assert(rz_atexit_range_has_thread_dtor((void *)fn_addr, 16));
+  assert(csoloader_atexit_requires_resident());
+
+  /* Completing first dtor keeps entry alive (and active during callback). */
+  g_saw_live_during_dtor = false;
+  g_mock_thread_dtors[0].fn(g_mock_thread_dtors[0].arg);
+  assert(g_saw_live_during_dtor);
+  assert(g_exec_count == 1 && g_exec_log[0] == 10);
+  assert(g_thread_dtor_count == 1 && g_thread_dtor_fns[0].refs == 1);
+  assert(rz_atexit_range_has_thread_dtor((void *)fn_addr, 16));
+  assert(csoloader_atexit_requires_resident());
+
+  /* Completing second dtor removes entry and clears resident requirement. */
+  g_saw_live_during_dtor = false;
+  g_mock_thread_dtors[1].fn(g_mock_thread_dtors[1].arg);
+  assert(g_saw_live_during_dtor);
+  assert(g_exec_count == 2 && g_exec_log[1] == 20);
+  assert(g_thread_dtor_count == 0);
+  assert(!rz_atexit_range_has_thread_dtor((void *)fn_addr, 16));
+  assert(!csoloader_atexit_requires_resident());
+
+  /* deinit clears explicit resident mark as well. */
+  csoloader_atexit_mark_resident();
+  assert(csoloader_atexit_requires_resident());
+  csoloader_atexit_deinit();
+  assert(!csoloader_atexit_requires_resident());
+}
+
 int main(void) {
   test_zero_one_ten_reverse_order();
   test_dso_matching_and_null_finalize();
@@ -307,6 +391,7 @@ int main(void) {
   test_drop_range_before_rehome_order();
   test_multithread_registration();
   test_oom_and_capacity_fallback();
+  test_thread_dtor_refcount_and_resident_reset();
 
   printf("All atexit_isolate host tests passed!\n");
   return 0;

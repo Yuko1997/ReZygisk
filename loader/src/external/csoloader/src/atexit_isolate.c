@@ -20,9 +20,11 @@ struct rz_atexit_entry {
 #ifdef RZ_ATEXIT_HOST_TEST
 int rz_test_real_cxa_atexit(void (*fn)(void *), void *arg, void *dso);
 void rz_test_real_cxa_finalize(void *dso);
+int rz_test_real_cxa_thread_atexit_impl(void (*fn)(void *), void *arg, void *dso);
 void *rz_test_realloc(void *ptr, size_t size);
 #define real_cxa_atexit(fn, arg, dso) rz_test_real_cxa_atexit((fn), (arg), (dso))
 #define real_cxa_finalize(dso) rz_test_real_cxa_finalize((dso))
+#define real_cxa_thread_atexit_impl(fn, arg, dso) rz_test_real_cxa_thread_atexit_impl((fn), (arg), (dso))
 #define atexit_realloc(ptr, sz) rz_test_realloc((ptr), (sz))
 #else
 extern int __cxa_atexit(void (*fn)(void *), void *arg, void *dso);
@@ -30,8 +32,21 @@ extern void __cxa_finalize(void *dso);
 extern int __cxa_thread_atexit_impl(void (*fn)(void *), void *arg, void *dso) __attribute__((weak));
 #define real_cxa_atexit(fn, arg, dso) __cxa_atexit((fn), (arg), (dso))
 #define real_cxa_finalize(dso) __cxa_finalize((dso))
+#define real_cxa_thread_atexit_impl(fn, arg, dso) \
+  (__cxa_thread_atexit_impl ? __cxa_thread_atexit_impl((fn), (arg), (dso)) : -1)
 #define atexit_realloc(ptr, sz) realloc((ptr), (sz))
 #endif
+
+struct rz_thread_dtor_entry {
+  uintptr_t fn;
+  size_t refs;
+};
+
+struct rz_thread_dtor_node {
+  void (*fn)(void *);
+  void *arg;
+  bool tracked;
+};
 
 static bool g_atexit_requires_resident = false;
 
@@ -41,10 +56,12 @@ static size_t g_capacity = 0;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_atomic_count = 0;
 
-static uintptr_t *g_thread_dtor_fns = NULL;
+static struct rz_thread_dtor_entry *g_thread_dtor_fns = NULL;
 static size_t g_thread_dtor_count = 0;
 static size_t g_thread_dtor_capacity = 0;
 static size_t g_thread_dtor_atomic_count = 0;
+static size_t g_thread_dtor_live_total = 0;
+static size_t g_thread_dtor_atomic_live_total = 0;
 static bool g_thread_dtor_overflow = false;
 
 static int g_warned_cap = 0;
@@ -101,6 +118,7 @@ int rz_cxa_atexit(void (*fn)(void *), void *arg, void *dso) {
       return real_cxa_atexit(fn, arg, dso);
     }
 
+    rz_atexit_zero_slots(new_entries + g_capacity, new_cap - g_capacity);
     g_entries = new_entries;
     g_capacity = new_cap;
   }
@@ -140,53 +158,112 @@ void rz_cxa_finalize(void *dso) {
   real_cxa_finalize(dso);
 }
 
-static void record_thread_dtor_fn(void (*fn)(void *)) {
+static bool record_thread_dtor_fn(void (*fn)(void *)) {
   uintptr_t addr = (uintptr_t)fn;
 
   pthread_mutex_lock(&g_lock);
   for (size_t i = 0; i < g_thread_dtor_count; i++) {
-    if (g_thread_dtor_fns[i] == addr) {
+    if (g_thread_dtor_fns[i].fn == addr) {
+      g_thread_dtor_fns[i].refs++;
+      g_thread_dtor_live_total++;
+      __atomic_store_n(&g_thread_dtor_atomic_live_total, g_thread_dtor_live_total,
+                       __ATOMIC_RELEASE);
       pthread_mutex_unlock(&g_lock);
-      return;
+      return true;
     }
   }
   if (g_thread_dtor_count >= g_thread_dtor_capacity) {
     if (g_thread_dtor_capacity >= RZ_ATEXIT_MAX_CAP) {
       __atomic_store_n(&g_thread_dtor_overflow, true, __ATOMIC_RELEASE);
       pthread_mutex_unlock(&g_lock);
-      return;
+      return false;
     }
     size_t new_cap = (g_thread_dtor_capacity == 0) ? 16 : g_thread_dtor_capacity * 2;
     if (new_cap > RZ_ATEXIT_MAX_CAP) new_cap = RZ_ATEXIT_MAX_CAP;
-    uintptr_t *next = (uintptr_t *)atexit_realloc(g_thread_dtor_fns, new_cap * sizeof(*next));
+    struct rz_thread_dtor_entry *next =
+        (struct rz_thread_dtor_entry *)atexit_realloc(g_thread_dtor_fns,
+                                                      new_cap * sizeof(*next));
     if (!next) {
       __atomic_store_n(&g_thread_dtor_overflow, true, __ATOMIC_RELEASE);
       pthread_mutex_unlock(&g_lock);
-      return;
+      return false;
     }
     g_thread_dtor_fns = next;
     g_thread_dtor_capacity = new_cap;
   }
-  g_thread_dtor_fns[g_thread_dtor_count++] = addr;
+  g_thread_dtor_fns[g_thread_dtor_count].fn = addr;
+  g_thread_dtor_fns[g_thread_dtor_count].refs = 1;
+  g_thread_dtor_count++;
+  g_thread_dtor_live_total++;
   __atomic_store_n(&g_thread_dtor_atomic_count, g_thread_dtor_count, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_thread_dtor_atomic_live_total, g_thread_dtor_live_total,
+                   __ATOMIC_RELEASE);
   pthread_mutex_unlock(&g_lock);
+  return true;
+}
+
+static void release_thread_dtor_fn(uintptr_t addr) {
+  pthread_mutex_lock(&g_lock);
+  for (size_t i = 0; i < g_thread_dtor_count; i++) {
+    if (g_thread_dtor_fns[i].fn == addr) {
+      if (g_thread_dtor_fns[i].refs > 0) g_thread_dtor_fns[i].refs--;
+      if (g_thread_dtor_live_total > 0) g_thread_dtor_live_total--;
+      if (g_thread_dtor_fns[i].refs == 0) {
+        size_t last = g_thread_dtor_count - 1;
+        if (i != last) g_thread_dtor_fns[i] = g_thread_dtor_fns[last];
+        g_thread_dtor_fns[last].fn = 0;
+        g_thread_dtor_fns[last].refs = 0;
+        g_thread_dtor_count = last;
+        __atomic_store_n(&g_thread_dtor_atomic_count, g_thread_dtor_count,
+                         __ATOMIC_RELEASE);
+      }
+      __atomic_store_n(&g_thread_dtor_atomic_live_total, g_thread_dtor_live_total,
+                       __ATOMIC_RELEASE);
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+static void rz_thread_dtor_trampoline(void *opaque) {
+  struct rz_thread_dtor_node *node = (struct rz_thread_dtor_node *)opaque;
+  void (*fn)(void *) = node->fn;
+  void *arg = node->arg;
+  bool tracked = node->tracked;
+  free(node);
+
+  fn(arg);
+
+  /* Decrement after fn(arg) returns so concurrent linker_destroy() cannot
+     munmap the module while the destructor is still executing. */
+  if (tracked) release_thread_dtor_fn((uintptr_t)fn);
 }
 
 int rz_cxa_thread_atexit(void (*fn)(void *), void *arg, void *dso) {
   (void)dso;
   if (!fn) return -1;
 
-#ifdef RZ_ATEXIT_HOST_TEST
-  return real_cxa_atexit(fn, arg, NULL);
-#else
+#ifndef RZ_ATEXIT_HOST_TEST
+  if (!__cxa_thread_atexit_impl) return -1;
+#endif
+
   /* Pass NULL dso_handle so bionic linker64 skips soinfo lookup/abort for
      csoloader-mapped modules that do not exist in the system linker list.
-     Track registered callback addresses so linker_destroy() will not munmap
-     a module that still has a live thread-exit destructor. */
-  if (!__cxa_thread_atexit_impl) return -1;
-  record_thread_dtor_fn(fn);
-  return __cxa_thread_atexit_impl(fn, arg, NULL);
-#endif
+     Wrap the callback so the refcounted address is removed once the thread
+     destructor finishes (or immediately if registration fails). */
+  struct rz_thread_dtor_node *node = (struct rz_thread_dtor_node *)malloc(sizeof(*node));
+  if (!node) return -1;
+  node->fn = fn;
+  node->arg = arg;
+  node->tracked = record_thread_dtor_fn(fn);
+
+  int rc = real_cxa_thread_atexit_impl(rz_thread_dtor_trampoline, node, NULL);
+  if (rc != 0) {
+    if (node->tracked) release_thread_dtor_fn((uintptr_t)fn);
+    free(node);
+    return rc;
+  }
+  return 0;
 }
 
 bool rz_atexit_range_has_thread_dtor(void *base, size_t size) {
@@ -199,7 +276,8 @@ bool rz_atexit_range_has_thread_dtor(void *base, size_t size) {
 
   pthread_mutex_lock(&g_lock);
   for (size_t i = 0; i < g_thread_dtor_count; i++) {
-    if (addr_in_range(g_thread_dtor_fns[i], lo, size)) {
+    if (g_thread_dtor_fns[i].refs > 0 &&
+        addr_in_range(g_thread_dtor_fns[i].fn, lo, size)) {
       found = true;
       break;
     }
@@ -213,7 +291,9 @@ void csoloader_atexit_mark_resident(void) {
 }
 
 bool csoloader_atexit_requires_resident(void) {
-  return __atomic_load_n(&g_atexit_requires_resident, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&g_atexit_requires_resident, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&g_thread_dtor_overflow, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&g_thread_dtor_atomic_live_total, __ATOMIC_ACQUIRE) > 0;
 }
 
 void rz_atexit_drop_range(void *base, size_t size) {
@@ -285,7 +365,9 @@ void csoloader_atexit_rehome(void) {
 void csoloader_atexit_deinit(void) {
   if (!g_entries && !g_thread_dtor_fns &&
       __atomic_load_n(&g_atomic_count, __ATOMIC_ACQUIRE) == 0 &&
-      __atomic_load_n(&g_thread_dtor_atomic_count, __ATOMIC_ACQUIRE) == 0)
+      __atomic_load_n(&g_thread_dtor_atomic_count, __ATOMIC_ACQUIRE) == 0 &&
+      !__atomic_load_n(&g_atexit_requires_resident, __ATOMIC_ACQUIRE) &&
+      !__atomic_load_n(&g_thread_dtor_overflow, __ATOMIC_ACQUIRE))
     return;
 
   pthread_mutex_lock(&g_lock);
@@ -296,12 +378,15 @@ void csoloader_atexit_deinit(void) {
   g_capacity = 0;
   __atomic_store_n(&g_atomic_count, 0, __ATOMIC_RELEASE);
 
-  uintptr_t *dtor_fns = g_thread_dtor_fns;
+  struct rz_thread_dtor_entry *dtor_fns = g_thread_dtor_fns;
   g_thread_dtor_fns = NULL;
   g_thread_dtor_count = 0;
   g_thread_dtor_capacity = 0;
+  g_thread_dtor_live_total = 0;
   __atomic_store_n(&g_thread_dtor_atomic_count, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_thread_dtor_atomic_live_total, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&g_thread_dtor_overflow, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_atexit_requires_resident, false, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&g_lock);
 
   if (entries) {

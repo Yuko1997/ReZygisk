@@ -11,6 +11,7 @@
 
 #include <linux/atomic.h>
 #include <linux/bitops.h>
+#include <linux/capability.h>
 #include <linux/cpumask.h>
 #include <linux/cgroup.h>
 #include <linux/cred.h>
@@ -118,6 +119,8 @@ typedef int (*rz_task_work_add_fn)(struct task_struct *task,
                                    struct callback_head *twork,
                                    enum task_work_notify_mode mode);
 typedef int (*rz_ksys_unshare_fn)(unsigned long unshare_flags);
+typedef const struct cred *(*rz_override_creds_fn)(const struct cred *new);
+typedef void (*rz_revert_creds_fn)(const struct cred *old);
 typedef void (*rz_sync_rcu_tasks_fn)(void);
 typedef struct nsproxy *(*rz_create_new_namespaces_fn)(
     unsigned long flags, struct task_struct *tsk,
@@ -151,6 +154,9 @@ struct rz_guard_syms {
     rz_d_absolute_path_fn d_absolute_path;
     rz_task_work_add_fn task_work_add;
     rz_ksys_unshare_fn ksys_unshare;
+    const struct cred *init_cred;
+    rz_override_creds_fn override_creds;
+    rz_revert_creds_fn revert_creds;
     rz_sync_rcu_tasks_fn synchronize_rcu_tasks;
     struct nsproxy *init_nsproxy;
     rz_create_new_namespaces_fn create_new_namespaces;
@@ -456,8 +462,7 @@ static void rz_record_gap_ids_batch(struct mnt_namespace *ns,
     gfp_t gfp;
 
     if (!ns || !gids || gid_cnt == 0) return;
-    if (!READ_ONCE(rz_gap_record_enabled) &&
-        !READ_ONCE(rz_ns_free_probe_active))
+    if (!READ_ONCE(rz_mountinfo_remap) || !READ_ONCE(rz_gap_record_enabled))
         return;
     ns_seq = READ_ONCE(ns->seq);
     if (!ns_seq) return;
@@ -498,8 +503,7 @@ rcu_done:
     if (!new_node) return;
 
     spin_lock_irqsave(&rz_gap_ids_lock, flags);
-    if (!READ_ONCE(rz_gap_record_enabled) &&
-        !READ_ONCE(rz_ns_free_probe_active)) {
+    if (!READ_ONCE(rz_mountinfo_remap) || !READ_ONCE(rz_gap_record_enabled)) {
         spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
         kfree(new_node);
         return;
@@ -546,7 +550,7 @@ static void rz_transfer_ns_gaps(struct mnt_namespace *old_ns,
     unsigned long flags;
     bool found = false;
     u64 old_seq, new_seq;
-    unsigned int j;
+    unsigned int j, inserted = 0;
     gfp_t gfp;
 
     if (!old_ns || !new_ns || old_ns == new_ns) return;
@@ -582,21 +586,35 @@ static void rz_transfer_ns_gaps(struct mnt_namespace *old_ns,
         memcpy(new_node->ids, dst_node->ids,
                dst_node->count * sizeof(new_node->ids[0]));
         new_node->count = dst_node->count;
+    } else if ((unsigned int)atomic_read(&rz_gap_node_count) >=
+               RZ_MAX_GAP_NODES) {
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        kfree(new_node);
+        return;
     }
-    for (j = 0; j < old_node->count; j++)
-        rz_gap_ids_insert(new_node->ids, &new_node->count, old_node->ids[j]);
+    for (j = 0; j < old_node->count; j++) {
+        if (rz_gap_ids_insert(new_node->ids, &new_node->count,
+                              old_node->ids[j]))
+            inserted++;
+    }
+    if (dst_node && !inserted) {
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        kfree(new_node);
+        return;
+    }
 
+    /* Keep old_node in rz_gap_ht so other tasks still sharing old_ns retain
+       their gap remap entries until put_mnt_ns/free_mnt_ns reaps old_ns. */
     new_node->ns = new_ns;
     new_node->ns_seq = new_seq;
-    hash_del_rcu(&old_node->node);
     if (dst_node) {
         hash_del_rcu(&dst_node->node);
-        atomic_dec(&rz_gap_node_count);
+    } else {
+        atomic_inc(&rz_gap_node_count);
     }
     hash_add_rcu(rz_gap_ht, &new_node->node, new_seq);
     spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
 
-    kfree_rcu(old_node, rcu);
     if (dst_node) kfree_rcu(dst_node, rcu);
 }
 
@@ -762,6 +780,14 @@ static atomic64_t rz_unmount_passes = ATOMIC64_INIT(0);
 static atomic64_t rz_skipped_atomic = ATOMIC64_INIT(0);
 static atomic64_t rz_setuid_unmounted = ATOMIC64_INIT(0);
 static atomic64_t rz_setuid_unshared = ATOMIC64_INIT(0);
+static atomic64_t rz_compact_attempts = ATOMIC64_INIT(0);
+static atomic64_t rz_compact_skip_no_unshare = ATOMIC64_INIT(0);
+static atomic64_t rz_compact_skip_atomic = ATOMIC64_INIT(0);
+static atomic64_t rz_compact_skip_no_mm = ATOMIC64_INIT(0);
+static atomic64_t rz_compact_skip_mt = ATOMIC64_INIT(0);
+static atomic64_t rz_compact_unshare_errs = ATOMIC64_INIT(0);
+static atomic64_t rz_compact_bad_ns = ATOMIC64_INIT(0);
+static atomic_t rz_compact_last_err = ATOMIC_INIT(0);
 static atomic64_t rz_setuid_exempt_skips = ATOMIC64_INIT(0);
 static atomic64_t rz_setuid_initns_skips = ATOMIC64_INIT(0);
 static atomic64_t rz_setuid_tw_failures = ATOMIC64_INIT(0);
@@ -2227,9 +2253,8 @@ static int rz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
 
             down_write(rz_syms.namespace_sem);
             if (record_gaps && before_mounts > after_mounts &&
-                cacerts_gid_cnt > 0 &&
-                (READ_ONCE(rz_gap_record_enabled) ||
-                 READ_ONCE(rz_ns_free_probe_active))) {
+                cacerts_gid_cnt > 0 && READ_ONCE(rz_mountinfo_remap) &&
+                READ_ONCE(rz_gap_record_enabled)) {
                 int missing_gids[RZ_MAX_GAP_IDS];
                 unsigned int missing_cnt;
 
@@ -2945,7 +2970,96 @@ static bool rz_try_switch_native_ns(void) {
     return true;
 }
 
-static void rz_unmount_current_ns(bool allow_unshare) {
+static const struct cred *__nocfi rz_call_override_creds(
+    const struct cred *new) {
+    return rz_syms.override_creds(new);
+}
+
+static void __nocfi rz_call_revert_creds(const struct cred *old) {
+    rz_syms.revert_creds(old);
+}
+
+static int rz_clone_switch_mnt_ns(struct mnt_namespace *old_ns,
+                                  struct mnt_namespace **out_new_ns) {
+    struct fs_struct *fs = current->fs;
+    struct mnt_namespace *new_ns;
+    struct nsproxy *new_nsp;
+    struct user_namespace *user_ns;
+    bool fs_shared = false;
+
+    if (!old_ns || !fs || !rz_syms.switch_task_namespaces)
+        return -EOPNOTSUPP;
+
+    /* copy_mnt_ns() updates new_fs->root/pwd in place without fs->lock, so
+       require an unshared fs_struct (true for single-threaded app children). */
+    spin_lock(&fs->lock);
+    fs_shared = (fs->users > 1);
+    spin_unlock(&fs->lock);
+    if (fs_shared) return -EUSERS;
+
+    user_ns = old_ns->user_ns ? old_ns->user_ns : current_cred()->user_ns;
+
+    /* Allocate the nsproxy BEFORE copy_mnt_ns() mutates fs->root/pwd so any
+       allocation failure leaves current->fs untouched. */
+    new_nsp = rz_create_template_nsproxy(old_ns, user_ns);
+    if (IS_ERR_OR_NULL(new_nsp))
+        return IS_ERR(new_nsp) ? (int)PTR_ERR(new_nsp) : -ENOMEM;
+
+    new_ns = rz_call_orig_copy_mnt_ns(CLONE_NEWNS, old_ns, user_ns, fs);
+    if (IS_ERR_OR_NULL(new_ns)) {
+        int err = IS_ERR(new_ns) ? (int)PTR_ERR(new_ns) : -ENOMEM;
+        rz_put_nsproxy(new_nsp);
+        return err;
+    }
+
+    /* Transfer copy_mnt_ns()'s initial ref to new_nsp->mnt_ns and drop the
+       temporary ref that rz_create_template_nsproxy() took on old_ns. */
+    new_nsp->mnt_ns = new_ns;
+    rz_call_put_mnt_ns(old_ns);
+
+    rz_call_switch_task_namespaces(current, new_nsp);
+    if (out_new_ns) *out_new_ns = new_ns;
+    return 0;
+}
+
+static int rz_unshare_mnt_ns(bool allow_cred_override) {
+    struct nsproxy *nsp = current->nsproxy;
+    struct mnt_namespace *old_ns = nsp ? nsp->mnt_ns : NULL;
+    const struct cred *saved = NULL;
+    int err;
+
+    /* Prefer direct copy_mnt_ns() + switch_task_namespaces() in deferred
+       TWA_RESUME path: avoids ksys_unshare()'s ns_capable()/SELinux check
+       which fails with -EPERM on Android 13-5.15 even under init_cred. */
+    if (allow_cred_override && old_ns) {
+        struct mnt_namespace *new_ns = NULL;
+
+        get_mnt_ns(old_ns);
+        err = rz_clone_switch_mnt_ns(old_ns, &new_ns);
+        rz_call_put_mnt_ns(old_ns);
+        if (err == 0 || err != -EUSERS) return err;
+    }
+
+    if (!cap_raised(current_cred()->cap_effective, CAP_SYS_ADMIN)) {
+        if (!allow_cred_override) return -EPERM;
+        if (!rz_syms.init_cred || !rz_syms.override_creds ||
+            !rz_syms.revert_creds)
+            return -ENOENT;
+        if (current_cred()->user_ns != rz_syms.init_cred->user_ns)
+            return -EXDEV;
+        /* TWA_RESUME runs after commit_creds(), so temporarily override with
+           init_cred (without changing real_cred) to perform CLONE_NEWNS. */
+        saved = rz_call_override_creds(rz_syms.init_cred);
+    }
+
+    err = rz_call_ksys_unshare(CLONE_NEWNS);
+
+    if (saved) rz_call_revert_creds(saved);
+    return err;
+}
+
+static void rz_unmount_current_ns(bool allow_unshare,
+                                  bool allow_cred_override) {
     struct nsproxy *nsp;
     struct mnt_namespace *ns;
     bool unshared_here = false;
@@ -2965,8 +3079,9 @@ static void rz_unmount_current_ns(bool allow_unshare) {
 
         if (rz_try_switch_native_ns()) return;
 
-        if (!allow_unshare || !rz_syms.ksys_unshare || in_atomic() ||
-            !current->mm || !thread_group_empty(current)) {
+        if (!allow_unshare ||
+            (!rz_syms.ksys_unshare && !rz_syms.switch_task_namespaces) ||
+            in_atomic() || !current->mm || !thread_group_empty(current)) {
             atomic64_inc(&rz_setuid_initns_skips);
             return;
         }
@@ -2974,9 +3089,9 @@ static void rz_unmount_current_ns(bool allow_unshare) {
         /*
          * Android 17 zygote_next spawns native-app children in init_mnt_ns
          * without calling unshare(CLONE_NEWNS). Isolate single-threaded
-         * children here while old_cred still holds CAP_SYS_ADMIN.
+         * children here (using temporary init_cred override in TWA_RESUME).
          */
-        err = rz_call_ksys_unshare(CLONE_NEWNS);
+        err = rz_unshare_mnt_ns(allow_cred_override);
         nsp = current->nsproxy;
         ns = nsp ? nsp->mnt_ns : NULL;
         if (err || !ns || ns == rz_syms.init_nsproxy->mnt_ns) {
@@ -2997,35 +3112,52 @@ static void rz_unmount_current_ns(bool allow_unshare) {
         up_write(rz_syms.namespace_sem);
 
         /*
-         * Compact mount IDs by cloning the now-clean namespace once while still
-         * single-threaded and holding CAP_SYS_ADMIN, eliminating unmount gaps
-         * (e.g. NativeTest mount bits 8/16 in mountinfo).
+         * Compact mount IDs by cloning the now-clean namespace once while
+         * single-threaded, eliminating unmount gaps (e.g. NativeTest mount bits
+         * 8/16 in mountinfo).
          */
-        if (!ret && did_remove && allow_unshare && rz_syms.ksys_unshare &&
-            !in_atomic() && current->mm && thread_group_empty(current)) {
-            struct mnt_namespace *old_ns = ns;
-            int err;
+        if (!ret && did_remove) {
+            atomic64_inc(&rz_compact_attempts);
+            if (!allow_unshare ||
+                (!rz_syms.ksys_unshare && !rz_syms.switch_task_namespaces)) {
+                atomic64_inc(&rz_compact_skip_no_unshare);
+            } else if (in_atomic()) {
+                atomic64_inc(&rz_compact_skip_atomic);
+            } else if (!current->mm) {
+                atomic64_inc(&rz_compact_skip_no_mm);
+            } else if (!thread_group_empty(current)) {
+                atomic64_inc(&rz_compact_skip_mt);
+            } else {
+                struct mnt_namespace *old_ns = ns;
+                int err;
 
-            /* Hold a ref across ksys_unshare() so old_ns is neither freed nor
-               reaped by the put_mnt_ns kprobe before rz_transfer_ns_gaps(). */
-            get_mnt_ns(old_ns);
-            err = rz_call_ksys_unshare(CLONE_NEWNS);
+                /* Hold a ref across ksys_unshare() so old_ns is neither freed nor
+                   reaped by the put_mnt_ns kprobe before rz_transfer_ns_gaps(). */
+                get_mnt_ns(old_ns);
+                err = rz_unshare_mnt_ns(allow_cred_override);
 
-            nsp = current->nsproxy;
-            ns = nsp ? nsp->mnt_ns : NULL;
-            if (!err && ns &&
-                (!rz_syms.init_nsproxy || ns != rz_syms.init_nsproxy->mnt_ns)) {
-                bool ignored_root_shared = false;
+                nsp = current->nsproxy;
+                ns = nsp ? nsp->mnt_ns : NULL;
+                if (err) {
+                    atomic64_inc(&rz_compact_unshare_errs);
+                    atomic_set(&rz_compact_last_err, err);
+                    rz_record_error(err);
+                } else if (!ns || (rz_syms.init_nsproxy &&
+                                   ns == rz_syms.init_nsproxy->mnt_ns)) {
+                    atomic64_inc(&rz_compact_bad_ns);
+                } else {
+                    bool ignored_root_shared = false;
 
-                rz_transfer_ns_gaps(old_ns, ns);
-                down_write(rz_syms.namespace_sem);
-                rz_privatize_and_filter(ns, NULL, 0, true, false,
-                                        &ignored_root_shared, NULL, NULL, NULL,
-                                        0);
-                up_write(rz_syms.namespace_sem);
-                atomic64_inc(&rz_setuid_unshared);
+                    rz_transfer_ns_gaps(old_ns, ns);
+                    down_write(rz_syms.namespace_sem);
+                    rz_privatize_and_filter(ns, NULL, 0, true, false,
+                                            &ignored_root_shared, NULL, NULL,
+                                            NULL, 0);
+                    up_write(rz_syms.namespace_sem);
+                    atomic64_inc(&rz_setuid_unshared);
+                }
+                rz_call_put_mnt_ns(old_ns);
             }
-            rz_call_put_mnt_ns(old_ns);
         }
 
         if (ret) {
@@ -3067,7 +3199,7 @@ static void rz_umount_task_work(struct callback_head *work) {
         goto out;
     }
 
-    rz_unmount_current_ns(false);
+    rz_unmount_current_ns(true, true);
 
 out:
     kfree(tw);
@@ -3143,7 +3275,7 @@ static noinline int __nocfi rz_guard_setuid_lsm(struct cred *new,
                    TWA_RESUME so rz_umount_task_work verifies final uid. */
                 rz_maybe_queue_setuid_tw(new, old, flags);
             else
-                rz_unmount_current_ns(true);
+                rz_unmount_current_ns(true, false);
         }
     }
     rz_inflight_dec();
@@ -3428,6 +3560,9 @@ static int rz_resolve_symbols(unsigned long *out_copy_mnt_ns,
         (rz_d_absolute_path_fn)rz_resolve("d_absolute_path");
     rz_syms.task_work_add = (rz_task_work_add_fn)rz_resolve("task_work_add");
     rz_syms.ksys_unshare = (rz_ksys_unshare_fn)rz_resolve("ksys_unshare");
+    rz_syms.init_cred = (const struct cred *)rz_resolve("init_cred");
+    rz_syms.override_creds = (rz_override_creds_fn)rz_resolve("override_creds");
+    rz_syms.revert_creds = (rz_revert_creds_fn)rz_resolve("revert_creds");
     rz_syms.synchronize_rcu_tasks =
         (rz_sync_rcu_tasks_fn)rz_resolve("synchronize_rcu_tasks");
     rz_syms.init_nsproxy = (struct nsproxy *)rz_resolve("init_nsproxy");
@@ -3598,6 +3733,27 @@ int rz_mnt_guard_format_status(struct rz_strbuf *sb) {
                  atomic64_read(&rz_setuid_unmounted));
     rz_sb_printf(sb, "setuid_unshared=%llu\n",
                  atomic64_read(&rz_setuid_unshared));
+    rz_sb_printf(sb, "compact_syms=0x%x\n",
+                 (rz_syms.ksys_unshare ? 1u : 0u) |
+                 (rz_syms.init_cred ? 2u : 0u) |
+                 (rz_syms.override_creds ? 4u : 0u) |
+                 (rz_syms.revert_creds ? 8u : 0u));
+    rz_sb_printf(sb, "compact_attempts=%llu\n",
+                 atomic64_read(&rz_compact_attempts));
+    rz_sb_printf(sb, "compact_skip_no_unshare=%llu\n",
+                 atomic64_read(&rz_compact_skip_no_unshare));
+    rz_sb_printf(sb, "compact_skip_atomic=%llu\n",
+                 atomic64_read(&rz_compact_skip_atomic));
+    rz_sb_printf(sb, "compact_skip_no_mm=%llu\n",
+                 atomic64_read(&rz_compact_skip_no_mm));
+    rz_sb_printf(sb, "compact_skip_mt=%llu\n",
+                 atomic64_read(&rz_compact_skip_mt));
+    rz_sb_printf(sb, "compact_unshare_errs=%llu\n",
+                 atomic64_read(&rz_compact_unshare_errs));
+    rz_sb_printf(sb, "compact_last_err=%d\n",
+                 atomic_read(&rz_compact_last_err));
+    rz_sb_printf(sb, "compact_bad_ns=%llu\n",
+                 atomic64_read(&rz_compact_bad_ns));
     rz_sb_printf(sb, "setuid_exempt_skips=%llu\n",
                  atomic64_read(&rz_setuid_exempt_skips));
     rz_sb_printf(sb, "setuid_initns_skips=%llu\n",
@@ -3730,8 +3886,18 @@ static void rz_sync_mountinfo_probes(void) {
         WRITE_ONCE(rz_mountinfo_probes_active, false);
     }
 
-    want_free = can_remap &&
-                ((remap && hide_ca && rz_mountinfo_probes_active) || have_gaps);
+    /* Drop stale gap nodes once remapping is disabled so the free kprobe can
+       be unregistered immediately without leaking unreaped entries. */
+    if ((!can_remap || !remap) && have_gaps) {
+        spin_lock_irqsave(&rz_gap_ids_lock, flags);
+        WRITE_ONCE(rz_gap_record_enabled, false);
+        spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
+        rz_clear_all_gap_nodes();
+        have_gaps = atomic_read(&rz_gap_node_count) > 0;
+    }
+
+    want_free = can_remap && remap &&
+                ((hide_ca && rz_mountinfo_probes_active) || have_gaps);
     if (want_free && !rz_ns_free_probe_active) {
         /* Prefer put_mnt_ns because static free_mnt_ns can be inlined into
            put_mnt_ns under Clang LTO while keeping a dead symbol in kallsyms. */
