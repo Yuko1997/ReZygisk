@@ -122,8 +122,12 @@ static bool rz_uid_hooks_active;
 static bool rz_uid_reboot_required;
 static bool rz_uid_module_pinned;
 static atomic_t rz_uid_last_err = ATOMIC_INIT(0);
-static DEFINE_PER_CPU(u64, rz_uid_queries);
-static DEFINE_PER_CPU(u64, rz_uid_hits);
+struct rz_uid_stats_pcpu {
+    u64 queries;
+    u64 hits;
+};
+
+static struct rz_uid_stats_pcpu __percpu *rz_uid_stats_pcpu;
 RZ_BENCH_DEFINE(rz_uid_bench);
 
 static unsigned long rz_text_start;
@@ -597,7 +601,7 @@ static bool rz_uid_should_hide(uid_t caller_uid, uid_t target_uid) {
         goto out;
     }
 
-    this_cpu_inc(rz_uid_queries);
+    if (likely(rz_uid_stats_pcpu)) this_cpu_inc(rz_uid_stats_pcpu->queries);
     RZ_BENCH_INC(rz_uid_bench, slow_hits);
 
     rcu_read_lock();
@@ -605,7 +609,7 @@ static bool rz_uid_should_hide(uid_t caller_uid, uid_t target_uid) {
     if (idx) hit = rz_uid_rule_index_match(idx, caller_uid, target_uid);
     rcu_read_unlock();
 
-    if (hit) this_cpu_inc(rz_uid_hits);
+    if (hit && likely(rz_uid_stats_pcpu)) this_cpu_inc(rz_uid_stats_pcpu->hits);
 
 out:
     RZ_BENCH_SAMPLE_END(rz_uid_bench, bench_t0, do_sample);
@@ -916,6 +920,17 @@ int rz_uid_hide_init(void) {
         return -ENOMEM;
     }
 
+    if (!rz_uid_stats_pcpu) {
+        rz_uid_stats_pcpu = alloc_percpu(struct rz_uid_stats_pcpu);
+        if (!rz_uid_stats_pcpu) {
+            destroy_workqueue(rz_uid_free_wq);
+            rz_uid_free_wq = NULL;
+            kvfree(rz_rules);
+            rz_rules = NULL;
+            return -ENOMEM;
+        }
+    }
+
     mutex_lock(&rz_uid_hide_lock);
     if (READ_ONCE(rz_uid_hide_enabled)) {
         int err = rz_uid_install_hooks_locked();
@@ -942,6 +957,8 @@ int rz_uid_hide_init(void) {
             mutex_unlock(&rz_uid_hide_lock);
             destroy_workqueue(rz_uid_free_wq);
             rz_uid_free_wq = NULL;
+            free_percpu(rz_uid_stats_pcpu);
+            rz_uid_stats_pcpu = NULL;
             kvfree(rz_rules);
             rz_rules = NULL;
             return err;
@@ -987,6 +1004,8 @@ void rz_uid_hide_exit(void) {
         rz_uid_free_wq = NULL;
     }
 
+    free_percpu(rz_uid_stats_pcpu);
+    rz_uid_stats_pcpu = NULL;
     kvfree(rz_rules);
     rz_rules = NULL;
 }
@@ -995,9 +1014,13 @@ static void rz_uid_sum_counters(u64 *queries, u64 *hits) {
     u64 q = 0, h = 0;
     int cpu;
 
-    for_each_possible_cpu(cpu) {
-        q += READ_ONCE(*per_cpu_ptr(&rz_uid_queries, cpu));
-        h += READ_ONCE(*per_cpu_ptr(&rz_uid_hits, cpu));
+    if (rz_uid_stats_pcpu) {
+        for_each_possible_cpu(cpu) {
+            struct rz_uid_stats_pcpu *s = per_cpu_ptr(rz_uid_stats_pcpu, cpu);
+
+            q += READ_ONCE(s->queries);
+            h += READ_ONCE(s->hits);
+        }
     }
     *queries = q;
     *hits = h;
@@ -1006,9 +1029,12 @@ static void rz_uid_sum_counters(u64 *queries, u64 *hits) {
 static void rz_uid_reset_counters(void) {
     int cpu;
 
+    if (!rz_uid_stats_pcpu) return;
     for_each_possible_cpu(cpu) {
-        WRITE_ONCE(*per_cpu_ptr(&rz_uid_queries, cpu), 0);
-        WRITE_ONCE(*per_cpu_ptr(&rz_uid_hits, cpu), 0);
+        struct rz_uid_stats_pcpu *s = per_cpu_ptr(rz_uid_stats_pcpu, cpu);
+
+        WRITE_ONCE(s->queries, 0);
+        WRITE_ONCE(s->hits, 0);
     }
 }
 

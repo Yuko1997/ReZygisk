@@ -93,8 +93,12 @@ static bool rz_fd_exit_overflow;
 static DEFINE_SPINLOCK(rz_fd_exit_lock);
 static struct work_struct rz_fd_exit_work;
 
-static DEFINE_PER_CPU(u64, rz_fd_inflight_inc_pcpu);
-static DEFINE_PER_CPU(u64, rz_fd_inflight_dec_pcpu);
+struct rz_fd_inflight_pcpu {
+    u64 inc;
+    u64 dec;
+};
+
+static struct rz_fd_inflight_pcpu __percpu *rz_fd_inflight_pcpu;
 
 static struct rz_inline_hook rz_fd_link_hook = { .label = "proc_fd_link" };
 static struct rz_arm64_hook_ops rz_fd_hook_ops;
@@ -113,24 +117,25 @@ static bool rz_fd_reboot_required;
 static const char *rz_fd_probe_mode = "none";
 
 static inline void rz_fd_inflight_inc(void) {
-    this_cpu_inc(rz_fd_inflight_inc_pcpu);
+    this_cpu_inc(rz_fd_inflight_pcpu->inc);
 }
 
 static inline void rz_fd_inflight_dec(void) {
     /* Pair with smp_rmb() in rz_fd_inflight_sum() so dec never leads inc. */
     smp_wmb();
-    this_cpu_inc(rz_fd_inflight_dec_pcpu);
+    this_cpu_inc(rz_fd_inflight_pcpu->dec);
 }
 
 static inline long rz_fd_inflight_sum(void) {
     u64 decs = 0, incs = 0;
     int cpu;
 
+    if (!rz_fd_inflight_pcpu) return 0L;
     for_each_possible_cpu(cpu)
-        decs += READ_ONCE(*per_cpu_ptr(&rz_fd_inflight_dec_pcpu, cpu));
+        decs += READ_ONCE(per_cpu_ptr(rz_fd_inflight_pcpu, cpu)->dec);
     smp_rmb();
     for_each_possible_cpu(cpu)
-        incs += READ_ONCE(*per_cpu_ptr(&rz_fd_inflight_inc_pcpu, cpu));
+        incs += READ_ONCE(per_cpu_ptr(rz_fd_inflight_pcpu, cpu)->inc);
     return (incs > decs) ? (long)(incs - decs) : 0L;
 }
 
@@ -226,7 +231,10 @@ static int rz_fd_register_probe_locked(void) {
     if (READ_ONCE(rz_fd_probe_active)) return 0;
     if (READ_ONCE(rz_fd_reboot_required)) return -EBUSY;
 
-    if (rz_arm64_hook_resolve_ops(&rz_fd_hook_ops) == 0) {
+    if (!rz_fd_inflight_pcpu)
+        rz_fd_inflight_pcpu = alloc_percpu(struct rz_fd_inflight_pcpu);
+
+    if (rz_fd_inflight_pcpu && rz_arm64_hook_resolve_ops(&rz_fd_hook_ops) == 0) {
         addr = rz_fd_resolve_proc_fd_link();
         if (addr &&
             rz_arm64_hook_install(&rz_fd_link_hook, &rz_fd_hook_ops, addr,
@@ -991,6 +999,11 @@ void rz_fd_hide_exit(void) {
     rz_fd_clear_all();
     rcu_barrier();
     flush_work(&rz_fd_free_work);
+    if (!READ_ONCE(rz_fd_reboot_required) && !rz_fd_inline_active &&
+        rz_fd_inflight_pcpu) {
+        free_percpu(rz_fd_inflight_pcpu);
+        rz_fd_inflight_pcpu = NULL;
+    }
 
     rz_pr_info("rezygisk_fd_hide: unloaded\n");
 }

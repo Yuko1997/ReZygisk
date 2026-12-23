@@ -107,8 +107,7 @@ bool rz_mg_reboot_required;
 enum rz_unmount_mode_kind rz_mg_unmount_mode = RZ_UMOUNT_NONE;
 bool rz_mg_profile_required;
 
-DEFINE_PER_CPU(u64, rz_mg_inflight_inc_pcpu);
-DEFINE_PER_CPU(u64, rz_mg_inflight_dec_pcpu);
+struct rz_mg_inflight_pcpu __percpu *rz_mg_inflight_pcpu;
 atomic_t rz_mg_tw_inflight = ATOMIC_INIT(0);
 
 static atomic64_t rz_lock_checks = ATOMIC64_INIT(0);
@@ -346,6 +345,11 @@ int rz_mnt_guard_init(void) {
     ret = rz_compat_mnt_init();
     if (ret) return ret;
 
+    if (!rz_mg_inflight_pcpu) {
+        rz_mg_inflight_pcpu = alloc_percpu(struct rz_mg_inflight_pcpu);
+        if (!rz_mg_inflight_pcpu) return -ENOMEM;
+    }
+
     ret = rz_mg_resolve_symbols(&copy_mnt_addr, &setuid_addr, &setuid_target,
                                 &setuid_is_cap);
     if (ret) {
@@ -412,8 +416,14 @@ void rz_mnt_guard_exit(void) {
         rcu_barrier();
     }
 
-    if (!inflight_left)
+    if (!inflight_left) {
         rz_mg_hooks_free(setuid_live, copy_live);
+        if (!setuid_live && !copy_live && !READ_ONCE(rz_mg_reboot_required) &&
+            rz_mg_inflight_pcpu) {
+            free_percpu(rz_mg_inflight_pcpu);
+            rz_mg_inflight_pcpu = NULL;
+        }
+    }
     rz_active = false;
     rz_pr_info("rezygisk_mnt_guard: unloaded (reboot_required=%u)\n",
                READ_ONCE(rz_mg_reboot_required) ? 1 : 0);

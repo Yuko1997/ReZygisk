@@ -143,11 +143,15 @@ extern bool rz_mg_state_error;
 extern struct rz_guard_syms rz_mg_syms;
 extern atomic_t rz_mg_tw_inflight;
 
-DECLARE_PER_CPU(u64, rz_mg_inflight_inc_pcpu);
-DECLARE_PER_CPU(u64, rz_mg_inflight_dec_pcpu);
+struct rz_mg_inflight_pcpu {
+    u64 inc;
+    u64 dec;
+};
+
+extern struct rz_mg_inflight_pcpu __percpu *rz_mg_inflight_pcpu;
 
 static inline void rz_mg_inflight_inc(void) {
-    this_cpu_inc(rz_mg_inflight_inc_pcpu);
+    if (likely(rz_mg_inflight_pcpu)) this_cpu_inc(rz_mg_inflight_pcpu->inc);
 }
 
 static inline void rz_mg_inflight_dec(void) {
@@ -157,7 +161,7 @@ static inline void rz_mg_inflight_dec(void) {
      * also counting the corresponding inc.
      */
     smp_wmb();
-    this_cpu_inc(rz_mg_inflight_dec_pcpu);
+    if (likely(rz_mg_inflight_pcpu)) this_cpu_inc(rz_mg_inflight_pcpu->dec);
 }
 
 /*
@@ -170,11 +174,12 @@ static inline long rz_mg_inflight_sum(void) {
     u64 decs = 0, incs = 0;
     int cpu;
 
+    if (!rz_mg_inflight_pcpu) return 0L;
     for_each_possible_cpu(cpu)
-        decs += READ_ONCE(*per_cpu_ptr(&rz_mg_inflight_dec_pcpu, cpu));
+        decs += READ_ONCE(per_cpu_ptr(rz_mg_inflight_pcpu, cpu)->dec);
     smp_rmb();
     for_each_possible_cpu(cpu)
-        incs += READ_ONCE(*per_cpu_ptr(&rz_mg_inflight_inc_pcpu, cpu));
+        incs += READ_ONCE(per_cpu_ptr(rz_mg_inflight_pcpu, cpu)->inc);
     return (incs > decs) ? (long)(incs - decs) : 0L;
 }
 

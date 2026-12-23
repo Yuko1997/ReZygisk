@@ -67,8 +67,12 @@ static atomic64_t rz_mountinfo_remap_calls = ATOMIC64_INIT(0);
 static atomic64_t rz_mountinfo_remap_rewrites = ATOMIC64_INIT(0);
 static atomic64_t rz_mountinfo_gap_collisions = ATOMIC64_INIT(0);
 static DEFINE_MUTEX(rz_mountinfo_probe_lock);
-static DEFINE_PER_CPU(u64, rz_mi_inflight_inc_pcpu);
-static DEFINE_PER_CPU(u64, rz_mi_inflight_dec_pcpu);
+struct rz_mi_inflight_pcpu {
+    u64 inc;
+    u64 dec;
+};
+
+static struct rz_mi_inflight_pcpu __percpu *rz_mi_inflight_pcpu;
 static struct rz_inline_hook rz_show_mountinfo_hook = {
     .label = "show_mountinfo",
 };
@@ -82,24 +86,25 @@ RZ_BENCH_DEFINE(rz_mnt_show_bench);
 typedef int (*rz_show_mountinfo_fn)(struct seq_file *m, struct vfsmount *mnt);
 
 static inline void rz_mi_inflight_inc(void) {
-    this_cpu_inc(rz_mi_inflight_inc_pcpu);
+    this_cpu_inc(rz_mi_inflight_pcpu->inc);
 }
 
 static inline void rz_mi_inflight_dec(void) {
     /* Pair with smp_rmb() in rz_mi_inflight_sum() so dec never leads inc. */
     smp_wmb();
-    this_cpu_inc(rz_mi_inflight_dec_pcpu);
+    this_cpu_inc(rz_mi_inflight_pcpu->dec);
 }
 
 static inline long rz_mi_inflight_sum(void) {
     u64 decs = 0, incs = 0;
     int cpu;
 
+    if (!rz_mi_inflight_pcpu) return 0L;
     for_each_possible_cpu(cpu)
-        decs += READ_ONCE(*per_cpu_ptr(&rz_mi_inflight_dec_pcpu, cpu));
+        decs += READ_ONCE(per_cpu_ptr(rz_mi_inflight_pcpu, cpu)->dec);
     smp_rmb();
     for_each_possible_cpu(cpu)
-        incs += READ_ONCE(*per_cpu_ptr(&rz_mi_inflight_inc_pcpu, cpu));
+        incs += READ_ONCE(per_cpu_ptr(rz_mi_inflight_pcpu, cpu)->inc);
     return (incs > decs) ? (long)(incs - decs) : 0L;
 }
 
@@ -798,8 +803,11 @@ static bool rz_mi_register_show_locked(void) {
 
     if (READ_ONCE(rz_mg_reboot_required)) return false;
 
+    if (!rz_mi_inflight_pcpu)
+        rz_mi_inflight_pcpu = alloc_percpu(struct rz_mi_inflight_pcpu);
+
     rz_mg_fill_hook_ops(&rz_mi_hook_ops);
-    addr = rz_mg_resolve("show_mountinfo");
+    addr = rz_mi_inflight_pcpu ? rz_mg_resolve("show_mountinfo") : 0;
     if (addr) {
         char name[128];
 
@@ -947,6 +955,11 @@ void rz_mg_mountinfo_unregister_probes(void) {
         rz_ns_free_probe_sym = "none";
     }
     if (rz_mountinfo_probes_active) rz_mi_unregister_show_locked();
+    if (!rz_mountinfo_inline_active && !READ_ONCE(rz_mg_reboot_required) &&
+        rz_mi_inflight_pcpu) {
+        free_percpu(rz_mi_inflight_pcpu);
+        rz_mi_inflight_pcpu = NULL;
+    }
     mutex_unlock(&rz_mountinfo_probe_lock);
 }
 
