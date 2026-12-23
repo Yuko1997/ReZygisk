@@ -1,244 +1,121 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * GKI 5.15 / 6.6 symbol compatibility and __nocfi indirect-call wrappers.
- */
+/* GKI 5.15 / 6.6 symbol compatibility and __nocfi indirect-call wrappers. */
 
-#include <linux/anon_inodes.h>
-#include <linux/compiler.h>
 #include <linux/cred.h>
 #include <linux/dcache.h>
 #include <linux/file.h>
-#include <linux/fs.h>
-#include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/path.h>
-#include <linux/sched.h>
 #include <linux/srcu.h>
-#include <linux/stop_machine.h>
-#include <linux/uaccess.h>
 #include <linux/version.h>
 
 #include "rz_kernel.h"
 
-typedef int (*rz_anon_inode_getfd_fn)(const char *,
-                                      const struct file_operations *, void *,
-                                      int);
-typedef int (*rz_close_fd_fn)(unsigned int);
-typedef long (*rz_copy_from_kernel_nofault_fn)(void *, const void *, size_t);
-typedef char *(*rz_dentry_path_raw_fn)(struct dentry *, char *, int);
-typedef const struct cred *(*rz_get_task_cred_fn)(struct task_struct *);
-typedef void (*rz_put_cred_fn)(struct cred *);
-typedef void (*rz_path_put_fn)(const struct path *);
-typedef struct socket *(*rz_sock_from_file_fn)(struct file *);
-typedef int (*rz_stop_machine_fn)(int (*)(void *), void *,
-                                  const struct cpumask *);
+static struct {
+	int (*anon_inode_getfd)(const char *, const struct file_operations *, void *, int);
+	int (*close_fd)(unsigned int);
+	struct srcu_struct *tracepoint_srcu;
+	long (*copy_from_kernel_nofault)(void *, const void *, size_t);
+	char *(*dentry_path_raw)(struct dentry *, char *, int);
+	const struct cred *(*get_task_cred)(struct task_struct *);
+	void (*put_cred)(struct cred *);
+	void (*path_put)(const struct path *);
+	struct socket *(*sock_from_file)(struct file *);
+	int (*stop_machine)(int (*)(void *), void *, const struct cpumask *);
+	int (*task_work_add)(struct task_struct *, struct callback_head *, enum task_work_notify_mode);
+} rz_c;
 
-static unsigned long rz_anon_inode_getfd_addr;
-static unsigned long rz_close_fd_addr;
-static unsigned long rz_tracepoint_srcu_addr;
-static unsigned long rz_copy_from_kernel_nofault_addr;
-static unsigned long rz_dentry_path_raw_addr;
-static unsigned long rz_get_task_cred_addr;
-static unsigned long rz_put_cred_addr;
-static unsigned long rz_path_put_addr;
-static unsigned long rz_sock_from_file_addr;
-static unsigned long rz_stop_machine_addr;
 static DEFINE_MUTEX(rz_compat_lock);
 
-static int rz_compat_require(unsigned long *addr, const char *symbol) {
-    unsigned long resolved;
+static int rz_need(void *slot, const char *name) {
+	unsigned long addr;
 
-    if (READ_ONCE(*addr)) return 0;
-
-    mutex_lock(&rz_compat_lock);
-    if (!*addr) *addr = rz_kallsyms_lookup(symbol);
-    resolved = READ_ONCE(*addr);
-    mutex_unlock(&rz_compat_lock);
-
-    if (!resolved) {
-        rz_pr_err("rezygisk_compat: cannot resolve %s\n", symbol);
-        return -ENOENT;
-    }
-    return 0;
+	memcpy(&addr, slot, sizeof(addr));
+	if (addr) return 0;
+	mutex_lock(&rz_compat_lock);
+	memcpy(&addr, slot, sizeof(addr));
+	if (!addr) { addr = rz_kallsyms_lookup(name); memcpy(slot, &addr, sizeof(addr)); }
+	mutex_unlock(&rz_compat_lock);
+	return addr ? 0 : -ENOENT;
 }
 
-int rz_compat_lifecycle_init(void) {
-    int ret;
+int rz_compat_init_mask(u32 mask) {
+	static const struct { u32 bit; void *slot; const char *name; } tbl[] = {
+		{ RZ_SYM_ANON_FD, &rz_c.anon_inode_getfd, "anon_inode_getfd" },
+		{ RZ_SYM_CLOSE_FD, &rz_c.close_fd, "close_fd" },
+		{ RZ_SYM_TP_SRCU, &rz_c.tracepoint_srcu, "tracepoint_srcu" },
+		{ RZ_SYM_COPY_NF, &rz_c.copy_from_kernel_nofault, "copy_from_kernel_nofault" },
+		{ RZ_SYM_DENTRY_P, &rz_c.dentry_path_raw, "dentry_path_raw" },
+		{ RZ_SYM_CRED, &rz_c.get_task_cred, "get_task_cred" },
+		{ RZ_SYM_CRED, &rz_c.put_cred, "__put_cred" },
+		{ RZ_SYM_PATH_PUT, &rz_c.path_put, "path_put" },
+		{ RZ_SYM_SOCK_FILE, &rz_c.sock_from_file, "sock_from_file" },
+		{ RZ_SYM_STOP_MACH, &rz_c.stop_machine, "stop_machine" },
+		{ RZ_SYM_TW_ADD, &rz_c.task_work_add, "task_work_add" },
+	};
+	size_t i;
+	int ret;
 
-    ret = rz_compat_require(&rz_anon_inode_getfd_addr, "anon_inode_getfd");
-    if (ret) return ret;
-    return rz_compat_require(&rz_tracepoint_srcu_addr, "tracepoint_srcu");
+	for (i = 0; i < ARRAY_SIZE(tbl); i++)
+		if ((mask & tbl[i].bit) && (ret = rz_need(tbl[i].slot, tbl[i].name))) return ret;
+	return 0;
 }
 
 void rz_compat_tracepoint_synchronize_unregister(void) {
-    unsigned long srcu_addr = READ_ONCE(rz_tracepoint_srcu_addr);
+	struct srcu_struct *srcu = READ_ONCE(rz_c.tracepoint_srcu);
 
-    if (srcu_addr) synchronize_srcu((struct srcu_struct *)srcu_addr);
-    synchronize_rcu();
+	if (srcu) synchronize_srcu(srcu);
+	synchronize_rcu();
 }
 
-int rz_compat_mnt_init(void) {
-    int ret;
-
-    ret = rz_compat_require(&rz_copy_from_kernel_nofault_addr,
-                            "copy_from_kernel_nofault");
-    if (ret) return ret;
-    ret = rz_compat_require(&rz_dentry_path_raw_addr, "dentry_path_raw");
-    if (ret) return ret;
-    return rz_compat_require(&rz_stop_machine_addr, "stop_machine");
+int __nocfi rz_compat_close_fd(int fd) {
+	return fd < 0 ? -EBADF : (rz_c.close_fd ? rz_c.close_fd((unsigned int)fd) : -ENOENT);
 }
 
-int rz_compat_fd_init(void) {
-    int ret;
-
-    ret = rz_compat_require(&rz_path_put_addr, "path_put");
-    if (ret) return ret;
-    ret = rz_compat_require(&rz_get_task_cred_addr, "get_task_cred");
-    if (ret) return ret;
-    ret = rz_compat_require(&rz_put_cred_addr, "__put_cred");
-    if (ret) return ret;
-    return rz_compat_require(&rz_sock_from_file_addr, "sock_from_file");
+int __nocfi rz_compat_anon_inode_getfd(const char *n, const struct file_operations *f, void *p, int fl) {
+	if (!READ_ONCE(rz_c.anon_inode_getfd) && rz_need(&rz_c.anon_inode_getfd, "anon_inode_getfd"))
+		return -ENOENT;
+	return rz_c.anon_inode_getfd(n, f, p, fl);
 }
 
-int rz_compat_hook_init(void) {
-    int ret;
-
-    ret = rz_compat_require(&rz_copy_from_kernel_nofault_addr,
-                            "copy_from_kernel_nofault");
-    if (ret) return ret;
-    return rz_compat_require(&rz_stop_machine_addr, "stop_machine");
+int __nocfi rz_compat_copy_from_kernel_nofault(void *d, const void *s, size_t sz) {
+	return rz_c.copy_from_kernel_nofault ? (int)rz_c.copy_from_kernel_nofault(d, s, sz) : -ENOENT;
 }
 
-int rz_compat_uid_init(void) {
-    return rz_compat_hook_init();
+char *__nocfi rz_compat_dentry_path_raw(struct dentry *d, char *b, int n) {
+	return rz_c.dentry_path_raw ? rz_c.dentry_path_raw(d, b, n) : ERR_PTR(-ENOENT);
 }
 
-int rz_compat_ctl_init(void) {
-    return rz_compat_require(&rz_close_fd_addr, "close_fd");
+const struct cred *__nocfi rz_compat_get_task_cred(struct task_struct *t) {
+	return rz_c.get_task_cred ? rz_c.get_task_cred(t) : NULL;
 }
 
-static int __nocfi rz_call_close_fd(unsigned long fn_addr, unsigned int fd) {
-    return ((rz_close_fd_fn)fn_addr)(fd);
-}
+void __nocfi rz_compat_put_cred(const struct cred *cred) {
+	bool rel;
 
-int rz_compat_close_fd(int fd) {
-    unsigned long fn_addr = READ_ONCE(rz_close_fd_addr);
-
-    if (fd < 0) return -EBADF;
-    if (!fn_addr) return -ENOENT;
-    return rz_call_close_fd(fn_addr, (unsigned int)fd);
-}
-
-static int __nocfi rz_call_anon_inode_getfd(unsigned long fn_addr,
-                                            const char *name,
-                                            const struct file_operations *fops,
-                                            void *priv, int flags) {
-    return ((rz_anon_inode_getfd_fn)fn_addr)(name, fops, priv, flags);
-}
-
-int rz_compat_anon_inode_getfd(const char *name,
-                               const struct file_operations *fops, void *priv,
-                               int flags) {
-    unsigned long fn_addr = READ_ONCE(rz_anon_inode_getfd_addr);
-
-    if (!fn_addr) {
-        if (rz_compat_require(&rz_anon_inode_getfd_addr, "anon_inode_getfd"))
-            return -ENOENT;
-        fn_addr = READ_ONCE(rz_anon_inode_getfd_addr);
-    }
-    return rz_call_anon_inode_getfd(fn_addr, name, fops, priv, flags);
-}
-
-static long __nocfi rz_call_copy_from_kernel_nofault(unsigned long fn_addr,
-                                                     void *dst, const void *src,
-                                                     size_t size) {
-    return ((rz_copy_from_kernel_nofault_fn)fn_addr)(dst, src, size);
-}
-
-int rz_compat_copy_from_kernel_nofault(void *dst, const void *src,
-                                       size_t size) {
-    unsigned long fn_addr = READ_ONCE(rz_copy_from_kernel_nofault_addr);
-
-    if (!fn_addr) return -ENOENT;
-    return (int)rz_call_copy_from_kernel_nofault(fn_addr, dst, src, size);
-}
-
-static char *__nocfi rz_call_dentry_path_raw(unsigned long fn_addr,
-                                             struct dentry *dentry, char *buf,
-                                             int buflen) {
-    return ((rz_dentry_path_raw_fn)fn_addr)(dentry, buf, buflen);
-}
-
-char *rz_compat_dentry_path_raw(struct dentry *dentry, char *buf, int buflen) {
-    unsigned long fn_addr = READ_ONCE(rz_dentry_path_raw_addr);
-
-    if (!fn_addr) return ERR_PTR(-ENOENT);
-    return rz_call_dentry_path_raw(fn_addr, dentry, buf, buflen);
-}
-
-static const struct cred *__nocfi rz_call_get_task_cred(unsigned long fn_addr,
-                                                        struct task_struct *task) {
-    return ((rz_get_task_cred_fn)fn_addr)(task);
-}
-
-const struct cred *rz_compat_get_task_cred(struct task_struct *task) {
-    unsigned long fn_addr = READ_ONCE(rz_get_task_cred_addr);
-
-    if (!fn_addr) return NULL;
-    return rz_call_get_task_cred(fn_addr, task);
-}
-
-static void __nocfi rz_call_put_cred(unsigned long fn_addr, struct cred *cred) {
-    ((rz_put_cred_fn)fn_addr)(cred);
-}
-
-void rz_compat_put_cred(const struct cred *cred) {
-    unsigned long fn_addr = READ_ONCE(rz_put_cred_addr);
-    bool release;
-
-    if (!cred || WARN_ON_ONCE(!fn_addr)) return;
+	if (!cred || WARN_ON_ONCE(!rz_c.put_cred)) return;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
-    release = atomic_dec_and_test(&((struct cred *)cred)->usage);
+	rel = atomic_dec_and_test(&((struct cred *)cred)->usage);
 #else
-    release = atomic_long_dec_and_test(&((struct cred *)cred)->usage);
+	rel = atomic_long_dec_and_test(&((struct cred *)cred)->usage);
 #endif
-    if (release) rz_call_put_cred(fn_addr, (struct cred *)cred);
+	if (rel) rz_c.put_cred((struct cred *)cred);
 }
 
-static void __nocfi rz_call_path_put(unsigned long fn_addr,
-                                     const struct path *path) {
-    ((rz_path_put_fn)fn_addr)(path);
+void __nocfi rz_compat_path_put(const struct path *p) {
+	if (p && rz_c.path_put) rz_c.path_put(p);
 }
 
-void rz_compat_path_put(const struct path *path) {
-    unsigned long fn_addr = READ_ONCE(rz_path_put_addr);
-
-    if (path && fn_addr) rz_call_path_put(fn_addr, path);
+struct socket *__nocfi rz_compat_sock_from_file(struct file *f) {
+	return rz_c.sock_from_file ? rz_c.sock_from_file(f) : NULL;
 }
 
-static struct socket *__nocfi rz_call_sock_from_file(unsigned long fn_addr,
-                                                     struct file *file) {
-    return ((rz_sock_from_file_fn)fn_addr)(file);
+int __nocfi rz_compat_stop_machine(int (*fn)(void *), void *d, const struct cpumask *c) {
+	return rz_c.stop_machine ? rz_c.stop_machine(fn, d, c) : -ENOENT;
 }
 
-struct socket *rz_compat_sock_from_file(struct file *file) {
-    unsigned long fn_addr = READ_ONCE(rz_sock_from_file_addr);
-
-    if (!fn_addr) return NULL;
-    return rz_call_sock_from_file(fn_addr, file);
-}
-
-static int __nocfi rz_call_stop_machine(unsigned long fn_addr,
-                                        int (*fn)(void *), void *data,
-                                        const struct cpumask *cpus) {
-    return ((rz_stop_machine_fn)fn_addr)(fn, data, cpus);
-}
-
-int rz_compat_stop_machine(int (*fn)(void *), void *data,
-                           const struct cpumask *cpus) {
-    unsigned long fn_addr = READ_ONCE(rz_stop_machine_addr);
-
-    if (!fn_addr) return -ENOENT;
-    return rz_call_stop_machine(fn_addr, fn, data, cpus);
+int __nocfi rz_compat_task_work_add(struct task_struct *t, struct callback_head *w,
+				    enum task_work_notify_mode m) {
+	return rz_c.task_work_add ? rz_c.task_work_add(t, w, m) : -ENOENT;
 }

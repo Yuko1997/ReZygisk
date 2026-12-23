@@ -2,11 +2,7 @@ obj-m := rezygisk_kernel.o
 
 rezygisk_kernel-y := rz_kernel_main.o rz_compat.o rz_ctl.o \
                      rz_module_hide.o rz_lifecycle.o \
-                     rz_arm64_hook.o \
-                     mnt_guard/rz_mg_syms.o mnt_guard/rz_mg_policy.o \
-                     mnt_guard/rz_mg_mountinfo.o mnt_guard/rz_mg_normalize.o \
-                     mnt_guard/rz_mg_pending.o mnt_guard/rz_mg_native_ns.o \
-                     mnt_guard/rz_mg_hooks.o rz_mnt_guard.o \
+                     rz_arm64_hook.o rz_mnt_guard.o rz_mnt_mountinfo.o \
                      rz_inject.o rz_fd_hide.o rz_uid_hide.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
@@ -19,10 +15,6 @@ ccflags-y += -I$(srctree)/fs -I$(M) -I$(M)/include
 
 ifeq ($(RZ_STEALTH),1)
 ccflags-y += -DRZ_STEALTH=1
-endif
-
-ifeq ($(RZ_BENCH_STATS),1)
-ccflags-y += -DRZ_BENCH_STATS=1
 endif
 
 all:
