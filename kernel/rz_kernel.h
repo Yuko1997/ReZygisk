@@ -80,6 +80,7 @@ u32 rz_feature_caps(void);
 int rz_compat_lifecycle_init(void);
 void rz_compat_tracepoint_synchronize_unregister(void);
 int rz_compat_mnt_init(void);
+int rz_compat_hook_init(void);
 int rz_compat_fd_init(void);
 int rz_compat_uid_init(void);
 int rz_compat_ctl_init(void);

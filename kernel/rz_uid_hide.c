@@ -100,6 +100,9 @@ struct rz_uid_rule_index {
     struct work_struct free_work;
     bool wildcard_all;
     unsigned int rule_count;
+    u64 wt_bloom;
+    u64 wc_bloom;
+    u64 ex_bloom;
     struct rz_uid_u32_table wildcard_target; /* target == 0, key = caller_uid */
     struct rz_uid_u32_table wildcard_caller; /* caller == 0, key = target_uid */
     struct rz_uid_u64_table exact;           /* key = (caller << 32) | target */
@@ -332,6 +335,14 @@ static inline u64 rz_uid_pack_pair(uid_t caller_uid, uid_t target_uid) {
     return ((u64)caller_uid << 32) | (u64)target_uid;
 }
 
+static inline u64 rz_uid_bloom_bit32(u32 key) {
+    return 1ULL << hash_32(key, 6);
+}
+
+static inline u64 rz_uid_bloom_bit64(u64 key) {
+    return 1ULL << hash_64(key, 6);
+}
+
 static int rz_uid_u32_table_insert(struct rz_uid_u32_table *tbl, u32 key) {
     unsigned int slot = hash_32(key, tbl->bits);
     unsigned int step;
@@ -497,14 +508,20 @@ static struct rz_uid_rule_index *rz_uid_build_index_locked(void) {
         uid_t c = rz_rules[i].caller_uid;
         uid_t t = rz_rules[i].target_uid;
 
-        if (c == 0 && t == 0)
+        if (c == 0 && t == 0) {
             continue;
-        else if (t == 0)
+        } else if (t == 0) {
+            idx->wt_bloom |= rz_uid_bloom_bit32(c);
             err = rz_uid_u32_table_insert(&idx->wildcard_target, c);
-        else if (c == 0)
+        } else if (c == 0) {
+            idx->wc_bloom |= rz_uid_bloom_bit32(t);
             err = rz_uid_u32_table_insert(&idx->wildcard_caller, t);
-        else
-            err = rz_uid_u64_table_insert(&idx->exact, rz_uid_pack_pair(c, t));
+        } else {
+            u64 pair = rz_uid_pack_pair(c, t);
+
+            idx->ex_bloom |= rz_uid_bloom_bit64(pair);
+            err = rz_uid_u64_table_insert(&idx->exact, pair);
+        }
         if (err) goto err_free;
     }
 
@@ -534,17 +551,21 @@ static int rz_uid_publish_index_locked(void) {
 
 static inline bool rz_uid_rule_index_match(const struct rz_uid_rule_index *idx,
                                            uid_t caller_uid, uid_t target_uid) {
+    u64 pair;
+
     if (idx->wildcard_all) return true;
-    if (idx->wildcard_target.keys &&
+    if ((idx->wt_bloom & rz_uid_bloom_bit32(caller_uid)) &&
         rz_uid_u32_table_contains(&idx->wildcard_target, caller_uid))
         return true;
-    if (idx->wildcard_caller.keys &&
+    if ((idx->wc_bloom & rz_uid_bloom_bit32(target_uid)) &&
         rz_uid_u32_table_contains(&idx->wildcard_caller, target_uid))
         return true;
-    if (idx->exact.keys &&
-        rz_uid_u64_table_contains(&idx->exact,
-                                  rz_uid_pack_pair(caller_uid, target_uid)))
-        return true;
+    if (idx->ex_bloom) {
+        pair = rz_uid_pack_pair(caller_uid, target_uid);
+        if ((idx->ex_bloom & rz_uid_bloom_bit64(pair)) &&
+            rz_uid_u64_table_contains(&idx->exact, pair))
+            return true;
+    }
     return false;
 }
 

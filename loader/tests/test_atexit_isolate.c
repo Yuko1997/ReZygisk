@@ -382,6 +382,36 @@ static void test_thread_dtor_refcount_and_resident_reset(void) {
   assert(!csoloader_atexit_requires_resident());
 }
 
+static void test_atexit_range_and_resident_check(void) {
+  reset_test_state();
+  uint8_t mod_buf[128] = { 0 };
+  uint8_t other_buf[64] = { 0 };
+
+  assert(!rz_atexit_range_has_atexit(mod_buf, sizeof(mod_buf)));
+  assert(!rz_atexit_range_has_callback(mod_buf, sizeof(mod_buf)));
+  assert(!csoloader_atexit_requires_resident());
+
+  /* Plain __cxa_atexit entry in mod_buf marks range and resident active. */
+  assert(rz_cxa_atexit(record_cb, (void *)(intptr_t)7, &mod_buf[16]) == 0);
+  assert(rz_atexit_range_has_atexit(mod_buf, sizeof(mod_buf)));
+  assert(rz_atexit_range_has_callback(mod_buf, sizeof(mod_buf)));
+  assert(!rz_atexit_range_has_atexit(other_buf, sizeof(other_buf)));
+  assert(csoloader_atexit_requires_resident());
+
+  /* fn-address match works even when dso == NULL. */
+  assert(rz_cxa_atexit(range_cb_1, (void *)(intptr_t)8, NULL) == 0);
+  assert(rz_atexit_range_has_atexit((void *)(uintptr_t)range_cb_1, 16));
+  assert(rz_atexit_range_has_callback((void *)(uintptr_t)range_cb_1, 16));
+
+  /* Dropping both entries clears the resident requirement. */
+  rz_atexit_drop_range(mod_buf, sizeof(mod_buf));
+  assert(!rz_atexit_range_has_atexit(mod_buf, sizeof(mod_buf)));
+  assert(csoloader_atexit_requires_resident());
+  rz_atexit_drop_range((void *)(uintptr_t)range_cb_1, 16);
+  assert(!rz_atexit_range_has_callback((void *)(uintptr_t)range_cb_1, 16));
+  assert(!csoloader_atexit_requires_resident());
+}
+
 int main(void) {
   test_zero_one_ten_reverse_order();
   test_dso_matching_and_null_finalize();
@@ -392,6 +422,7 @@ int main(void) {
   test_multithread_registration();
   test_oom_and_capacity_fallback();
   test_thread_dtor_refcount_and_resident_reset();
+  test_atexit_range_and_resident_check();
 
   printf("All atexit_isolate host tests passed!\n");
   return 0;

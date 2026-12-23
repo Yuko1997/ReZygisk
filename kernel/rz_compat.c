@@ -101,13 +101,17 @@ int rz_compat_fd_init(void) {
     return rz_compat_require(&rz_sock_from_file_addr, "sock_from_file");
 }
 
-int rz_compat_uid_init(void) {
+int rz_compat_hook_init(void) {
     int ret;
 
     ret = rz_compat_require(&rz_copy_from_kernel_nofault_addr,
                             "copy_from_kernel_nofault");
     if (ret) return ret;
     return rz_compat_require(&rz_stop_machine_addr, "stop_machine");
+}
+
+int rz_compat_uid_init(void) {
+    return rz_compat_hook_init();
 }
 
 int rz_compat_ctl_init(void) {

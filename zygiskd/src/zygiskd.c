@@ -739,6 +739,12 @@ static uint32_t next_first_process_gen_locked(struct server_state *state) {
   return state->first_process_claim_gen;
 }
 
+static bool is_first_process_lease_expired_locked(const struct server_state *state, uint64_t now) {
+  return now == 0 || state->first_process_claim_ns == 0 ||
+         now < state->first_process_claim_ns ||
+         now - state->first_process_claim_ns >= FIRST_PROC_LEASE_TIMEOUT_NS;
+}
+
 static uint32_t claim_first_process(struct server_state *state) {
   if (__atomic_load_n(&state->first_process_state, __ATOMIC_ACQUIRE) == FIRST_PROC_DONE) {
     return 0;
@@ -752,9 +758,7 @@ static uint32_t claim_first_process(struct server_state *state) {
 
   uint64_t now = monotonic_ns();
   if (state->first_process_state == FIRST_PROC_CLAIMED &&
-      (now == 0 || state->first_process_claim_ns == 0 ||
-       now < state->first_process_claim_ns ||
-       now - state->first_process_claim_ns < FIRST_PROC_LEASE_TIMEOUT_NS)) {
+      !is_first_process_lease_expired_locked(state, now)) {
     pthread_mutex_unlock(&state->first_process_lock);
     return 0;
   }
@@ -766,7 +770,7 @@ static uint32_t claim_first_process(struct server_state *state) {
   return gen;
 }
 
-static uint32_t prepare_first_process_confirm(struct server_state *state) {
+static uint32_t prepare_first_process_confirm(struct server_state *state, uint32_t req_claim_gen) {
   if (__atomic_load_n(&state->first_process_state, __ATOMIC_ACQUIRE) == FIRST_PROC_DONE) {
     return 0;
   }
@@ -777,8 +781,24 @@ static uint32_t prepare_first_process_confirm(struct server_state *state) {
     return 0;
   }
 
+  uint64_t now = monotonic_ns();
+  if (state->first_process_state == FIRST_PROC_CLAIMED) {
+    /* Keep the active lease intact when another process already holds it;
+       only the holder (matching req_claim_gen) may refresh and confirm it,
+       unless the existing lease has timed out. */
+    if (req_claim_gen != 0 && state->first_process_claim_gen == req_claim_gen) {
+      state->first_process_claim_ns = now;
+      pthread_mutex_unlock(&state->first_process_lock);
+      return req_claim_gen;
+    }
+    if (!is_first_process_lease_expired_locked(state, now)) {
+      pthread_mutex_unlock(&state->first_process_lock);
+      return 0;
+    }
+  }
+
   uint32_t gen = next_first_process_gen_locked(state);
-  state->first_process_claim_ns = monotonic_ns();
+  state->first_process_claim_ns = now;
   __atomic_store_n(&state->first_process_state, FIRST_PROC_CLAIMED, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&state->first_process_lock);
   return gen;
@@ -797,11 +817,11 @@ static void release_first_process(struct server_state *state, uint32_t gen) {
 }
 
 static void finish_first_process(struct server_state *state, uint32_t gen) {
+  if (gen == 0) return;
+
   pthread_mutex_lock(&state->first_process_lock);
-  if (state->first_process_state != FIRST_PROC_DONE &&
-      (gen == 0 ||
-       (state->first_process_state == FIRST_PROC_CLAIMED &&
-        state->first_process_claim_gen == gen))) {
+  if (state->first_process_state == FIRST_PROC_CLAIMED &&
+      state->first_process_claim_gen == gen) {
     state->first_process_claim_ns = 0;
     __atomic_store_n(&state->first_process_state, FIRST_PROC_DONE, __ATOMIC_RELEASE);
   }
@@ -941,10 +961,16 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 
       ret = write_uint32_t(client_fd, flags);
-      if (first_claim_gen != 0 && ret != (ssize_t)sizeof(flags)) {
+      if (ret != (ssize_t)sizeof(flags)) {
         release_first_process(state, first_claim_gen);
+        ASSURE_SIZE_WRITE("GetProcessFlags", "flags", ret, sizeof(flags), break);
       }
-      ASSURE_SIZE_WRITE("GetProcessFlags", "flags", ret, sizeof(flags), break);
+
+      ret = write_uint32_t(client_fd, first_claim_gen);
+      if (ret != (ssize_t)sizeof(first_claim_gen)) {
+        release_first_process(state, first_claim_gen);
+        ASSURE_SIZE_WRITE("GetProcessFlags", "first_claim_gen", ret, sizeof(first_claim_gen), break);
+      }
       break;
     }
     case GetInfo: {
@@ -1187,6 +1213,10 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       ret = read_uint8_t(client_fd, &dry_run);
       ASSURE_SIZE_READ("UpdateMountNamespace", "dry_run", ret, sizeof(dry_run), break);
 
+      uint32_t req_claim_gen = 0;
+      ret = read_uint32_t(client_fd, &req_claim_gen);
+      ASSURE_SIZE_READ("UpdateMountNamespace", "req_claim_gen", ret, sizeof(req_claim_gen), break);
+
       uint32_t our_pid = (uint32_t)getpid();
       ret = write_uint32_t(client_fd, our_pid);
       ASSURE_SIZE_WRITE("UpdateMountNamespace", "our_pid", ret, sizeof(our_pid), break);
@@ -1204,14 +1234,10 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 
       uint32_t confirm_gen = 0;
-      if ((enum MountNamespaceState)mns_state == Clean) {
-        if (dry_run) {
-          /* dry_run captures the reference clean ns snapshot without switching
-             the caller's ns; once saved, first_process setup is complete. */
-          finish_first_process(state, 0);
-        } else {
-          confirm_gen = prepare_first_process_confirm(state);
-        }
+      if ((enum MountNamespaceState)mns_state == Clean && !dry_run) {
+        /* Only mark first_process DONE after a real Clean namespace switch is
+           confirmed by the lease holder via ConfirmFirstProcess(gen, 1). */
+        confirm_gen = prepare_first_process_confirm(state, req_claim_gen);
       }
 
       ret = write_uint32_t(client_fd, (uint32_t)ns_fd);

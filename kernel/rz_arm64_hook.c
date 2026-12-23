@@ -11,12 +11,107 @@
 #include <linux/cpumask.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
+#include <linux/kprobes.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/string.h>
 #include <asm/barrier.h>
 
 #include "rz_arm64_hook.h"
 #include "rz_kernel.h"
+
+typedef void (*rz_hook_sync_rcu_tasks_fn)(void);
+
+static DEFINE_MUTEX(rz_hook_ops_lock);
+static struct rz_arm64_hook_ops rz_cached_hook_ops;
+static rz_hook_sync_rcu_tasks_fn rz_cached_sync_rcu_tasks;
+static bool rz_cached_hook_ops_ready;
+static bool rz_cached_sync_rcu_tasks_probed;
+
+static unsigned long rz_hook_resolve_sym(const char *name) {
+    struct kprobe probe = {
+        .symbol_name = name,
+    };
+    unsigned long addr = rz_kallsyms_lookup(name);
+
+    if (addr) return addr;
+    if (register_kprobe(&probe)) return 0;
+    addr = (unsigned long)probe.addr;
+    unregister_kprobe(&probe);
+    return addr;
+}
+
+int rz_arm64_hook_resolve_ops(struct rz_arm64_hook_ops *ops) {
+    int ret;
+
+    if (!ops) return -EINVAL;
+
+    ret = rz_compat_hook_init();
+    if (ret) return ret;
+
+    mutex_lock(&rz_hook_ops_lock);
+    if (!rz_cached_hook_ops_ready) {
+        struct rz_arm64_hook_ops tmp = { 0 };
+
+        tmp.module_alloc = (void *(*)(unsigned long))rz_hook_resolve_sym(
+            "module_alloc");
+        tmp.module_memfree = (void (*)(void *))rz_hook_resolve_sym(
+            "module_memfree");
+        tmp.set_memory_rw = (int (*)(unsigned long, int))rz_hook_resolve_sym(
+            "set_memory_rw");
+        tmp.set_memory_ro = (int (*)(unsigned long, int))rz_hook_resolve_sym(
+            "set_memory_ro");
+        tmp.set_memory_x = (int (*)(unsigned long, int))rz_hook_resolve_sym(
+            "set_memory_x");
+        tmp.set_memory_nx = (int (*)(unsigned long, int))rz_hook_resolve_sym(
+            "set_memory_nx");
+        tmp.dcache_clean_inval_poc =
+            (void (*)(unsigned long, unsigned long))rz_hook_resolve_sym(
+                "dcache_clean_inval_poc");
+        tmp.icache_inval_pou =
+            (void (*)(unsigned long, unsigned long))rz_hook_resolve_sym(
+                "icache_inval_pou");
+        tmp.patch_text_nosync = (int (*)(void *, u32))rz_hook_resolve_sym(
+            "aarch64_insn_patch_text_nosync");
+        rz_cached_sync_rcu_tasks =
+            (rz_hook_sync_rcu_tasks_fn)rz_hook_resolve_sym(
+                "synchronize_rcu_tasks");
+        rz_cached_sync_rcu_tasks_probed = true;
+
+        if (!tmp.module_alloc || !tmp.module_memfree || !tmp.set_memory_rw ||
+            !tmp.set_memory_ro || !tmp.set_memory_x ||
+            !tmp.dcache_clean_inval_poc || !tmp.icache_inval_pou ||
+            !tmp.patch_text_nosync) {
+            mutex_unlock(&rz_hook_ops_lock);
+            return -ENOENT;
+        }
+        rz_cached_hook_ops = tmp;
+        rz_cached_hook_ops_ready = true;
+    }
+    *ops = rz_cached_hook_ops;
+    mutex_unlock(&rz_hook_ops_lock);
+    return 0;
+}
+
+void __nocfi rz_arm64_hook_sync_rcu_tasks(void) {
+    rz_hook_sync_rcu_tasks_fn fn;
+
+    mutex_lock(&rz_hook_ops_lock);
+    if (!rz_cached_sync_rcu_tasks_probed) {
+        rz_cached_sync_rcu_tasks =
+            (rz_hook_sync_rcu_tasks_fn)rz_hook_resolve_sym(
+                "synchronize_rcu_tasks");
+        rz_cached_sync_rcu_tasks_probed = true;
+    }
+    fn = rz_cached_sync_rcu_tasks;
+    mutex_unlock(&rz_hook_ops_lock);
+
+    if (fn)
+        fn();
+    else
+        synchronize_rcu();
+}
 
 static void *__nocfi rz_hook_module_alloc(const struct rz_arm64_hook_ops *ops,
                                           unsigned long size) {

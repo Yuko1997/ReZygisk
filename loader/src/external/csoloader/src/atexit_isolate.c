@@ -266,6 +266,25 @@ int rz_cxa_thread_atexit(void (*fn)(void *), void *arg, void *dso) {
   return 0;
 }
 
+bool rz_atexit_range_has_atexit(void *base, size_t size) {
+  if (!base || size == 0) return false;
+  if (__atomic_load_n(&g_atomic_count, __ATOMIC_ACQUIRE) == 0) return false;
+
+  uintptr_t lo = (uintptr_t)base;
+  bool found = false;
+
+  pthread_mutex_lock(&g_lock);
+  for (size_t i = 0; i < g_count; i++) {
+    if (addr_in_range((uintptr_t)g_entries[i].dso, lo, size) ||
+        addr_in_range((uintptr_t)g_entries[i].fn, lo, size)) {
+      found = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+  return found;
+}
+
 bool rz_atexit_range_has_thread_dtor(void *base, size_t size) {
   if (!base || size == 0) return false;
   if (__atomic_load_n(&g_thread_dtor_overflow, __ATOMIC_ACQUIRE)) return true;
@@ -286,6 +305,11 @@ bool rz_atexit_range_has_thread_dtor(void *base, size_t size) {
   return found;
 }
 
+bool rz_atexit_range_has_callback(void *base, size_t size) {
+  return rz_atexit_range_has_thread_dtor(base, size) ||
+         rz_atexit_range_has_atexit(base, size);
+}
+
 void csoloader_atexit_mark_resident(void) {
   __atomic_store_n(&g_atexit_requires_resident, true, __ATOMIC_RELEASE);
 }
@@ -293,7 +317,8 @@ void csoloader_atexit_mark_resident(void) {
 bool csoloader_atexit_requires_resident(void) {
   return __atomic_load_n(&g_atexit_requires_resident, __ATOMIC_ACQUIRE) ||
          __atomic_load_n(&g_thread_dtor_overflow, __ATOMIC_ACQUIRE) ||
-         __atomic_load_n(&g_thread_dtor_atomic_live_total, __ATOMIC_ACQUIRE) > 0;
+         __atomic_load_n(&g_thread_dtor_atomic_live_total, __ATOMIC_ACQUIRE) > 0 ||
+         __atomic_load_n(&g_atomic_count, __ATOMIC_ACQUIRE) > 0;
 }
 
 void rz_atexit_drop_range(void *base, size_t size) {

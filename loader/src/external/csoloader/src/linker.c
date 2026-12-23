@@ -434,7 +434,7 @@ bool linker_init(struct linker *linker, struct csoloader_elf *img) {
   return true;
 }
 
-static void _linker_unregister_tls_segment(struct loaded_dep *dep);
+static void _linker_detach_tls_segment(struct loaded_dep *dep, bool keep_tls);
 
 static void _linker_run_dependency_destructors(struct loaded_dep *dep) {
   if (!dep->img || !dep->is_manual_load) return;
@@ -451,15 +451,18 @@ static void _linker_release_dependency(struct linker *linker, int index, bool un
 
   void *dep_base = dep->img->base;
   size_t dep_map_size = dep->map_size;
+  bool has_live_cb = dep->is_manual_load && dep_map_size > 0 &&
+                     rz_atexit_range_has_callback(dep_base, dep_map_size);
+  bool keep_tls = (!unload && dep->is_manual_load) || has_live_cb;
 
-  _linker_unregister_tls_segment(dep);
+  _linker_detach_tls_segment(dep, keep_tls);
   csoloader_elf_destroy(dep->img);
   dep->img = NULL;
   dep->map_size = 0;
 
   if (unload && dep->is_manual_load && dep_map_size > 0) {
-    if (rz_atexit_range_has_thread_dtor(dep_base, dep_map_size)) {
-      LOGW("Keeping dependency [%p+%zu] mapped due to active __cxa_thread_atexit callback",
+    if (has_live_cb) {
+      LOGW("Keeping dependency [%p+%zu] mapped and TLS live due to active atexit/__cxa_thread_atexit callback",
            dep_base, dep_map_size);
     } else {
       munmap(dep_base, dep_map_size);
@@ -493,13 +496,15 @@ void linker_destroy(struct linker *linker) {
 
   _linker_unregister(linker);
 
-  _linker_unregister_tls_segment((struct loaded_dep *)linker);
+  bool keep_main = main_base && main_map_size > 0 &&
+                   rz_atexit_range_has_callback(main_base, main_map_size);
+  _linker_detach_tls_segment((struct loaded_dep *)linker, keep_main);
   csoloader_elf_destroy(linker->img);
   linker->img = NULL;
 
   if (main_base && main_map_size > 0) {
-    if (rz_atexit_range_has_thread_dtor(main_base, main_map_size)) {
-      LOGW("Keeping module [%p+%zu] mapped due to active __cxa_thread_atexit callback",
+    if (keep_main) {
+      LOGW("Keeping module [%p+%zu] mapped and TLS live due to active atexit/__cxa_thread_atexit callback",
            main_base, main_map_size);
     } else {
       munmap(main_base, main_map_size);
@@ -513,16 +518,16 @@ void linker_destroy(struct linker *linker) {
 
 /* INFO: Free resources related to the library without unloading it */
 void linker_abandon(struct linker *linker) {
-  bool has_live_thread_dtor = false;
+  bool has_live_cb = false;
   if (linker->img && linker->main_map_size > 0 &&
-      rz_atexit_range_has_thread_dtor(linker->img->base, linker->main_map_size)) {
-    has_live_thread_dtor = true;
+      rz_atexit_range_has_callback(linker->img->base, linker->main_map_size)) {
+    has_live_cb = true;
   }
-  for (int i = 0; !has_live_thread_dtor && i < linker->dep_count; i++) {
+  for (int i = 0; !has_live_cb && i < linker->dep_count; i++) {
     struct loaded_dep *dep = &linker->dependencies[i];
     if (dep->img && dep->is_manual_load && dep->map_size > 0 &&
-        rz_atexit_range_has_thread_dtor(dep->img->base, dep->map_size)) {
-      has_live_thread_dtor = true;
+        rz_atexit_range_has_callback(dep->img->base, dep->map_size)) {
+      has_live_cb = true;
     }
   }
 
@@ -533,13 +538,15 @@ void linker_abandon(struct linker *linker) {
     unregister_custom_library_for_backtrace(linker->img);
   }
 
-  if (has_live_thread_dtor) {
+  if (has_live_cb) {
     csoloader_atexit_mark_resident();
   }
 
   _linker_unregister(linker);
 
-  _linker_unregister_tls_segment((struct loaded_dep *)linker);
+  /* Abandoned modules stay mapped for the rest of the process lifetime; retain
+     their TLS metadata and tls_index entries so callbacks can resolve TLS. */
+  _linker_detach_tls_segment((struct loaded_dep *)linker, true);
   csoloader_elf_destroy(linker->img);
   linker->img = NULL;
 
@@ -1046,23 +1053,46 @@ static bool _linker_register_tls_segment(struct csoloader_elf *img) {
   return true;
 }
 
-static void _linker_unregister_tls_segment(struct loaded_dep *dep) {
-  if (!dep->img || dep->img->tls_mod_id == 0) return;
+static void _linker_detach_tls_segment(struct loaded_dep *dep, bool keep_tls) {
+  if (!dep->img || dep->img->tls_mod_id == 0) {
+    if (keep_tls) {
+      memset(&dep->tls_indices, 0, sizeof(dep->tls_indices));
+    } else {
+      for (size_t i = 0; i < dep->tls_indices.count; i++) {
+        free(dep->tls_indices.indices[i]);
+      }
+      free(dep->tls_indices.indices);
+      memset(&dep->tls_indices, 0, sizeof(dep->tls_indices));
+    }
+    return;
+  }
 
   pthread_mutex_lock(&g_tls_mutex);
 
   size_t mod_id = dep->img->tls_mod_id;
   if (mod_id < MAX_TLS_MODULES && g_tls_modules[mod_id].owner == dep->img) {
-    LOGD("Unregistering TLS module %zu for %s", mod_id, dep->img->elf);
-
-    memset(&g_tls_modules[mod_id], 0, sizeof(struct tls_module));
-    dep->img->tls_mod_id = 0;
-
-    g_tls_generation++;
+    if (keep_tls) {
+      LOGW("Retaining TLS module %zu for %s while mapping stays live", mod_id, dep->img->elf);
+      /* Clear owner so it never dangles after csoloader_elf_destroy(), while
+         keeping module_id/init_image live for __tls_get_addr(). */
+      g_tls_modules[mod_id].owner = NULL;
+    } else {
+      LOGD("Unregistering TLS module %zu for %s", mod_id, dep->img->elf);
+      memset(&g_tls_modules[mod_id], 0, sizeof(struct tls_module));
+      dep->img->tls_mod_id = 0;
+      g_tls_generation++;
+    }
   }
 
   pthread_mutex_unlock(&g_tls_mutex);
-  
+
+  if (keep_tls) {
+    /* Keep tracked tls_index objects allocated because GOT/TLSDESC entries in
+       the retained mapping still reference them. */
+    memset(&dep->tls_indices, 0, sizeof(dep->tls_indices));
+    return;
+  }
+
   for (size_t i = 0; i < dep->tls_indices.count; i++) {
     free(dep->tls_indices.indices[i]);
   }

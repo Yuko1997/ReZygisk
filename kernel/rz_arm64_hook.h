@@ -36,6 +36,8 @@ struct rz_inline_hook {
     bool patched;
 };
 
+int rz_arm64_hook_resolve_ops(struct rz_arm64_hook_ops *ops);
+void rz_arm64_hook_sync_rcu_tasks(void);
 int rz_arm64_hook_install(struct rz_inline_hook *h,
                           const struct rz_arm64_hook_ops *ops,
                           unsigned long func_addr, void *hook_fn,

@@ -232,8 +232,9 @@ static bool rz_read_all_timeout(int fd, void *buf, size_t count, int64_t deadlin
   return true;
 }
 
-bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t *out_flags, int timeout_ms) {
+bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t *out_flags, uint32_t *out_first_claim_gen, int timeout_ms) {
   if (!process || !out_flags) return false;
+  if (out_first_claim_gen) *out_first_claim_gen = 0;
   if (timeout_ms <= 0) timeout_ms = REZYGISKD_FLAGS_TIMEOUT_MS;
 
   int64_t now_ms = rz_now_ms();
@@ -269,8 +270,8 @@ bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t 
     return false;
   }
 
-  uint32_t res = 0;
-  if (!rz_read_all_timeout(fd, &res, sizeof(res), deadline_ms, timeout_ms)) {
+  uint32_t resp[2] = { 0, 0 };
+  if (!rz_read_all_timeout(fd, resp, sizeof(resp), deadline_ms, timeout_ms)) {
     LOGE("Failed to read process flags from ReZygiskd");
     close(fd);
     return false;
@@ -278,7 +279,8 @@ bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t 
 
   close(fd);
 
-  *out_flags = res;
+  *out_flags = resp[0];
+  if (out_first_claim_gen) *out_first_claim_gen = resp[1];
   return true;
 }
 
@@ -500,7 +502,7 @@ void rezygiskd_zygote_restart() {
   close(fd);
 }
 
-bool rezygiskd_update_mns(enum mount_namespace_state nms_state, bool dry_run, char *buf, size_t buf_size, uint32_t *out_confirm_gen) {
+bool rezygiskd_update_mns(enum mount_namespace_state nms_state, bool dry_run, uint32_t req_claim_gen, char *buf, size_t buf_size, uint32_t *out_confirm_gen) {
   if (out_confirm_gen) *out_confirm_gen = 0;
 
   int fd = rezygiskd_connect(1);
@@ -510,11 +512,13 @@ bool rezygiskd_update_mns(enum mount_namespace_state nms_state, bool dry_run, ch
   uint32_t pid = (uint32_t)getpid();
   uint8_t state = (uint8_t)nms_state;
   uint8_t dry = dry_run ? 1u : 0u;
-  uint8_t req[sizeof(action) + sizeof(pid) + sizeof(state) + sizeof(dry)];
-  memcpy(req, &action, sizeof(action));
-  memcpy(req + sizeof(action), &pid, sizeof(pid));
-  memcpy(req + sizeof(action) + sizeof(pid), &state, sizeof(state));
-  memcpy(req + sizeof(action) + sizeof(pid) + sizeof(state), &dry, sizeof(dry));
+  uint8_t req[sizeof(action) + sizeof(pid) + sizeof(state) + sizeof(dry) + sizeof(req_claim_gen)];
+  size_t off = 0;
+  memcpy(req + off, &action, sizeof(action)); off += sizeof(action);
+  memcpy(req + off, &pid, sizeof(pid)); off += sizeof(pid);
+  memcpy(req + off, &state, sizeof(state)); off += sizeof(state);
+  memcpy(req + off, &dry, sizeof(dry)); off += sizeof(dry);
+  memcpy(req + off, &req_claim_gen, sizeof(req_claim_gen));
   safe_write(write_loop(fd, req, sizeof(req)), "UpdateMountNamespace request", return false);
 
   uint32_t target_pid = 0;

@@ -4,14 +4,18 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/bitops.h>
 #include <linux/cred.h>
+#include <linux/delay.h>
 #include <linux/hashtable.h>
+#include <linux/kallsyms.h>
 #include <linux/kprobes.h>
 #include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/mnt_namespace.h>
 #include <linux/mutex.h>
 #include <linux/nsproxy.h>
+#include <linux/percpu.h>
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
@@ -20,6 +24,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uidgid.h>
+#include <asm/barrier.h>
 
 #include <mount.h>
 
@@ -61,8 +66,41 @@ static int rz_mi_native_root_group_id;
 static atomic64_t rz_mountinfo_remap_calls = ATOMIC64_INIT(0);
 static atomic64_t rz_mountinfo_remap_rewrites = ATOMIC64_INIT(0);
 static DEFINE_MUTEX(rz_mountinfo_probe_lock);
+static DEFINE_PER_CPU(u64, rz_mi_inflight_inc_pcpu);
+static DEFINE_PER_CPU(u64, rz_mi_inflight_dec_pcpu);
+static struct rz_inline_hook rz_show_mountinfo_hook = {
+    .label = "show_mountinfo",
+};
+static struct rz_arm64_hook_ops rz_mi_hook_ops;
 static bool rz_mountinfo_probes_active;
+static bool rz_mountinfo_inline_active;
+static bool rz_mountinfo_kretprobe_active;
+static const char *rz_mountinfo_hook_mode = "none";
 RZ_BENCH_DEFINE(rz_mnt_show_bench);
+
+typedef int (*rz_show_mountinfo_fn)(struct seq_file *m, struct vfsmount *mnt);
+
+static inline void rz_mi_inflight_inc(void) {
+    this_cpu_inc(rz_mi_inflight_inc_pcpu);
+}
+
+static inline void rz_mi_inflight_dec(void) {
+    /* Pair with smp_rmb() in rz_mi_inflight_sum() so dec never leads inc. */
+    smp_wmb();
+    this_cpu_inc(rz_mi_inflight_dec_pcpu);
+}
+
+static inline long rz_mi_inflight_sum(void) {
+    u64 decs = 0, incs = 0;
+    int cpu;
+
+    for_each_possible_cpu(cpu)
+        decs += READ_ONCE(*per_cpu_ptr(&rz_mi_inflight_dec_pcpu, cpu));
+    smp_rmb();
+    for_each_possible_cpu(cpu)
+        incs += READ_ONCE(*per_cpu_ptr(&rz_mi_inflight_inc_pcpu, cpu));
+    return (incs > decs) ? (long)(incs - decs) : 0L;
+}
 
 void rz_mg_mountinfo_set_native_target(struct mnt_namespace *ns, int root_gid) {
     WRITE_ONCE(rz_mi_native_mnt_ns, ns);
@@ -77,38 +115,42 @@ bool rz_mg_mountinfo_gap_record_enabled(void) {
     return READ_ONCE(rz_gap_record_enabled);
 }
 
+static_assert(RZ_MAX_GAP_IDS <= 32, "gap mask requires <= 32 entries");
+
 unsigned int rz_mg_mountinfo_collect_missing_gids_locked(
     struct mnt_namespace *ns, const int *gids, unsigned int gid_cnt,
     int *missing_out) {
-    bool present[RZ_MAX_GAP_IDS];
-    unsigned int remaining = gid_cnt;
+    u32 remaining_mask;
     unsigned int missing_cnt = 0;
-    unsigned int i;
     struct mount *m;
 
     if (!ns || !gids || gid_cnt == 0 || !missing_out) return 0;
     if (gid_cnt > RZ_MAX_GAP_IDS) gid_cnt = RZ_MAX_GAP_IDS;
-    remaining = gid_cnt;
-    memset(present, 0, sizeof(present));
+    remaining_mask = (gid_cnt == 32) ? ~0u : ((1u << gid_cnt) - 1u);
 
-    /* Single pass over ns->list with early exit once all gids are seen. */
+    /* Single pass over ns->list scanning only still-missing gid bits. */
     list_for_each_entry(m, &ns->list, mnt_list) {
         int m_gid = m->mnt_master ? m->mnt_master->mnt_group_id
                                   : m->mnt_group_id;
+        u32 pending = remaining_mask;
 
-        for (i = 0; i < gid_cnt; i++) {
-            if (present[i]) continue;
-            if (m_gid == gids[i] || m->mnt_group_id == gids[i]) {
-                present[i] = true;
-                remaining--;
-                if (remaining == 0) return 0;
+        while (pending) {
+            unsigned int i = __ffs(pending);
+            int g = gids[i];
+
+            pending &= pending - 1u;
+            if (m_gid == g || m->mnt_group_id == g) {
+                remaining_mask &= ~(1u << i);
+                if (!remaining_mask) return 0;
             }
         }
     }
 
-    for (i = 0; i < gid_cnt; i++) {
-        if (!present[i] && gids[i] > 1)
-            missing_out[missing_cnt++] = gids[i];
+    while (remaining_mask) {
+        unsigned int i = __ffs(remaining_mask);
+
+        remaining_mask &= remaining_mask - 1u;
+        if (gids[i] > 1) missing_out[missing_cnt++] = gids[i];
     }
     return missing_cnt;
 }
@@ -460,77 +502,40 @@ static int rz_parse_pos_dec(const char *s, size_t len, int *out) {
     return 0;
 }
 
-static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
-                                   struct pt_regs *regs) {
-    struct rz_show_mountinfo_inst *inst =
-        (struct rz_show_mountinfo_inst *)ri->data;
-    struct seq_file *m;
+static unsigned int rz_show_mountinfo_prepare(struct seq_file *m,
+                                              int *gap_ids_out) {
     struct proc_mounts *pm;
     struct mnt_namespace *target_ns;
-    unsigned int gap_count;
     uid_t uid;
-    u64 bench_t0;
-    bool do_sample;
-
-    RZ_BENCH_SAMPLE_START(rz_mnt_show_bench, bench_t0, do_sample);
 
     if (!READ_ONCE(rz_mg_mountinfo_remap) || !READ_ONCE(rz_mg_normalize) ||
         !rz_mg_policy_is_synced() ||
         (atomic_read(&rz_gap_node_count) == 0 &&
-         READ_ONCE(rz_mi_native_root_group_id) <= 1)) {
-        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
-        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
-        return 1;
-    }
+         READ_ONCE(rz_mi_native_root_group_id) <= 1))
+        return 0;
 
-    m = (struct seq_file *)regs->regs[0];
-    if (!m) {
-        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
-        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
-        return 1;
-    }
+    if (!m) return 0;
 
     pm = (struct proc_mounts *)READ_ONCE(m->private);
     target_ns = pm ? READ_ONCE(pm->ns)
                    : (current->nsproxy ? READ_ONCE(current->nsproxy->mnt_ns)
                                        : NULL);
-    if (!target_ns || target_ns == READ_ONCE(rz_mi_native_mnt_ns)) {
-        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
-        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
-        return 1;
-    }
+    if (!target_ns || target_ns == READ_ONCE(rz_mi_native_mnt_ns)) return 0;
 
     uid = from_kuid_munged(&init_user_ns, current_uid());
     if (!(uid == RZ_AID_WEBVIEW_ZYGOTE ||
           (uid >= READ_ONCE(rz_mg_unmount_min_uid) &&
            (uid % 100000u) >= RZ_DEFAULT_MIN_UID)) ||
-        rz_mg_uid_is_exempt(uid)) {
-        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
-        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
-        return 1;
-    }
+        rz_mg_uid_is_exempt(uid))
+        return 0;
 
-    gap_count = rz_snapshot_gap_ids(target_ns, inst->gap_ids, RZ_MAX_GAP_IDS);
-    if (gap_count == 0) {
-        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
-        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
-        return 1;
-    }
-
-    inst->m = m;
-    inst->start_pos = m->count;
-    inst->gap_count = gap_count;
-    inst->skip = false;
-    RZ_BENCH_INC(rz_mnt_show_bench, slow_hits);
-    RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
-    return 0;
+    return rz_snapshot_gap_ids(target_ns, gap_ids_out, RZ_MAX_GAP_IDS);
 }
 
-static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
-                                    struct pt_regs *regs) {
-    struct rz_show_mountinfo_inst *inst =
-        (struct rz_show_mountinfo_inst *)ri->data;
-    struct seq_file *m;
+static noinline void rz_show_mountinfo_rewrite(struct seq_file *m,
+                                               size_t start_pos,
+                                               const int *gap_ids,
+                                               unsigned int gap_count) {
     char *line;
     size_t len;
     size_t sep_off = 0;
@@ -544,16 +549,12 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
     bool changed = false;
     ssize_t delta;
 
-    if (inst->skip) return 0;
-    if ((int)regs_return_value(regs) != 0) return 0;
+    if (!m || !m->buf || seq_has_overflowed(m) || m->count <= start_pos)
+        return;
 
-    m = inst->m;
-    if (!m || !m->buf || seq_has_overflowed(m) || m->count <= inst->start_pos)
-        return 0;
-
-    line = m->buf + inst->start_pos;
-    len = m->count - inst->start_pos;
-    if (len < 12) return 0;
+    line = m->buf + start_pos;
+    len = m->count - start_pos;
+    if (len < 12) return;
 
     for (i = 0; i + 2 < len; i++) {
         if (line[i] == ' ' && line[i + 1] == '-' && line[i + 2] == ' ') {
@@ -562,7 +563,7 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
             break;
         }
     }
-    if (!found_sep) return 0;
+    if (!found_sep) return;
 
     for (i = 0; i < sep_off; i++) {
         if (line[i] == ' ') {
@@ -573,7 +574,7 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
             }
         }
     }
-    if (spaces < 6 || opt_start >= sep_off) return 0;
+    if (spaces < 6 || opt_start >= sep_off) return;
 
     atomic64_inc(&rz_mountinfo_remap_calls);
     old_opt_len = sep_off - opt_start;
@@ -602,7 +603,7 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
         }
 
         if (new_len > 0) {
-            if (new_len + 1 >= sizeof(new_opts)) return 0;
+            if (new_len + 1 >= sizeof(new_opts)) return;
             new_opts[new_len++] = ' ';
         }
 
@@ -611,8 +612,8 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
             unsigned int g;
             int shift = 0;
 
-            for (g = 0; g < inst->gap_count; g++) {
-                if (orig_id > inst->gap_ids[g])
+            for (g = 0; g < gap_count; g++) {
+                if (orig_id > gap_ids[g])
                     shift++;
                 else
                     break;
@@ -622,20 +623,20 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
                 int n;
 
                 changed = true;
-                if (new_len + pfx_len + 12 >= sizeof(new_opts)) return 0;
+                if (new_len + pfx_len + 12 >= sizeof(new_opts)) return;
                 memcpy(new_opts + new_len, pfx, pfx_len);
                 new_len += pfx_len;
                 n = snprintf(new_opts + new_len, sizeof(new_opts) - new_len,
                              "%d", virt_id);
-                if (n <= 0 || (size_t)n >= sizeof(new_opts) - new_len) return 0;
+                if (n <= 0 || (size_t)n >= sizeof(new_opts) - new_len) return;
                 new_len += (size_t)n;
             } else {
-                if (new_len + tok_len >= sizeof(new_opts)) return 0;
+                if (new_len + tok_len >= sizeof(new_opts)) return;
                 memcpy(new_opts + new_len, line + tok_start, tok_len);
                 new_len += tok_len;
             }
         } else {
-            if (new_len + tok_len >= sizeof(new_opts)) return 0;
+            if (new_len + tok_len >= sizeof(new_opts)) return;
             memcpy(new_opts + new_len, line + tok_start, tok_len);
             new_len += tok_len;
         }
@@ -643,13 +644,13 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
         if (i < sep_off && line[i] == ' ') i++;
     }
 
-    if (!changed) return 0;
+    if (!changed) return;
     if (new_len == old_opt_len &&
         !memcmp(line + opt_start, new_opts, old_opt_len))
-        return 0;
+        return;
 
     delta = (ssize_t)new_len - (ssize_t)old_opt_len;
-    if (delta > 0 && m->count + (size_t)delta >= m->size) return 0;
+    if (delta > 0 && m->count + (size_t)delta >= m->size) return;
 
     if (delta != 0) {
         size_t tail_len = len - sep_off;
@@ -658,6 +659,80 @@ static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
     }
     memcpy(line + opt_start, new_opts, new_len);
     atomic64_inc(&rz_mountinfo_remap_rewrites);
+}
+
+static noinline int __nocfi rz_call_orig_show_mountinfo(struct seq_file *m,
+                                                        struct vfsmount *mnt) {
+    return ((rz_show_mountinfo_fn)rz_show_mountinfo_hook.trampoline)(m, mnt);
+}
+
+static noinline int __nocfi rz_show_mountinfo_inline(struct seq_file *m,
+                                                     struct vfsmount *mnt) {
+    int gap_ids[RZ_MAX_GAP_IDS];
+    unsigned int gap_count;
+    size_t start_pos;
+    int ret;
+    u64 bench_t0;
+    bool do_sample;
+
+    rz_mi_inflight_inc();
+    RZ_BENCH_SAMPLE_START(rz_mnt_show_bench, bench_t0, do_sample);
+
+    gap_count = rz_show_mountinfo_prepare(m, gap_ids);
+    if (likely(gap_count == 0)) {
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        ret = rz_call_orig_show_mountinfo(m, mnt);
+        rz_mi_inflight_dec();
+        return ret;
+    }
+
+    start_pos = m->count;
+    RZ_BENCH_INC(rz_mnt_show_bench, slow_hits);
+    RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+
+    ret = rz_call_orig_show_mountinfo(m, mnt);
+    if (ret == 0) rz_show_mountinfo_rewrite(m, start_pos, gap_ids, gap_count);
+    rz_mi_inflight_dec();
+    return ret;
+}
+
+static int rz_show_mountinfo_entry(struct kretprobe_instance *ri,
+                                   struct pt_regs *regs) {
+    struct rz_show_mountinfo_inst *inst =
+        (struct rz_show_mountinfo_inst *)ri->data;
+    struct seq_file *m = (struct seq_file *)regs->regs[0];
+    unsigned int gap_count;
+    u64 bench_t0;
+    bool do_sample;
+
+    RZ_BENCH_SAMPLE_START(rz_mnt_show_bench, bench_t0, do_sample);
+
+    gap_count = rz_show_mountinfo_prepare(m, inst->gap_ids);
+    if (gap_count == 0) {
+        RZ_BENCH_INC(rz_mnt_show_bench, fast_exits);
+        RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+        return 1;
+    }
+
+    inst->m = m;
+    inst->start_pos = m->count;
+    inst->gap_count = gap_count;
+    inst->skip = false;
+    RZ_BENCH_INC(rz_mnt_show_bench, slow_hits);
+    RZ_BENCH_SAMPLE_END(rz_mnt_show_bench, bench_t0, do_sample);
+    return 0;
+}
+
+static int rz_show_mountinfo_return(struct kretprobe_instance *ri,
+                                    struct pt_regs *regs) {
+    struct rz_show_mountinfo_inst *inst =
+        (struct rz_show_mountinfo_inst *)ri->data;
+
+    if (inst->skip) return 0;
+    if ((int)regs_return_value(regs) != 0) return 0;
+    rz_show_mountinfo_rewrite(inst->m, inst->start_pos, inst->gap_ids,
+                              inst->gap_count);
     return 0;
 }
 
@@ -668,6 +743,90 @@ static struct kretprobe rz_show_mountinfo_probe = {
     .maxactive = 64,
     .kp.symbol_name = "show_mountinfo",
 };
+
+static void rz_mi_unregister_show_locked(void) {
+    if (rz_mountinfo_kretprobe_active) {
+        unregister_kretprobe(&rz_show_mountinfo_probe);
+        rz_mountinfo_kretprobe_active = false;
+        rz_mountinfo_hook_mode = "none";
+        WRITE_ONCE(rz_mountinfo_probes_active, false);
+    }
+
+    if (rz_mountinfo_inline_active) {
+        int ret;
+        int i;
+
+        ret = rz_arm64_hook_restore(&rz_show_mountinfo_hook);
+        if (ret) {
+            rz_pr_err("rezygisk_mnt_guard: cannot restore show_mountinfo: %d; "
+                      "reboot required\n",
+                      ret);
+            WRITE_ONCE(rz_mg_reboot_required, true);
+            rz_mg_state_error = true;
+            return;
+        }
+        synchronize_rcu();
+        for (i = 0; i < RZ_PATCH_TIMEOUT_MS; i++) {
+            if (rz_mi_inflight_sum() == 0) break;
+            msleep(1);
+        }
+        if (rz_mi_inflight_sum() != 0) {
+            rz_pr_err("rezygisk_mnt_guard: in-flight show_mountinfo calls remain; "
+                      "reboot required\n");
+            WRITE_ONCE(rz_mg_reboot_required, true);
+            rz_mg_state_error = true;
+            return;
+        }
+        rz_mg_call_synchronize_rcu_tasks();
+        rz_arm64_hook_free(&rz_show_mountinfo_hook);
+        rz_mountinfo_inline_active = false;
+        rz_mountinfo_hook_mode = "none";
+        WRITE_ONCE(rz_mountinfo_probes_active, false);
+    }
+}
+
+static bool rz_mi_register_show_locked(void) {
+    unsigned long addr;
+    int maxa;
+
+    if (READ_ONCE(rz_mg_reboot_required)) return false;
+
+    rz_mg_fill_hook_ops(&rz_mi_hook_ops);
+    addr = rz_mg_resolve("show_mountinfo");
+    if (addr) {
+        char name[128];
+
+        sprint_symbol(name, addr);
+        if (strstr(name, "show_mountinfo") &&
+            rz_arm64_hook_install(&rz_show_mountinfo_hook, &rz_mi_hook_ops,
+                                  addr, rz_show_mountinfo_inline,
+                                  rz_mg_force_b16) == 0) {
+            rz_mountinfo_inline_active = true;
+            rz_mountinfo_hook_mode = rz_show_mountinfo_hook.patch_mode
+                                         ? rz_show_mountinfo_hook.patch_mode
+                                         : "b";
+            WRITE_ONCE(rz_mountinfo_probes_active, true);
+            return true;
+        }
+        rz_pr_warn("rezygisk_mnt_guard: show_mountinfo inline hook unavailable; "
+                   "falling back to kretprobe\n");
+    }
+
+    maxa = max_t(int, 64, num_possible_cpus() * 2);
+    rz_show_mountinfo_probe.kp.addr = NULL;
+    rz_show_mountinfo_probe.kp.flags = 0;
+    rz_show_mountinfo_probe.maxactive = maxa;
+    if (register_kretprobe(&rz_show_mountinfo_probe) == 0) {
+        rz_mountinfo_kretprobe_active = true;
+        rz_mountinfo_hook_mode = "kretprobe";
+        WRITE_ONCE(rz_mountinfo_probes_active, true);
+        return true;
+    }
+
+    rz_mountinfo_hook_mode = "none";
+    rz_pr_warn("rezygisk_mnt_guard: show_mountinfo kretprobe unavailable\n");
+    return false;
+}
 
 void rz_mg_mountinfo_sync_probes(void) {
     unsigned long flags;
@@ -690,22 +849,12 @@ void rz_mg_mountinfo_sync_probes(void) {
         can_remap && remap &&
         (hide_ca || READ_ONCE(rz_mi_native_root_group_id) > 1 || have_gaps);
     if (want_show && !rz_mountinfo_probes_active) {
-        int maxa = max_t(int, 64, num_possible_cpus() * 2);
-
-        rz_show_mountinfo_probe.kp.addr = NULL;
-        rz_show_mountinfo_probe.kp.flags = 0;
-        rz_show_mountinfo_probe.maxactive = maxa;
-        if (register_kretprobe(&rz_show_mountinfo_probe) == 0) {
-            WRITE_ONCE(rz_mountinfo_probes_active, true);
-        } else {
-            rz_pr_warn("rezygisk_mnt_guard: show_mountinfo kretprobe unavailable\n");
-        }
+        rz_mi_register_show_locked();
     } else if (!want_show && rz_mountinfo_probes_active) {
         spin_lock_irqsave(&rz_gap_ids_lock, flags);
         WRITE_ONCE(rz_gap_record_enabled, false);
         spin_unlock_irqrestore(&rz_gap_ids_lock, flags);
-        unregister_kretprobe(&rz_show_mountinfo_probe);
-        WRITE_ONCE(rz_mountinfo_probes_active, false);
+        rz_mi_unregister_show_locked();
     }
 
     /* Drop stale gap nodes once remapping is disabled so the free kprobe can
@@ -790,10 +939,7 @@ void rz_mg_mountinfo_unregister_probes(void) {
         unregister_kprobe(&rz_ns_free_probe);
         rz_ns_free_probe_sym = "none";
     }
-    if (rz_mountinfo_probes_active) {
-        unregister_kretprobe(&rz_show_mountinfo_probe);
-        WRITE_ONCE(rz_mountinfo_probes_active, false);
-    }
+    if (rz_mountinfo_probes_active) rz_mi_unregister_show_locked();
     mutex_unlock(&rz_mountinfo_probe_lock);
 }
 
@@ -807,6 +953,7 @@ void rz_mg_mountinfo_format_status(struct rz_strbuf *sb) {
                  READ_ONCE(rz_mg_mountinfo_remap) ? 1 : 0);
     rz_sb_printf(sb, "mountinfo_remap_active=%u\n",
                  READ_ONCE(rz_mountinfo_probes_active) ? 1 : 0);
+    rz_sb_printf(sb, "mountinfo_hook=%s\n", READ_ONCE(rz_mountinfo_hook_mode));
     rz_sb_printf(sb, "mountinfo_remap_calls=%llu\n",
                  atomic64_read(&rz_mountinfo_remap_calls));
     rz_sb_printf(sb, "mountinfo_remap_rewrites=%llu\n",

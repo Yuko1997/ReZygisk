@@ -84,8 +84,9 @@ struct zygisk_context {
   int pid;
   uint32_t flags;
   uint32_t info_flags;
+  uint32_t first_claim_gen;
   bool info_flags_resolved;
-  bool first_flags_uncertain;
+  bool skip_child_flags_retry;
   bool ran_any_module;
   bool fds_snapshot_valid;
   uint64_t skip_module_mask;
@@ -173,10 +174,11 @@ static bool plt_hook_list_add(const char *lib_path, const char *symbol, void *ne
   return true;
 }
 
-static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
+static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run, uint32_t *claim_gen) {
   char ns_path[PATH_MAX];
+  uint32_t req_claim_gen = claim_gen ? *claim_gen : 0;
   uint32_t confirm_gen = 0;
-  if (!rezygiskd_update_mns(mns_state, dry_run, ns_path, sizeof(ns_path), &confirm_gen)) {
+  if (!rezygiskd_update_mns(mns_state, dry_run, req_claim_gen, ns_path, sizeof(ns_path), &confirm_gen)) {
     PLOGE("Failed to update mount namespace");
 
     return false;
@@ -190,7 +192,10 @@ static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
   if (updated_ns == -1) {
     PLOGE("Failed to open mount namespace [%s]", ns_path);
 
-    if (confirm_gen != 0) rezygiskd_confirm_first_process(confirm_gen, false);
+    if (confirm_gen != 0) {
+      rezygiskd_confirm_first_process(confirm_gen, false);
+      if (claim_gen && *claim_gen == confirm_gen) *claim_gen = 0;
+    }
 
     return false;
   }
@@ -205,13 +210,19 @@ static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
     PLOGE("Failed to set mount namespace [%s]", ns_path);
 
     close(updated_ns);
-    if (confirm_gen != 0) rezygiskd_confirm_first_process(confirm_gen, false);
+    if (confirm_gen != 0) {
+      rezygiskd_confirm_first_process(confirm_gen, false);
+      if (claim_gen && *claim_gen == confirm_gen) *claim_gen = 0;
+    }
 
     return false;
   }
 
   close(updated_ns);
-  if (confirm_gen != 0) rezygiskd_confirm_first_process(confirm_gen, true);
+  if (confirm_gen != 0) {
+    rezygiskd_confirm_first_process(confirm_gen, true);
+    if (claim_gen && *claim_gen == confirm_gen) *claim_gen = 0;
+  }
 
   return true;
 }
@@ -1427,8 +1438,18 @@ static void rz_scope_table_load(struct rz_scope_table *tbl) {
 
     if (tbl->count == cap) {
       size_t new_cap = cap ? cap * 2 : 8;
-      struct rz_scope_entry *ne = realloc(tbl->entries, new_cap * sizeof(*ne));
-      if (!ne) break;
+      struct rz_scope_entry *ne = NULL;
+      if (new_cap > cap && new_cap <= SIZE_MAX / sizeof(*ne)) {
+        ne = realloc(tbl->entries, new_cap * sizeof(*ne));
+      }
+      if (!ne && cap < SIZE_MAX / sizeof(*ne) - 1) {
+        new_cap = cap + 1;
+        ne = realloc(tbl->entries, new_cap * sizeof(*ne));
+      }
+      if (!ne) {
+        LOGW("module_scope.conf: skipping entry due to table realloc failure");
+        continue;
+      }
       tbl->entries = ne;
       cap = new_cap;
     }
@@ -1436,9 +1457,10 @@ static void rz_scope_table_load(struct rz_scope_table *tbl) {
     char *mod_id = strndup(p, key_len);
     char *scope_pkgs = strdup(val);
     if (!mod_id || !scope_pkgs) {
+      LOGW("module_scope.conf: skipping entry due to string allocation failure");
       free(mod_id);
       free(scope_pkgs);
-      break;
+      continue;
     }
     tbl->entries[tbl->count].mod_id = mod_id;
     tbl->entries[tbl->count].scope_pkgs = scope_pkgs;
@@ -1796,19 +1818,21 @@ static void rz_resolve_process_flags(struct zygisk_context *ctx, int timeout_ms)
   }
 
   uint32_t flags = 0;
-  if (!rezygiskd_get_process_flags(uid, ctx->process, &flags, timeout_ms)) {
+  uint32_t claim_gen = 0;
+  if (!rezygiskd_get_process_flags(uid, ctx->process, &flags, &claim_gen, timeout_ms)) {
     LOGW("Failed to resolve process flags for [%s] (uid=%u); will retry", ctx->process, uid);
     return;
   }
 
   ctx->info_flags = flags;
+  ctx->first_claim_gen = claim_gen;
   ctx->info_flags_resolved = true;
 }
 
 static void rz_app_specialize_pre(struct zygisk_context *ctx) {
   FLAG_SET(ctx, APP_SPECIALIZE);
 
-  if (!ctx->info_flags_resolved) {
+  if (!ctx->info_flags_resolved && !ctx->skip_child_flags_retry) {
     rz_resolve_process_flags(ctx, RZ_FLAGS_CHILD_TIMEOUT_MS);
   }
   if (!ctx->info_flags_resolved) return;
@@ -1823,12 +1847,11 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
              denylist.
   */
   if (!kernel_mnt_takeover &&
-      ((ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED ||
-       ctx->first_flags_uncertain) &&
+      (ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED &&
       (ctx->info_flags & PROCESS_ON_DENYLIST) == 0 &&
       (ctx->info_flags & PROCESS_IS_MANAGER) == 0
   ) {
-    update_mnt_ns(Clean, true);
+    update_mnt_ns(Clean, true, &ctx->first_claim_gen);
   }
 
   if ((ctx->info_flags & PROCESS_IS_MANAGER) == PROCESS_IS_MANAGER) {
@@ -1863,7 +1886,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
   bool in_denylist = (ctx->info_flags & PROCESS_ON_DENYLIST) == PROCESS_ON_DENYLIST;
   if (in_denylist) {
     FLAG_SET(ctx, DO_REVERT_UNMOUNT);
-    if (!kernel_mnt_takeover) update_mnt_ns(Clean, false);
+    if (!kernel_mnt_takeover) update_mnt_ns(Clean, false, &ctx->first_claim_gen);
   }
 
   /* INFO: Executed after setns to ensure a module can update the mounts of an
@@ -1880,7 +1903,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
               the chance to request it.
   */
   if (!in_denylist && FLAG_GET(ctx, DO_REVERT_UNMOUNT) && !kernel_mnt_takeover)
-    update_mnt_ns(Clean, false);
+    update_mnt_ns(Clean, false, &ctx->first_claim_gen);
 }
 
 static void rz_app_specialize_post(struct zygisk_context *ctx) {
@@ -1967,10 +1990,10 @@ static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
       prefork_first_done = true;
     } else {
       prefork_backoff_until_ms = now_ms + RZ_FLAGS_BACKOFF_MS;
-      if (!prefork_first_done) ctx->first_flags_uncertain = true;
+      ctx->skip_child_flags_retry = true;
     }
-  } else if (!prefork_first_done) {
-    ctx->first_flags_uncertain = true;
+  } else if (now_ms >= 0) {
+    ctx->skip_child_flags_retry = true;
   }
 
   rz_fork_pre(ctx);
