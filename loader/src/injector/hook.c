@@ -1699,6 +1699,19 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
   bool is_server = FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE);
 
   size_t modules_unloaded = 0;
+  if (is_app && !ctx->info_flags_resolved) {
+    /* pre_app_specialize was skipped when flags failed to resolve; unload any
+       already-loaded modules without invoking unmatched post callbacks. */
+    for (size_t i = 0; i < zygisk_module_length; i++) {
+      struct rezygisk_module *m = &zygisk_modules[i];
+      if (m->lazy_load && !m->lazy_loaded) continue;
+      if (csoloader_unload(&m->lib)) modules_unloaded++;
+    }
+    if (zygisk_module_length > 0)
+      LOGD("Flags unresolved; skipped post callbacks and unloaded %zu/%zu modules",
+           modules_unloaded, zygisk_module_length);
+    return;
+  }
   for (size_t i = 0; i < zygisk_module_length; i++) {
     struct rezygisk_module *m = &zygisk_modules[i];
     bool skipped = (i < 64)

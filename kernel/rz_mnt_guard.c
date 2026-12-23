@@ -3004,7 +3004,12 @@ static void rz_unmount_current_ns(bool allow_unshare) {
         if (!ret && did_remove && allow_unshare && rz_syms.ksys_unshare &&
             !in_atomic() && current->mm && thread_group_empty(current)) {
             struct mnt_namespace *old_ns = ns;
-            int err = rz_call_ksys_unshare(CLONE_NEWNS);
+            int err;
+
+            /* Hold a ref across ksys_unshare() so old_ns is neither freed nor
+               reaped by the put_mnt_ns kprobe before rz_transfer_ns_gaps(). */
+            get_mnt_ns(old_ns);
+            err = rz_call_ksys_unshare(CLONE_NEWNS);
 
             nsp = current->nsproxy;
             ns = nsp ? nsp->mnt_ns : NULL;
@@ -3020,6 +3025,7 @@ static void rz_unmount_current_ns(bool allow_unshare) {
                 up_write(rz_syms.namespace_sem);
                 atomic64_inc(&rz_setuid_unshared);
             }
+            rz_call_put_mnt_ns(old_ns);
         }
 
         if (ret) {

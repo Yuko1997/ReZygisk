@@ -457,8 +457,14 @@ static void _linker_release_dependency(struct linker *linker, int index, bool un
   dep->img = NULL;
   dep->map_size = 0;
 
-  if (unload && dep->is_manual_load && dep_map_size > 0)
-    munmap(dep_base, dep_map_size);
+  if (unload && dep->is_manual_load && dep_map_size > 0) {
+    if (rz_atexit_range_has_thread_dtor(dep_base, dep_map_size)) {
+      LOGW("Keeping dependency [%p+%zu] mapped due to active __cxa_thread_atexit callback",
+           dep_base, dep_map_size);
+    } else {
+      munmap(dep_base, dep_map_size);
+    }
+  }
 }
 
 static void _linker_release_dependencies(struct linker *linker, bool unload, bool run_destructors) {
@@ -491,8 +497,14 @@ void linker_destroy(struct linker *linker) {
   csoloader_elf_destroy(linker->img);
   linker->img = NULL;
 
-  if (main_base && main_map_size > 0)
-    munmap(main_base, main_map_size);
+  if (main_base && main_map_size > 0) {
+    if (rz_atexit_range_has_thread_dtor(main_base, main_map_size)) {
+      LOGW("Keeping module [%p+%zu] mapped due to active __cxa_thread_atexit callback",
+           main_base, main_map_size);
+    } else {
+      munmap(main_base, main_map_size);
+    }
+  }
 
   linker->dep_count = 0;
   linker->is_linked = false;

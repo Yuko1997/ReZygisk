@@ -41,6 +41,12 @@ static size_t g_capacity = 0;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_atomic_count = 0;
 
+static uintptr_t *g_thread_dtor_fns = NULL;
+static size_t g_thread_dtor_count = 0;
+static size_t g_thread_dtor_capacity = 0;
+static size_t g_thread_dtor_atomic_count = 0;
+static bool g_thread_dtor_overflow = false;
+
 static int g_warned_cap = 0;
 static int g_warned_oom = 0;
 static int g_warned_rehome_rounds = 0;
@@ -134,6 +140,38 @@ void rz_cxa_finalize(void *dso) {
   real_cxa_finalize(dso);
 }
 
+static void record_thread_dtor_fn(void (*fn)(void *)) {
+  uintptr_t addr = (uintptr_t)fn;
+
+  pthread_mutex_lock(&g_lock);
+  for (size_t i = 0; i < g_thread_dtor_count; i++) {
+    if (g_thread_dtor_fns[i] == addr) {
+      pthread_mutex_unlock(&g_lock);
+      return;
+    }
+  }
+  if (g_thread_dtor_count >= g_thread_dtor_capacity) {
+    if (g_thread_dtor_capacity >= RZ_ATEXIT_MAX_CAP) {
+      __atomic_store_n(&g_thread_dtor_overflow, true, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&g_lock);
+      return;
+    }
+    size_t new_cap = (g_thread_dtor_capacity == 0) ? 16 : g_thread_dtor_capacity * 2;
+    if (new_cap > RZ_ATEXIT_MAX_CAP) new_cap = RZ_ATEXIT_MAX_CAP;
+    uintptr_t *next = (uintptr_t *)atexit_realloc(g_thread_dtor_fns, new_cap * sizeof(*next));
+    if (!next) {
+      __atomic_store_n(&g_thread_dtor_overflow, true, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&g_lock);
+      return;
+    }
+    g_thread_dtor_fns = next;
+    g_thread_dtor_capacity = new_cap;
+  }
+  g_thread_dtor_fns[g_thread_dtor_count++] = addr;
+  __atomic_store_n(&g_thread_dtor_atomic_count, g_thread_dtor_count, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&g_lock);
+}
+
 int rz_cxa_thread_atexit(void (*fn)(void *), void *arg, void *dso) {
   (void)dso;
   if (!fn) return -1;
@@ -142,11 +180,32 @@ int rz_cxa_thread_atexit(void (*fn)(void *), void *arg, void *dso) {
   return real_cxa_atexit(fn, arg, NULL);
 #else
   /* Pass NULL dso_handle so bionic linker64 skips soinfo lookup/abort for
-     csoloader-mapped modules that do not exist in the system linker list. */
-  if (__cxa_thread_atexit_impl)
-    return __cxa_thread_atexit_impl(fn, arg, NULL);
-  return -1;
+     csoloader-mapped modules that do not exist in the system linker list.
+     Track registered callback addresses so linker_destroy() will not munmap
+     a module that still has a live thread-exit destructor. */
+  if (!__cxa_thread_atexit_impl) return -1;
+  record_thread_dtor_fn(fn);
+  return __cxa_thread_atexit_impl(fn, arg, NULL);
 #endif
+}
+
+bool rz_atexit_range_has_thread_dtor(void *base, size_t size) {
+  if (!base || size == 0) return false;
+  if (__atomic_load_n(&g_thread_dtor_overflow, __ATOMIC_ACQUIRE)) return true;
+  if (__atomic_load_n(&g_thread_dtor_atomic_count, __ATOMIC_ACQUIRE) == 0) return false;
+
+  uintptr_t lo = (uintptr_t)base;
+  bool found = false;
+
+  pthread_mutex_lock(&g_lock);
+  for (size_t i = 0; i < g_thread_dtor_count; i++) {
+    if (addr_in_range(g_thread_dtor_fns[i], lo, size)) {
+      found = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+  return found;
 }
 
 void csoloader_atexit_mark_resident(void) {
@@ -224,7 +283,9 @@ void csoloader_atexit_rehome(void) {
 }
 
 void csoloader_atexit_deinit(void) {
-  if (!g_entries && __atomic_load_n(&g_atomic_count, __ATOMIC_ACQUIRE) == 0)
+  if (!g_entries && !g_thread_dtor_fns &&
+      __atomic_load_n(&g_atomic_count, __ATOMIC_ACQUIRE) == 0 &&
+      __atomic_load_n(&g_thread_dtor_atomic_count, __ATOMIC_ACQUIRE) == 0)
     return;
 
   pthread_mutex_lock(&g_lock);
@@ -234,10 +295,18 @@ void csoloader_atexit_deinit(void) {
   g_count = 0;
   g_capacity = 0;
   __atomic_store_n(&g_atomic_count, 0, __ATOMIC_RELEASE);
+
+  uintptr_t *dtor_fns = g_thread_dtor_fns;
+  g_thread_dtor_fns = NULL;
+  g_thread_dtor_count = 0;
+  g_thread_dtor_capacity = 0;
+  __atomic_store_n(&g_thread_dtor_atomic_count, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_thread_dtor_overflow, false, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&g_lock);
 
   if (entries) {
     rz_atexit_zero_slots(entries, cap);
     free(entries);
   }
+  free(dtor_fns);
 }
