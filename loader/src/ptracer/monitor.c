@@ -4,6 +4,7 @@
 #include <time.h>
 #include <errno.h>
 
+#include <signal.h>
 #include <unistd.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
@@ -628,7 +629,7 @@ static bool rz_ctl_sock_init(void) {
   }
 
   chmod(path, 0600);
-  if (listen(kernel_ctl_sock_fd, 8) == -1) {
+  if (listen(kernel_ctl_sock_fd, 32) == -1) {
     PLOGE("rz_ctl_sock listen");
     close(kernel_ctl_sock_fd);
     kernel_ctl_sock_fd = -1;
@@ -640,7 +641,7 @@ static bool rz_ctl_sock_init(void) {
 
 static void rz_ctl_sock_callback(void) {
   while (1) {
-    int client = accept4(kernel_ctl_sock_fd, NULL, NULL, SOCK_CLOEXEC);
+    int client = accept4(kernel_ctl_sock_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (client == -1) {
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -1323,6 +1324,9 @@ static bool prepare_environment() {
 
 void init_monitor() {
   LOGI("ReZygisk %s", ZKSU_VERSION);
+
+  struct sigaction sa = { .sa_handler = SIG_IGN };
+  sigaction(SIGPIPE, &sa, NULL);
 
   if (!prepare_environment()) exit(1);
 

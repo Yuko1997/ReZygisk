@@ -94,7 +94,7 @@ ssize_t write_fd(int fd, int sendfd) {
 
   memcpy(CMSG_DATA(cmsg), &sendfd, sizeof(int));
 
-  ssize_t ret = sendmsg(fd, &msg, 0);
+  ssize_t ret = TEMP_FAILURE_RETRY(sendmsg(fd, &msg, MSG_NOSIGNAL));
   if (ret == -1) {
     PLOGE("sendmsg");
 
