@@ -89,7 +89,7 @@ static bool is_zygote_exec(struct task_struct *t, const char *f) {
 	size_t len;
 
 	if (!f || (len = strlen(f)) < 10) return false;
-	if (len >= 18 && !memcmp(f, "/system/bin/zygote", 18)) return true;
+	if (!strcmp(f, "/system/bin/zygote") || !strcmp(f, "/system/bin/zygote64")) return true;
 	if (len >= 23 && !memcmp(f, "/system/bin/app_process", 23)) {
 		struct task_struct *p;
 		bool sp = false;
