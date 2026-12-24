@@ -120,6 +120,7 @@ struct rz_patch_info {
 	void *dst;
 	const u32 *insns, *rollback;
 	int count, ret;
+	bool rollback_failed;
 	atomic_t cpus;
 };
 
@@ -130,9 +131,11 @@ static noinline int __nocfi patch_cb(void *data) {
 	if (atomic_inc_return(&p->cpus) == (int)num_online_cpus()) {
 		for (i = 0; i < p->count; i++) {
 			if ((ret = p->ops->patch_text_nosync((char *)p->dst + i * 4, p->insns[i]))) {
-				if (p->rollback)
+				if (p->rollback) {
 					for (j = 0; j < i; j++)
-						p->ops->patch_text_nosync((char *)p->dst + j * 4, p->rollback[j]);
+						if (p->ops->patch_text_nosync((char *)p->dst + j * 4, p->rollback[j]))
+							p->rollback_failed = true;
+				}
 				break;
 			}
 		}
@@ -145,10 +148,11 @@ static noinline int __nocfi patch_cb(void *data) {
 }
 
 static int write_insns(const struct rz_arm64_hook_ops *ops, void *dst,
-		       const u32 *insns, const u32 *rb, int n) {
-	struct rz_patch_info info = { ops, dst, insns, rb, n, 0, ATOMIC_INIT(0) };
+		       const u32 *insns, const u32 *rb, int n, bool *rb_failed) {
+	struct rz_patch_info info = { ops, dst, insns, rb, n, 0, false, ATOMIC_INIT(0) };
 	int ret = rz_compat_stop_machine(patch_cb, &info, cpu_online_mask);
 
+	if (rb_failed) *rb_failed = info.rollback_failed;
 	return ret ? ret : info.ret;
 }
 
@@ -228,14 +232,22 @@ err:
 
 static int commit_patch(struct rz_inline_hook *h) {
 	u32 rb[4];
-	int ret = write_insns(h->ops, (void *)h->patch_addr, h->patch_insns, h->orig_insns, h->patch_words);
+	bool rb_failed = false;
+	int ret = write_insns(h->ops, (void *)h->patch_addr, h->patch_insns,
+			      h->orig_insns, h->patch_words, &rb_failed);
 
 	if (!ret && (rz_compat_copy_from_kernel_nofault(rb, (void *)h->patch_addr, h->patch_words * 4) ||
 		     memcmp(rb, h->patch_insns, h->patch_words * 4))) {
-		write_insns(h->ops, (void *)h->patch_addr, h->orig_insns, h->patch_insns, h->patch_words);
+		if (write_insns(h->ops, (void *)h->patch_addr, h->orig_insns, NULL,
+				h->patch_words, NULL))
+			rb_failed = true;
 		ret = -EFAULT;
 	}
-	if (ret) { free_tramp(h->ops, h->trampoline); h->trampoline = NULL; return ret; }
+	if (ret) {
+		if (!rb_failed) free_tramp(h->ops, h->trampoline);
+		h->trampoline = NULL;
+		return ret;
+	}
 	h->patched = true;
 	return 0;
 }
@@ -289,7 +301,8 @@ int rz_arm64_hook_restore(struct rz_inline_hook *h) {
 	int ret;
 
 	if (!h || !h->patched || !h->ops) return 0;
-	if (!(ret = write_insns(h->ops, (void *)h->patch_addr, h->orig_insns, NULL, h->patch_words)))
+	if (!(ret = write_insns(h->ops, (void *)h->patch_addr, h->orig_insns, NULL,
+				h->patch_words, NULL)))
 		h->patched = false;
 	return ret;
 }
