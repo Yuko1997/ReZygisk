@@ -19,7 +19,8 @@
             "lifecycle": "Lifecycle monitoring",
             "mnt_guard": "Mount protection",
             "fd_hide": "File descriptor hiding",
-            "inject": "Kernel-assisted injection"
+            "inject": "Kernel-assisted injection",
+            "uid_hide": "App UID hiding"
           },
           "enabled": "Enabled",
           "disabled": "Disabled",

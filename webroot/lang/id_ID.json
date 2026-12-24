@@ -19,7 +19,8 @@
             "lifecycle": "Pemantauan siklus hidup",
             "mnt_guard": "Perlindungan mount",
             "fd_hide": "Penyembunyian deskriptor berkas",
-            "inject": "Injeksi berbantuan kernel"
+            "inject": "Injeksi berbantuan kernel",
+            "uid_hide": "Penyembunyian UID aplikasi"
           },
           "enabled": "Diaktifkan",
           "disabled": "Dinonaktifkan",

@@ -19,7 +19,8 @@
             "lifecycle": "수명 주기 모니터링",
             "mnt_guard": "마운트 보호",
             "fd_hide": "파일 디스크립터 숨김",
-            "inject": "커널 지원 주입"
+            "inject": "커널 지원 주입",
+            "uid_hide": "앱 UID 숨기기"
           },
           "enabled": "활성화됨",
           "disabled": "비활성화됨",

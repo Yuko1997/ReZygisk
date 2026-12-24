@@ -19,25 +19,31 @@ async function _getReZygiskState() {
   }
 }
 
+function _shellQuote(str) {
+  return `'${String(str).replace(/'/g, `'\\''`)}'`
+}
+
 async function _getModuleNames(modules) {
   const fullCommand = modules.map((mod) => {
-    const propPath = `/data/adb/modules/${mod.id}/module.prop`
+    const propPath = _shellQuote(`/data/adb/modules/${mod.id}/module.prop`)
 
-    return `printf % ; if test -f "${propPath}"; then /system/bin/grep '^name=' "${propPath}" | /system/bin/cut -d '=' -f 2- 2>/dev/null || true; else true; fi ; printf "\\n"`
+    return `if test -f ${propPath}; then /system/bin/grep '^name=' ${propPath} | /system/bin/head -n 1 | /system/bin/cut -d '=' -f 2- 2>/dev/null || true; fi; printf '\\n---RZ_MOD_SEP---\\n'`
   }).join(' ; ')
 
   const result = await exec(fullCommand)
   if (result.errno !== 0) {
-    setError('getModuleNames', 'Failed to execute command to retrieve module list names')
+    toast('Failed to retrieve module names!')
 
     return null
   }
 
-  return result.stdout.split('\n\n')
+  return result.stdout.split('\n---RZ_MOD_SEP---\n').map((s) => s.trim())
 }
 
 async function _updateDynamicElement() {
   const ReZygiskState = await _getReZygiskState()
+  if (!ReZygiskState) return
+
   const all_modules = []
   const strings = await getStrings(whichCurrentPage())
 
@@ -62,25 +68,47 @@ async function _updateDynamicElement() {
 
   if (all_modules.length !== 0) {
     const modules_list = document.getElementById('modules_list')
-    modules_list.innerHTML = `
-      <div id="modules_list_not_avaliable" class="not_avaliable">
-        ${strings.notAvaliable}
-      </div>
-    `
-    document.getElementById('modules_list_not_avaliable').style.display = 'none'
+    modules_list.replaceChildren()
+
+    const emptyNotice = document.createElement('div')
+    emptyNotice.id = 'modules_list_not_avaliable'
+    emptyNotice.className = 'not_avaliable'
+    emptyNotice.textContent = strings.notAvaliable
+    emptyNotice.style.display = 'none'
+    modules_list.appendChild(emptyNotice)
 
     const module_names = await _getModuleNames(all_modules)
-    module_names.forEach((module_name, i) => all_modules[i].name = module_name)
+    all_modules.forEach((mod, i) => {
+      const resolved = module_names && module_names[i] ? module_names[i] : ''
+      mod.name = resolved || mod.id
+    })
 
     all_modules.forEach((module) => {
-      modules_list.innerHTML +=
-        `<div class="dim card" style="padding: 25px 15px; cursor: pointer;">
-          <div class="dimc" style="font-size: 1.1em;">${module.name}</div>
-          <div class="dimc desc" style="font-size: 0.9em; margin-top: 3px; white-space: nowrap; align-items: center; display: flex;">
-            <div class="dimc arch_desc">${strings.arch}</div>
-            <div class="dimc" style="margin-left: 5px;">${module.bitsUsed.join(' / ')}</div>
-          </div>
-        </div>`
+      const card = document.createElement('div')
+      card.className = 'dim card'
+      card.style.cssText = 'padding: 25px 15px; cursor: pointer;'
+
+      const title = document.createElement('div')
+      title.className = 'dimc'
+      title.style.fontSize = '1.1em'
+      title.textContent = module.name
+
+      const desc = document.createElement('div')
+      desc.className = 'dimc desc'
+      desc.style.cssText = 'font-size: 0.9em; margin-top: 3px; white-space: nowrap; align-items: center; display: flex;'
+
+      const archLabel = document.createElement('div')
+      archLabel.className = 'dimc arch_desc'
+      archLabel.textContent = strings.arch
+
+      const archValue = document.createElement('div')
+      archValue.className = 'dimc'
+      archValue.style.marginLeft = '5px'
+      archValue.textContent = module.bitsUsed.join(' / ')
+
+      desc.append(archLabel, archValue)
+      card.append(title, desc)
+      modules_list.appendChild(card)
     })
   }
 }

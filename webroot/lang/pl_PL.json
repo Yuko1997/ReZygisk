@@ -19,7 +19,8 @@
             "lifecycle": "Monitorowanie cyklu życia",
             "mnt_guard": "Ochrona montowań",
             "fd_hide": "Ukrywanie deskryptorów plików",
-            "inject": "Wstrzykiwanie wspomagane przez jądro"
+            "inject": "Wstrzykiwanie wspomagane przez jądro",
+            "uid_hide": "Ukrywanie UID aplikacji"
           },
           "enabled": "Włączony",
           "disabled": "Wyłączony",

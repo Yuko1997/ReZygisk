@@ -19,7 +19,8 @@
             "lifecycle": "Monitoramento do ciclo de vida",
             "mnt_guard": "Proteção de montagens",
             "fd_hide": "Ocultação de descritores de arquivos",
-            "inject": "Injeção assistida pelo kernel"
+            "inject": "Injeção assistida pelo kernel",
+            "uid_hide": "Ocultação de UID de apps"
           },
           "enabled": "Ativado",
           "disabled": "Desativado",

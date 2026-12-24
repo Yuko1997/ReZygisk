@@ -19,7 +19,8 @@
             "lifecycle": "生命周期监控",
             "mnt_guard": "挂载保护",
             "fd_hide": "文件描述符隐藏",
-            "inject": "内核辅助注入"
+            "inject": "内核辅助注入",
+            "uid_hide": "应用 UID 隐藏"
           },
           "enabled": "已启用",
           "disabled": "已停用",

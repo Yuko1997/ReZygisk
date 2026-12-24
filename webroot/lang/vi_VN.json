@@ -19,7 +19,8 @@
             "lifecycle": "Giám sát vòng đời",
             "mnt_guard": "Bảo vệ điểm gắn kết",
             "fd_hide": "Ẩn bộ mô tả tệp",
-            "inject": "Chèn mã với sự hỗ trợ của nhân"
+            "inject": "Chèn mã với sự hỗ trợ của nhân",
+            "uid_hide": "Ẩn UID ứng dụng"
           },
           "enabled": "Đã bật",
           "disabled": "Đã tắt",

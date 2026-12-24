@@ -3,7 +3,9 @@ import utils from '../utils.js'
 import { exec, fullScreen } from '../../kernelsu.js'
 
 const KERNEL_CONF_PATH = '/data/adb/modules/rezygisk/kernel-modules.conf'
-const PTRACE_BIN_PATH = '/data/adb/modules/rezygisk/bin/zygisk-ptrace64'
+const PTRACE_BIN_64 = '/data/adb/modules/rezygisk/bin/zygisk-ptrace64'
+const PTRACE_BIN_32 = '/data/adb/modules/rezygisk/bin/zygisk-ptrace32'
+const PTRACE_RUN = `if [ -x '${PTRACE_BIN_64}' ]; then PBIN='${PTRACE_BIN_64}'; else PBIN='${PTRACE_BIN_32}'; fi`
 
 function _writeState(ConfigState) {
   return localStorage.setItem('/ReZygisk/webui_config', JSON.stringify(ConfigState))
@@ -91,7 +93,7 @@ export async function load() {
 
     utils.addListener(rz_hide_cacerts_switch, 'click', async () => {
       const enabled = rz_hide_cacerts_switch.checked ? '1' : '0'
-      const cmd = `if [ -f '${KERNEL_CONF_PATH}' ]; then if grep -q '^hide_cacerts=' '${KERNEL_CONF_PATH}'; then sed -i 's/^hide_cacerts=.*/hide_cacerts=${enabled}/' '${KERNEL_CONF_PATH}'; else printf '\\nhide_cacerts=${enabled}\\n' >> '${KERNEL_CONF_PATH}'; fi; else printf 'hide_cacerts=${enabled}\\n' > '${KERNEL_CONF_PATH}'; fi; '${PTRACE_BIN_PATH}' kernel-cmd 1 hide_cacerts=${enabled} >/dev/null 2>&1 || true`
+      const cmd = `if [ -f '${KERNEL_CONF_PATH}' ]; then if grep -q '^hide_cacerts=' '${KERNEL_CONF_PATH}'; then sed -i 's/^hide_cacerts=.*/hide_cacerts=${enabled}/' '${KERNEL_CONF_PATH}'; else printf '\\nhide_cacerts=${enabled}\\n' >> '${KERNEL_CONF_PATH}'; fi; else printf 'hide_cacerts=${enabled}\\n' > '${KERNEL_CONF_PATH}'; fi; ${PTRACE_RUN}; "$PBIN" kernel-cmd 1 hide_cacerts=${enabled} >/dev/null 2>&1 || true`
       try {
         await exec(cmd)
       } catch {
@@ -111,7 +113,7 @@ export async function load() {
 
     utils.addListener(rz_uid_hide_switch, 'click', async () => {
       const enabled = rz_uid_hide_switch.checked ? '1' : '0'
-      const cmd = `if [ -f '${KERNEL_CONF_PATH}' ]; then if grep -q '^uid_hide=' '${KERNEL_CONF_PATH}'; then sed -i 's/^uid_hide=.*/uid_hide=${enabled}/' '${KERNEL_CONF_PATH}'; else printf '\\nuid_hide=${enabled}\\n' >> '${KERNEL_CONF_PATH}'; fi; else printf 'uid_hide=${enabled}\\n' > '${KERNEL_CONF_PATH}'; fi; '${PTRACE_BIN_PATH}' kernel-cmd 4 enable=${enabled} >/dev/null 2>&1 || true; if [ '${enabled}' = '1' ] && [ -f /data/adb/modules/rezygisk/uid_hide_sync.sh ]; then sh /data/adb/modules/rezygisk/uid_hide_sync.sh >/dev/null 2>&1 || true; fi`
+      const cmd = `if [ -f '${KERNEL_CONF_PATH}' ]; then if grep -q '^uid_hide=' '${KERNEL_CONF_PATH}'; then sed -i 's/^uid_hide=.*/uid_hide=${enabled}/' '${KERNEL_CONF_PATH}'; else printf '\\nuid_hide=${enabled}\\n' >> '${KERNEL_CONF_PATH}'; fi; else printf 'uid_hide=${enabled}\\n' > '${KERNEL_CONF_PATH}'; fi; ${PTRACE_RUN}; "$PBIN" kernel-cmd 4 enable=${enabled} >/dev/null 2>&1 || true; if [ '${enabled}' = '1' ] && [ -f /data/adb/modules/rezygisk/uid_hide_sync.sh ]; then (sh /data/adb/modules/rezygisk/uid_hide_sync.sh </dev/null >/dev/null 2>&1 &); fi`
       try {
         await exec(cmd)
       } catch {

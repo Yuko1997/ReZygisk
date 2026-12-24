@@ -19,7 +19,8 @@
             "lifecycle": "Lebenszyklus überwachen",
             "mnt_guard": "Mount-Schutz",
             "fd_hide": "Dateideskriptoren verbergen",
-            "inject": "Kernelgestützte Injektion"
+            "inject": "Kernelgestützte Injektion",
+            "uid_hide": "App-UID-Verbergung"
           },
           "enabled": "Aktiviert",
           "disabled": "Deaktiviert",

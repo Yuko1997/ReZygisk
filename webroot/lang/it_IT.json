@@ -19,7 +19,8 @@
             "lifecycle": "Monitoraggio del ciclo di vita",
             "mnt_guard": "Protezione dei mount",
             "fd_hide": "Occultamento dei descrittori di file",
-            "inject": "Iniezione assistita dal kernel"
+            "inject": "Iniezione assistita dal kernel",
+            "uid_hide": "Nascondimento UID app"
           },
           "enabled": "Abilitato",
           "disabled": "Disabilitato",

@@ -19,7 +19,8 @@
             "lifecycle": "Yaşam döngüsü izleme",
             "mnt_guard": "Bağlama noktası koruması",
             "fd_hide": "Dosya tanımlayıcılarını gizleme",
-            "inject": "Çekirdek destekli enjeksiyon"
+            "inject": "Çekirdek destekli enjeksiyon",
+            "uid_hide": "Uygulama UID gizleme"
           },
           "enabled": "Etkin",
           "disabled": "Devre dışı",

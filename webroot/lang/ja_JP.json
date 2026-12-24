@@ -19,7 +19,8 @@
             "lifecycle": "ライフサイクル監視",
             "mnt_guard": "マウント保護",
             "fd_hide": "ファイルディスクリプタの隠蔽",
-            "inject": "カーネル支援による注入"
+            "inject": "カーネル支援による注入",
+            "uid_hide": "アプリ UID 非表示"
           },
           "enabled": "有効",
           "disabled": "無効",

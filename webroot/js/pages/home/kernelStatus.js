@@ -2,7 +2,8 @@ const modules = [
   ['lifecycle', 1 << 0],
   ['mnt_guard', 1 << 1],
   ['fd_hide', 1 << 2],
-  ['inject', 1 << 3]
+  ['inject', 1 << 3],
+  ['uid_hide', 1 << 4]
 ]
 
 function moduleState(section, available) {

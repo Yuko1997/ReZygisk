@@ -1,6 +1,16 @@
 import { whichCurrentPage } from '../navbar.js'
 import { getStrings } from '../pageLoader.js'
+import utils from '../utils.js'
 import { exec, toast } from '../../kernelsu.js'
+
+async function _execPtraceCtl(subcmd) {
+  const bin = '/data/adb/modules/rezygisk/bin'
+  const res = await exec(`${bin}/zygisk-ptrace64 ctl ${subcmd}`)
+  if (res.errno === 127) {
+    return exec(`${bin}/zygisk-ptrace32 ctl ${subcmd}`)
+  }
+  return res
+}
 
 async function _getMonitorState() {
   const stateCmd = await exec('/system/bin/cat /data/adb/rezygisk/state.json')
@@ -53,21 +63,21 @@ export async function load() {
   const monitor_status = document.getElementById('monitor_status')
   const strings = await getStrings(whichCurrentPage())
 
-  monitor_start.addEventListener('click', () => {
+  utils.addListener(monitor_start, 'click', () => {
     if (![ strings.monitor.status.tracing, strings.monitor.status.stopping, strings.monitor.status.stopped ].includes(monitor_status.innerHTML)) return;
     monitor_status.innerHTML = strings.monitor.status.tracing
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl start')
+    _execPtraceCtl('start')
   })
 
-  monitor_stop.addEventListener('click', () => {
+  utils.addListener(monitor_stop, 'click', () => {
     monitor_status.innerHTML = strings.monitor.status.exiting
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl exit')
+    _execPtraceCtl('exit')
   })
 
-  monitor_pause.addEventListener('click', () => {
+  utils.addListener(monitor_pause, 'click', () => {
     if (![ strings.monitor.status.tracing, strings.monitor.status.stopping, strings.monitor.status.stopped ].includes(monitor_status.innerHTML)) return;
     monitor_status.innerHTML = strings.monitor.status.stopped
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl stop')
+    _execPtraceCtl('stop')
   })
 
   return;
