@@ -144,6 +144,10 @@ void rz_mg_mountinfo_record_gap_ids_batch(struct mnt_namespace *ns, const int *g
 	gap_upsert(ns, gids, cnt, true);
 }
 
+void rz_mg_mountinfo_record_gap_ids_force(struct mnt_namespace *ns, const int *gids, unsigned int cnt) {
+	gap_upsert(ns, gids, cnt, false);
+}
+
 void rz_mg_mountinfo_transfer_ns_gaps(struct mnt_namespace *old_ns, struct mnt_namespace *new_ns) {
 	struct rz_gap_node *cur;
 	int snap[RZ_MAX_GAP_IDS];
@@ -215,7 +219,7 @@ static unsigned int mi_prepare(struct seq_file *m, int *out) {
 	pm = (struct proc_mounts *)READ_ONCE(m->private);
 	tns = pm ? READ_ONCE(pm->ns)
 		 : (current->nsproxy ? READ_ONCE(current->nsproxy->mnt_ns) : NULL);
-	if (!tns || tns == READ_ONCE(rz_mi_native_ns)) return 0;
+	if (!tns) return 0;
 	uid = from_kuid_munged(&init_user_ns, current_uid());
 	if (!(uid == RZ_AID_WEBVIEW_ZYGOTE ||
 	      (uid >= READ_ONCE(rz_mg_unmount_min_uid) && (uid % 100000u) >= RZ_DEFAULT_MIN_UID)) ||

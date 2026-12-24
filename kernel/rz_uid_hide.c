@@ -206,7 +206,8 @@ static bool uid_should_hide(uid_t caller, uid_t target) {
 	if (!READ_ONCE(rz_uid_hide_enabled) || !READ_ONCE(rz_policy_synced) || target == caller)
 		return false;
 	app = target % RZ_USER_UID_STRIDE;
-	if (app < 10000u || app >= 20000u) return false;
+	if (!((app >= 10000u && app < 20000u) || (app >= 90000u && app < 100000u)))
+		return false;
 	if (likely(rz_stats)) this_cpu_inc(rz_stats->queries);
 
 	rcu_read_lock();

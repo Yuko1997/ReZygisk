@@ -64,6 +64,11 @@ static void disarm_probe_locked(void) {
 	rz_ctl_probe_armed = false;
 }
 
+/*
+ * Session-scoped crash recovery: LOCKDOWN disarms the prctl kprobe while any
+ * control fd is open; if all holders (monitor/zygiskd) exit and open_fds drops
+ * to 0, rearm so a restarted monitor can re-establish the control channel.
+ */
 static void rearm_work_fn(struct work_struct *w) {
 	if (READ_ONCE(rz_ctl_stopping)) return;
 	mutex_lock(&rz_ctl_probe_lock);
@@ -91,6 +96,7 @@ static long ctl_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
 	if (READ_ONCE(rz_ctl_stopping)) return -ENODEV;
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID)) return -EPERM;
 	if (cmd == RZ_CTL_IOCTL_LOCKDOWN) {
+		/* Disarm prctl handshake kprobe for the active control session. */
 		mutex_lock(&rz_ctl_probe_lock); disarm_probe_locked(); mutex_unlock(&rz_ctl_probe_lock);
 		return 0;
 	}

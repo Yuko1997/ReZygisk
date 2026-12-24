@@ -35,6 +35,7 @@ void rz_mg_mountinfo_set_native_target(struct mnt_namespace *ns, int root_gid);
 unsigned int rz_mg_mountinfo_collect_missing_gids_locked(
 	struct mnt_namespace *ns, const int *gids, unsigned int gid_cnt, int *missing_out);
 void rz_mg_mountinfo_record_gap_ids_batch(struct mnt_namespace *ns, const int *gids, unsigned int gid_cnt);
+void rz_mg_mountinfo_record_gap_ids_force(struct mnt_namespace *ns, const int *gids, unsigned int gid_cnt);
 void rz_mg_mountinfo_transfer_ns_gaps(struct mnt_namespace *old_ns, struct mnt_namespace *new_ns);
 void rz_mg_mountinfo_clear_all_gaps(void);
 void rz_mg_mountinfo_sync_probes(void);

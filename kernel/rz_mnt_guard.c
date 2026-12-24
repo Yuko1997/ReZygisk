@@ -97,9 +97,6 @@ static struct {
 	void (*free_nsproxy)(struct nsproxy *);
 	void (*set_fs_root)(struct fs_struct *, const struct path *);
 	void (*set_fs_pwd)(struct fs_struct *, const struct path *);
-	int (*mnt_alloc_group_id)(struct mount *);
-	int (*invent_group_ids)(struct mount *, bool);
-	struct ida *mnt_group_ida;
 	struct vfsmount *(*mntget)(struct vfsmount *);
 } s;
 
@@ -135,6 +132,7 @@ static struct nsproxy *rz_native_nsp;
 static bool rz_native_attempted;
 static unsigned int rz_native_fail_streak;
 static int rz_native_root_gid;
+static u64 rz_native_event;
 
 struct rz_umount_tw { struct callback_head work; uid_t target_uid; };
 
@@ -163,8 +161,7 @@ static bool is_init_mnt_ns(const struct mnt_namespace *ns) {
 bool rz_mg_native_ns_supported(void) {
 	return s.switch_task_namespaces && s.free_nsproxy && s.set_fs_root &&
 	       s.set_fs_pwd && s.mntget && s.umount_tree && s.namespace_unlock &&
-	       (s.create_new_namespaces || s.nsproxy_cachep) &&
-	       (s.mnt_alloc_group_id || s.invent_group_ids || s.mnt_group_ida);
+	       (s.create_new_namespaces || s.nsproxy_cachep);
 }
 
 bool rz_mg_uid_is_exempt(uid_t uid) {
@@ -464,7 +461,8 @@ static noinline unsigned int __nocfi privatize_and_filter(
 }
 
 static noinline int __nocfi apply_guard_locked(struct mnt_namespace *ns, bool *norm,
-					       bool do_priv, bool rec_gaps, bool *out_rem) {
+					       bool do_priv, bool rec_gaps, bool *out_rem,
+					       int *out_gaps, unsigned int *out_gap_cnt) {
 	struct mount *scands[64], **hcands = NULL, **cands = scands;
 	char *pbuf = NULL;
 	unsigned int cap = ARRAY_SIZE(scands), cnt, i, j, pass;
@@ -522,12 +520,20 @@ static noinline int __nocfi apply_guard_locked(struct mnt_namespace *ns, bool *n
 			any = true;
 		}
 		down_write(s.namespace_sem);
-		if (rec_gaps && before > after && ca_cnt && READ_ONCE(rz_mg_mountinfo_remap) &&
-		    rz_mg_mountinfo_gap_record_enabled()) {
-			int miss[RZ_MAX_GAP_IDS];
-			unsigned int mc = rz_mg_mountinfo_collect_missing_gids_locked(ns, ca_gids, ca_cnt, miss);
+		if (before > after && ca_cnt && READ_ONCE(rz_mg_mountinfo_remap)) {
+			if (out_gaps && out_gap_cnt) {
+				int miss[RZ_MAX_GAP_IDS];
+				unsigned int mc = rz_mg_mountinfo_collect_missing_gids_locked(ns, ca_gids, ca_cnt, miss);
+				unsigned int k;
 
-			if (mc) rz_mg_mountinfo_record_gap_ids_batch(ns, miss, mc);
+				for (k = 0; k < mc && *out_gap_cnt < RZ_MAX_GAP_IDS; k++)
+					out_gaps[(*out_gap_cnt)++] = miss[k];
+			} else if (rec_gaps && rz_mg_mountinfo_gap_record_enabled()) {
+				int miss[RZ_MAX_GAP_IDS];
+				unsigned int mc = rz_mg_mountinfo_collect_missing_gids_locked(ns, ca_gids, ca_cnt, miss);
+
+				if (mc) rz_mg_mountinfo_record_gap_ids_batch(ns, miss, mc);
+			}
 		}
 		if (!trunc) { *norm = true; break; }
 	}
@@ -573,7 +579,8 @@ static noinline bool __nocfi maybe_create_native_ns(struct mnt_namespace *src,
 	struct mnt_namespace *filt = NULL, *clean = NULL;
 	struct mount *ch[16], *top;
 	struct nsproxy *tpl = NULL;
-	unsigned int clen, i;
+	int nat_gaps[RZ_MAX_GAP_IDS];
+	unsigned int clen, i, nat_gap_cnt = 0;
 	bool norm = false, rsh = false;
 	int ret;
 
@@ -586,7 +593,7 @@ static noinline bool __nocfi maybe_create_native_ns(struct mnt_namespace *src,
 	if (IS_ERR_OR_NULL(filt)) { ret = IS_ERR(filt) ? PTR_ERR(filt) : -ENOMEM; filt = NULL; goto fail; }
 
 	down_write(s.namespace_sem);
-	ret = apply_guard_locked(filt, &norm, true, false, NULL);
+	ret = apply_guard_locked(filt, &norm, true, false, NULL, nat_gaps, &nat_gap_cnt);
 	up_write(s.namespace_sem);
 	if (ret || !norm) { ret = ret ?: -EFAULT; goto fail; }
 
@@ -601,27 +608,17 @@ static noinline bool __nocfi maybe_create_native_ns(struct mnt_namespace *src,
 	top = clen ? ch[clen - 1] : NULL;
 	if (!top || !top->mnt.mnt_root) { up_write(s.namespace_sem); ret = -ENOENT; goto fail; }
 
+	/*
+	 * Keep the stock Android root propagation (MS_SLAVE -> master:1)
+	 * instead of allocating a new peer-group ID for clean->root.
+	 */
 	write_seqlock(s.mount_lock);
 	for (i = 0; i < clen; i++)
-		if ((ch[i]->mnt.mnt_flags & MNT_SHARED) || ch[i]->mnt_master)
-			s.change_mnt_propagation(ch[i], MS_PRIVATE);
+		if (ch[i]->mnt.mnt_flags & MNT_SHARED)
+			s.change_mnt_propagation(ch[i], MS_SLAVE);
 	write_sequnlock(s.mount_lock);
-
-	ret = 0;
-	if (!top->mnt_group_id) {
-		if (s.mnt_alloc_group_id) ret = s.mnt_alloc_group_id(top);
-		else if (s.invent_group_ids) ret = s.invent_group_ids(top, false);
-		else if (s.mnt_group_ida) {
-			int id = ida_alloc_min(s.mnt_group_ida, 1, GFP_KERNEL);
-
-			if (id < 0) ret = id; else top->mnt_group_id = id;
-		} else ret = -EOPNOTSUPP;
-	}
-	if (ret) { up_write(s.namespace_sem); goto fail; }
-	write_seqlock(s.mount_lock);
-	s.change_mnt_propagation(top, MS_SHARED);
-	write_sequnlock(s.mount_lock);
-	WRITE_ONCE(rz_native_root_gid, top->mnt_group_id);
+	WRITE_ONCE(rz_native_root_gid, 0);
+	WRITE_ONCE(rz_native_event, READ_ONCE(clean->event));
 	up_write(s.namespace_sem);
 
 	tpl = alloc_nsproxy_for_mnt(clean, uns);
@@ -630,11 +627,13 @@ static noinline bool __nocfi maybe_create_native_ns(struct mnt_namespace *src,
 	WRITE_ONCE(rz_native_root, top);
 	WRITE_ONCE(rz_native_ns, clean);
 	smp_store_release(&rz_native_nsp, tpl);
-	rz_mg_mountinfo_set_native_target(clean, READ_ONCE(rz_native_root_gid));
+	rz_mg_mountinfo_set_native_target(clean, 0);
+	if (nat_gap_cnt)
+		rz_mg_mountinfo_record_gap_ids_force(clean, nat_gaps, nat_gap_cnt);
 	atomic64_inc(&rz_native_created);
 	rz_native_fail_streak = 0;
 	mutex_unlock(&rz_native_lock);
-	return READ_ONCE(rz_native_root_gid) > 1;
+	return nat_gap_cnt > 0;
 fail:
 	if (tpl) put_nsproxy_safe(tpl);
 	if (clean) s.put_mnt_ns(clean);
@@ -646,21 +645,24 @@ fail:
 }
 
 static noinline bool __nocfi try_switch_native_ns(void) {
-	struct nsproxy *tpl = smp_load_acquire(&rz_native_nsp), *cur;
-	struct mnt_namespace *clean = READ_ONCE(rz_native_ns);
-	struct mount *eff = READ_ONCE(rz_native_root);
+	rz_copy_mnt_ns_fn orig_copy = (rz_copy_mnt_ns_fn)rz_copy_hook.trampoline;
+	struct nsproxy *tpl = smp_load_acquire(&rz_native_nsp), *cur, *nsp;
+	struct mnt_namespace *clean = READ_ONCE(rz_native_ns), *nns;
+	struct user_namespace *uns;
+	struct mount *ch[16], *top = NULL;
 	struct fs_struct *fs = current->fs;
-	struct path root;
+	struct path root = { };
+	unsigned int clen;
 	bool shared;
 
-	if (!tpl || !clean || !eff || !rz_mg_native_ns_supported() ||
+	if (!tpl || !clean || !orig_copy || !rz_mg_native_ns_supported() ||
 	    in_atomic() || !current->mm || !thread_group_empty(current) || !(cur = current->nsproxy))
 		return false;
 	if (cur->uts_ns != tpl->uts_ns || cur->ipc_ns != tpl->ipc_ns ||
 	    cur->pid_ns_for_children != tpl->pid_ns_for_children ||
 	    cur->net_ns != tpl->net_ns || cur->cgroup_ns != tpl->cgroup_ns ||
 	    cur->time_ns != tpl->time_ns || cur->time_ns_for_children != tpl->time_ns_for_children ||
-	    !fs || !eff->mnt.mnt_root) {
+	    !fs) {
 		atomic64_inc(&rz_native_fallbacks);
 		return false;
 	}
@@ -669,10 +671,63 @@ static noinline bool __nocfi try_switch_native_ns(void) {
 	spin_unlock(&fs->lock);
 	if (shared) { atomic64_inc(&rz_native_fallbacks); return false; }
 
-	root.mnt = s.mntget(&eff->mnt);
-	root.dentry = dget(eff->mnt.mnt_root);
-	get_nsproxy(tpl);
-	s.switch_task_namespaces(current, tpl);
+	/*
+	 * Because rz_native_ns keeps stock MS_SLAVE (master:1) root propagation,
+	 * late boot mounts under / (e.g. service.sh bindhosts) can propagate into
+	 * clean after creation. Lazily scrub clean whenever clean->event advances.
+	 */
+	if (unlikely(READ_ONCE(clean->event) != READ_ONCE(rz_native_event))) {
+		mutex_lock(&rz_native_lock);
+		if (READ_ONCE(rz_native_ns) == clean &&
+		    READ_ONCE(clean->event) != READ_ONCE(rz_native_event)) {
+			bool norm = false;
+
+			down_write(s.namespace_sem);
+			apply_guard_locked(clean, &norm, false, true, NULL, NULL, NULL);
+			WRITE_ONCE(rz_native_event, READ_ONCE(clean->event));
+			up_write(s.namespace_sem);
+		}
+		mutex_unlock(&rz_native_lock);
+	}
+
+	/*
+	 * Clone a dedicated mnt_namespace per process from the clean template so
+	 * distinct App UIDs transitioning out of init_ns never share a mnt_ns inode.
+	 */
+	uns = clean->user_ns ?: current_cred()->user_ns;
+	nns = orig_copy(CLONE_NEWNS, clean, uns, NULL);
+	if (IS_ERR_OR_NULL(nns)) {
+		if (IS_ERR(nns)) record_err(PTR_ERR(nns));
+		atomic64_inc(&rz_native_fallbacks);
+		return false;
+	}
+
+	down_read(s.namespace_sem);
+	clen = nns->root ? get_root_chain(nns->root, ch, ARRAY_SIZE(ch)) : 0;
+	top = clen ? ch[clen - 1] : NULL;
+	if (top && top->mnt.mnt_root) {
+		root.mnt = s.mntget(&top->mnt);
+		root.dentry = dget(top->mnt.mnt_root);
+	}
+	up_read(s.namespace_sem);
+	if (!root.mnt || !root.dentry) {
+		s.put_mnt_ns(nns);
+		atomic64_inc(&rz_native_fallbacks);
+		return false;
+	}
+
+	nsp = alloc_nsproxy_for_mnt(nns, uns);
+	if (IS_ERR_OR_NULL(nsp)) {
+		if (IS_ERR(nsp)) record_err(PTR_ERR(nsp));
+		rz_compat_path_put(&root);
+		s.put_mnt_ns(nns);
+		atomic64_inc(&rz_native_fallbacks);
+		return false;
+	}
+
+	rz_mg_mountinfo_transfer_ns_gaps(clean, nns);
+	s.put_mnt_ns(nns);
+	s.switch_task_namespaces(current, nsp);
 	s.set_fs_root(fs, &root);
 	s.set_fs_pwd(fs, &root);
 	rz_compat_path_put(&root);
@@ -718,7 +773,7 @@ static noinline struct mnt_namespace *__nocfi rz_guard_copy_mnt_ns(
 			int ret;
 
 			down_write(s.namespace_sem);
-			ret = apply_guard_locked(new_ns, &norm, true, true, NULL);
+			ret = apply_guard_locked(new_ns, &norm, true, true, NULL, NULL, NULL);
 			up_write(s.namespace_sem);
 			if (ret) { atomic64_inc(&rz_umount_fail); record_err(ret); }
 		}
@@ -825,7 +880,7 @@ static noinline void __nocfi unmount_current_ns(bool allow_override) {
 	}
 
 	down_write(s.namespace_sem);
-	ret = apply_guard_locked(ns, &norm, unshared, true, &removed);
+	ret = apply_guard_locked(ns, &norm, unshared, true, &removed, NULL, NULL);
 	up_write(s.namespace_sem);
 
 	if (!ret && removed && (s.ksys_unshare || s.switch_task_namespaces) &&
@@ -932,7 +987,7 @@ static noinline int __nocfi clean_pid_ns(pid_t pid) {
 	if (!ns) return -ENOENT;
 	if (is_init_mnt_ns(ns)) { s.put_mnt_ns(ns); return -EPERM; }
 	down_write(s.namespace_sem);
-	ret = apply_guard_locked(ns, &norm, false, true, NULL);
+	ret = apply_guard_locked(ns, &norm, false, true, NULL, NULL, NULL);
 	up_write(s.namespace_sem);
 	s.put_mnt_ns(ns);
 	if (!ret) atomic64_inc(&rz_clean_pid_calls);
@@ -1047,9 +1102,6 @@ int rz_mnt_guard_init(void) {
 		{ &s.free_nsproxy, "free_nsproxy", true },
 		{ &s.set_fs_root, "set_fs_root", true },
 		{ &s.set_fs_pwd, "set_fs_pwd", true },
-		{ &s.mnt_alloc_group_id, "mnt_alloc_group_id", true },
-		{ &s.invent_group_ids, "invent_group_ids", true },
-		{ &s.mnt_group_ida, "mnt_group_ida", true },
 		{ &s.mntget, "mntget", true },
 	};
 	int ret;
@@ -1149,6 +1201,7 @@ void __nocfi rz_mnt_guard_exit(void) {
 		mutex_lock(&rz_native_lock);
 		WRITE_ONCE(rz_native_root, NULL);
 		WRITE_ONCE(rz_native_root_gid, 0);
+		WRITE_ONCE(rz_native_event, 0);
 		rz_mg_mountinfo_set_native_target(NULL, 0);
 		if (rz_native_nsp) { put_nsproxy_safe(rz_native_nsp); rz_native_nsp = NULL; }
 		if (rz_native_ns) { s.put_mnt_ns(rz_native_ns); rz_native_ns = NULL; }
