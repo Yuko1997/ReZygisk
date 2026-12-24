@@ -28,12 +28,19 @@
 
 typedef int (*rz_proc_fd_link_fn)(struct dentry *, struct path *);
 
+struct rz_fd_id {
+	const struct file *file_ptr;
+	const struct super_block *sb;
+	unsigned long ino;
+};
+
 struct rz_fd_rule {
 	struct hlist_node hnode;
 	struct rcu_head rcu;
 	pid_t tgid;
 	struct pid *tgid_pid;
 	unsigned int fd;
+	struct rz_fd_id id;
 };
 
 bool rz_fd_hide_enabled = true;
@@ -81,24 +88,45 @@ static bool parse_uint(const char *s, unsigned int len, unsigned int *out) {
 	return true;
 }
 
+static void rz_fd_retire_locked(struct rz_fd_rule *r);
+
+static void rz_fd_retire_stale(pid_t tgid, unsigned int fd, const struct rz_fd_id *id) {
+	struct rz_fd_rule *r;
+	struct hlist_node *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&rz_fd_lock, flags);
+	hash_for_each_possible_safe(rz_fd_ht, r, tmp, hnode, (u32)tgid) {
+		if (r->tgid == tgid && r->fd == fd &&
+		    r->id.file_ptr == id->file_ptr &&
+		    r->id.sb == id->sb && r->id.ino == id->ino) {
+			rz_fd_retire_locked(r);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rz_fd_lock, flags);
+}
+
 static bool rz_fd_should_hide(struct dentry *dentry) {
 	struct dentry *dfd, *dpid, *dpar;
 	struct rz_fd_rule *r;
+	struct task_struct *task = NULL;
+	struct rz_fd_id exp_id = { };
 	unsigned int fd = 0, tgid_u = 0;
-	int tgid;
-	bool hit = false;
+	int tgid = 0;
+	bool found = false, match = false;
 
 	rcu_read_lock();
 	dfd = READ_ONCE(dentry->d_parent);
 	if (!dfd || READ_ONCE(dfd->d_name.len) != 2 || !READ_ONCE(dfd->d_name.name) ||
 	    memcmp(READ_ONCE(dfd->d_name.name), "fd", 2))
-		goto out;
+		goto out_rcu;
 	dpid = READ_ONCE(dfd->d_parent);
 	if (!dpid ||
 	    !parse_uint((const char *)READ_ONCE(dentry->d_name.name), READ_ONCE(dentry->d_name.len), &fd) ||
 	    !parse_uint((const char *)READ_ONCE(dpid->d_name.name), READ_ONCE(dpid->d_name.len), &tgid_u) ||
 	    !tgid_u || tgid_u > (unsigned int)INT_MAX)
-		goto out;
+		goto out_rcu;
 	tgid = (int)tgid_u;
 	dpar = READ_ONCE(dpid->d_parent);
 	if (dpar && READ_ONCE(dpar->d_name.len) == 4 && READ_ONCE(dpar->d_name.name) &&
@@ -112,14 +140,40 @@ static bool rz_fd_should_hide(struct dentry *dentry) {
 			tgid = (int)rt;
 	}
 	hash_for_each_possible_rcu(rz_fd_ht, r, hnode, (u32)tgid)
-		if (r->tgid == tgid && r->fd == fd && r->tgid_pid &&
-		    pid_task(r->tgid_pid, PIDTYPE_PID)) {
-			hit = true;
+		if (r->tgid == tgid && r->fd == fd && r->tgid_pid) {
+			struct task_struct *t = pid_task(r->tgid_pid, PIDTYPE_PID);
+
+			if (task_alive(t)) {
+				get_task_struct(t);
+				task = t;
+				exp_id = r->id;
+				found = true;
+			}
 			break;
 		}
-out:
+out_rcu:
 	rcu_read_unlock();
-	return hit;
+	if (!found) return false;
+
+	task_lock(task);
+	if (task->files) {
+		struct file *f;
+
+		spin_lock(&task->files->file_lock);
+		f = files_lookup_fd_locked(task->files, fd);
+		if (f && f == exp_id.file_ptr) {
+			struct inode *ino = file_inode(f);
+
+			match = ino && ino->i_sb == exp_id.sb && ino->i_ino == exp_id.ino;
+		}
+		spin_unlock(&task->files->file_lock);
+	}
+	task_unlock(task);
+	put_task_struct(task);
+
+	if (!match)
+		rz_fd_retire_stale(tgid, fd, &exp_id);
+	return match;
 }
 
 static noinline int __nocfi rz_fd_link_inline(struct dentry *dentry, struct path *path) {
@@ -229,7 +283,7 @@ void rz_fd_hide_on_exit(struct task_struct *task) {
 	spin_unlock_irqrestore(&rz_fd_lock, flags);
 }
 
-static int rz_fd_sanitize_peercred(pid_t tgid, unsigned int fd) {
+static int rz_fd_sanitize_peercred(pid_t tgid, unsigned int fd, struct rz_fd_id *out_id) {
 	struct task_struct *task;
 	struct file *file = NULL;
 	struct socket *sock;
@@ -238,6 +292,7 @@ static int rz_fd_sanitize_peercred(pid_t tgid, unsigned int fd) {
 	struct pid *np, *op;
 	int ret = 0;
 
+	if (out_id) memset(out_id, 0, sizeof(*out_id));
 	rcu_read_lock();
 	if ((task = pid_task(find_vpid(tgid), PIDTYPE_PID))) get_task_struct(task);
 	rcu_read_unlock();
@@ -252,6 +307,14 @@ static int rz_fd_sanitize_peercred(pid_t tgid, unsigned int fd) {
 	}
 	task_unlock(task);
 	if (!file) { put_task_struct(task); return -EBADF; }
+
+	if (out_id) {
+		struct inode *ino = file_inode(file);
+
+		out_id->file_ptr = file;
+		out_id->sb = ino ? ino->i_sb : NULL;
+		out_id->ino = ino ? ino->i_ino : 0;
+	}
 
 	sock = rz_compat_sock_from_file(file);
 	if (!sock || !sock->sk) { ret = -ENOTSOCK; goto out; }
@@ -279,6 +342,7 @@ static int rz_fd_add_rule(pid_t tgid, unsigned int fd) {
 	struct pid *tp = NULL;
 	struct task_struct *task;
 	struct rz_fd_rule *rule, *cur;
+	struct rz_fd_id fid = { };
 	struct hlist_node *tmp;
 	unsigned long flags;
 	pid_t rt = 0;
@@ -291,17 +355,23 @@ static int rz_fd_add_rule(pid_t tgid, unsigned int fd) {
 	rcu_read_unlock();
 	if (!tp || rt <= 0) { if (tp) put_pid(tp); return -ESRCH; }
 
-	ret = rz_fd_sanitize_peercred(rt, fd);
+	ret = rz_fd_sanitize_peercred(rt, fd, &fid);
 	if (ret && ret != -ENOTSOCK && ret != -EAFNOSUPPORT) { put_pid(tp); return ret; }
+	if (!fid.file_ptr || !fid.sb) { put_pid(tp); return -EBADF; }
 	if (!(rule = kzalloc(sizeof(*rule), GFP_KERNEL))) { put_pid(tp); return -ENOMEM; }
-	rule->tgid = rt; rule->tgid_pid = tp; rule->fd = fd;
+	rule->tgid = rt; rule->tgid_pid = tp; rule->fd = fd; rule->id = fid;
 
 	spin_lock_irqsave(&rz_fd_lock, flags);
 	if (!rule_alive(rule)) { ret = -ESRCH; goto err; }
 	if (atomic_read(&rz_fd_rule_count) >= RZ_FD_MAX_RULES) rz_fd_gc_dead_locked();
 	hash_for_each_possible_safe(rz_fd_ht, cur, tmp, hnode, (u32)rt) {
 		if (cur->tgid == rt && cur->fd == fd) {
-			if (rule_alive(cur)) { ret = 0; goto err; }
+			if (rule_alive(cur) &&
+			    cur->id.file_ptr == fid.file_ptr &&
+			    cur->id.sb == fid.sb && cur->id.ino == fid.ino) {
+				ret = 0;
+				goto err;
+			}
 			rz_fd_retire_locked(cur);
 		}
 	}
@@ -364,7 +434,7 @@ int rz_fd_hide_handle_cmd(char *p) {
 		if (kstrtoint(strim(p + 10), 10, &tgid) || tgid <= 0) return -EINVAL;
 		rz_fd_remove(tgid, 0, false, false);
 	} else if (sscanf(p, "sanitize %d %u", &tgid, &fd) == 2 && tgid > 0) {
-		return rz_fd_sanitize_peercred(tgid, fd);
+		return rz_fd_sanitize_peercred(tgid, fd, NULL);
 	} else if (sscanf(p, "add %d %u", &tgid, &fd) == 2 && tgid > 0) {
 		return rz_fd_add_rule(tgid, fd);
 	} else if (sscanf(p, "del %d %u", &tgid, &fd) == 2 && tgid > 0) {
