@@ -18,6 +18,7 @@
 #include "constants.h"
 #include "kernel_ctl.h"
 #include "lsposed_scope.h"
+#include "module_scope.h"
 #include "root_impl/common.h"
 #include "utils.h"
 
@@ -89,6 +90,7 @@ struct __attribute__((aligned(8))) perf_stats {
   uint64_t root_query_ns;
   uint64_t uid_sync_ns;
   uint64_t lsposed_ns;
+  uint64_t mscope_ns;
   uint64_t companion_spawn_count;
   uint64_t companion_spawn_ns;
   uint64_t companion_send_count;
@@ -110,17 +112,19 @@ static void perf_maybe_log(void) {
   uint64_t r = __atomic_exchange_n(&g_perf.root_query_ns, 0ull, __ATOMIC_RELAXED);
   uint64_t u = __atomic_exchange_n(&g_perf.uid_sync_ns, 0ull, __ATOMIC_RELAXED);
   uint64_t l = __atomic_exchange_n(&g_perf.lsposed_ns, 0ull, __ATOMIC_RELAXED);
+  uint64_t m = __atomic_exchange_n(&g_perf.mscope_ns, 0ull, __ATOMIC_RELAXED);
   uint64_t sp_c = __atomic_exchange_n(&g_perf.companion_spawn_count, 0ull, __ATOMIC_RELAXED);
   uint64_t sp_n = __atomic_exchange_n(&g_perf.companion_spawn_ns, 0ull, __ATOMIC_RELAXED);
   uint64_t sd_c = __atomic_exchange_n(&g_perf.companion_send_count, 0ull, __ATOMIC_RELAXED);
   uint64_t sd_n = __atomic_exchange_n(&g_perf.companion_send_ns, 0ull, __ATOMIC_RELAXED);
 
-  LOGD("perf(%u flags): avg q=%lluus root=%lluus uid_sync=%lluus lsp=%lluus | spawn=%llu(%lluus) send=%llu(%lluus)",
+  LOGD("perf(%u flags): avg q=%lluus root=%lluus uid_sync=%lluus lsp=%lluus mscope=%lluus | spawn=%llu(%lluus) send=%llu(%lluus)",
        RZ_PERF_LOG_INTERVAL,
        (unsigned long long)(q / (RZ_PERF_LOG_INTERVAL * 1000ull)),
        (unsigned long long)(r / (RZ_PERF_LOG_INTERVAL * 1000ull)),
        (unsigned long long)(u / (RZ_PERF_LOG_INTERVAL * 1000ull)),
        (unsigned long long)(l / (RZ_PERF_LOG_INTERVAL * 1000ull)),
+       (unsigned long long)(m / (RZ_PERF_LOG_INTERVAL * 1000ull)),
        (unsigned long long)sp_c,
        (unsigned long long)(sp_c ? (sp_n / (sp_c * 1000ull)) : 0ull),
        (unsigned long long)sd_c,
@@ -837,6 +841,50 @@ static void set_client_timeouts(int client_fd) {
   (void)setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+static ssize_t write_all(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t total = 0;
+  while (total < len) {
+    ssize_t n = write(fd, p + total, len - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) {
+      return (ssize_t)total;
+    }
+    total += (size_t)n;
+  }
+  return (ssize_t)total;
+}
+
+static uint64_t compute_daemon_scope_skip_mask(struct Context *context,
+                                                 const char *process,
+                                                 bool is_server) {
+  if (!module_scope_has_rules()) return 0ULL;
+
+  const char *mod_names[64];
+  size_t mod_count = 0;
+  size_t total_modules = 0;
+  pthread_rwlock_rdlock(&context->modules_lock);
+  total_modules = context->len;
+  mod_count = (total_modules > 64u) ? 64u : total_modules;
+  for (size_t i = 0; i < mod_count; i++) {
+    mod_names[i] = context->modules[i].name;
+  }
+  uint64_t skip_mask = module_scope_compute_skip_mask(
+      mod_names, mod_count, process, is_server);
+  pthread_rwlock_unlock(&context->modules_lock);
+
+  if (total_modules > 64u) {
+    static bool overflow_warned = false;
+    if (!__atomic_exchange_n(&overflow_warned, true, __ATOMIC_RELAXED)) {
+      LOGW("module_scope: %zu modules loaded (>64); extra modules fail-open", total_modules);
+    }
+  }
+  return skip_mask;
+}
+
 static void handle_client(struct server_state *state, int client_fd, uint64_t accept_ns) {
   (void)accept_ns;
   set_client_timeouts(client_fd);
@@ -893,6 +941,22 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
         break;
       }
 
+      /* system_server fork refreshes live scope_skip_mask without side effects
+         (never claims first_process, syncs uid policy, or skips LSPosed). */
+      if (uid == 1000u && strcmp(process, "system_server") == 0) {
+        struct rz_process_flags_resp resp = {
+          .flags = 0u,
+          .first_claim_gen = 0u,
+          .scope_skip_mask = compute_daemon_scope_skip_mask(
+              context, (const char *)process, true)
+        };
+        ret = write_all(client_fd, &resp, sizeof(resp));
+        if (ret != (ssize_t)sizeof(resp)) {
+          ASSURE_SIZE_WRITE("GetProcessFlags", "resp", ret, sizeof(resp), break);
+        }
+        break;
+      }
+
       uint32_t flags = 0;
 
 #ifdef DEBUG
@@ -937,9 +1001,16 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 #ifdef DEBUG
       uint64_t t3 = now_monotonic_ns();
+#endif
+
+      uint64_t scope_skip_mask = compute_daemon_scope_skip_mask(
+          context, (const char *)process, false);
+#ifdef DEBUG
+      uint64_t t4 = now_monotonic_ns();
       if (t1 >= t0) __atomic_fetch_add(&g_perf.root_query_ns, t1 - t0, __ATOMIC_RELAXED);
       if (t2 >= t1) __atomic_fetch_add(&g_perf.uid_sync_ns, t2 - t1, __ATOMIC_RELAXED);
       if (t3 >= t2) __atomic_fetch_add(&g_perf.lsposed_ns, t3 - t2, __ATOMIC_RELAXED);
+      if (t4 >= t3) __atomic_fetch_add(&g_perf.mscope_ns, t4 - t3, __ATOMIC_RELAXED);
       perf_maybe_log();
 #endif
 
@@ -960,16 +1031,15 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
         }
       }
 
-      ret = write_uint32_t(client_fd, flags);
-      if (ret != (ssize_t)sizeof(flags)) {
+      struct rz_process_flags_resp resp = {
+        .flags = flags,
+        .first_claim_gen = first_claim_gen,
+        .scope_skip_mask = scope_skip_mask
+      };
+      ret = write_all(client_fd, &resp, sizeof(resp));
+      if (ret != (ssize_t)sizeof(resp)) {
         release_first_process(state, first_claim_gen);
-        ASSURE_SIZE_WRITE("GetProcessFlags", "flags", ret, sizeof(flags), break);
-      }
-
-      ret = write_uint32_t(client_fd, first_claim_gen);
-      if (ret != (ssize_t)sizeof(first_claim_gen)) {
-        release_first_process(state, first_claim_gen);
-        ASSURE_SIZE_WRITE("GetProcessFlags", "first_claim_gen", ret, sizeof(first_claim_gen), break);
+        ASSURE_SIZE_WRITE("GetProcessFlags", "resp", ret, sizeof(resp), break);
       }
       break;
     }
@@ -1031,11 +1101,20 @@ static void handle_client(struct server_state *state, int client_fd, uint64_t ac
       }
 
       for (size_t i = 0; i < clen; i++) {
+        const char *mod_name = context->modules[i].name;
         char lib_path[PATH_MAX];
-        snprintf(lib_path, PATH_MAX, "/data/adb/modules/%s/zygisk/" ARCH_STR ".so", context->modules[i].name);
+        snprintf(lib_path, PATH_MAX, "/data/adb/modules/%s/zygisk/" ARCH_STR ".so", mod_name);
 
         if (write_string(client_fd, lib_path) == -1) {
           LOGE("Failed writing module path.");
+          break;
+        }
+
+        uint8_t mod_flags = module_scope_get_startup_flags(mod_name);
+
+        ret = write_uint8_t(client_fd, mod_flags);
+        if (ret != (ssize_t)sizeof(mod_flags)) {
+          LOGE("Failed writing module flags.");
           break;
         }
       }

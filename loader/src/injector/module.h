@@ -168,8 +168,8 @@ struct rezygisk_module {
   bool server_only;
   bool lazy_load;
   bool lazy_loaded;
+  bool server_scope_skip;
   char *lazy_path;
-  char *scope_pkgs;
 };
 
 /*

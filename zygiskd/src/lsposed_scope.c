@@ -15,6 +15,7 @@
 
 #include "constants.h"
 #include "lsposed_scope.h"
+#include "module_scope.h"
 #include "utils.h"
 
 #define LSPD_CONFIG_DIR "/data/adb/lspd/config"
@@ -22,6 +23,8 @@
 #define LSPD_WAL_PATH LSPD_CONFIG_DIR "/modules_config.db-wal"
 #define SYSTEM_DIR "/data/system"
 #define PACKAGES_LIST_PATH SYSTEM_DIR "/packages.list"
+#define MODULE_SCOPE_DIR "/data/adb/modules/rezygisk"
+#define MODULE_SCOPE_CONF_NAME "module_scope.conf"
 #define LSPD_MANAGER_PKG "org.lsposed.manager"
 #define LSPD_FALLBACK_INTERVAL_MS 30000
 #define LSPD_DEBOUNCE_MS 150
@@ -603,7 +606,8 @@ static void bg_refresh_once(void) {
   snapshot_release(cur);
 }
 
-static bool drain_inotify(int ifd, int *wd_lspd, int *wd_sys) {
+static bool drain_inotify(int ifd, int *wd_lspd, int *wd_sys, int *wd_mod_scope,
+                          bool *lspd_dirty, bool *mod_scope_dirty) {
   char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
   bool relevant = false;
 
@@ -615,29 +619,50 @@ static bool drain_inotify(int ifd, int *wd_lspd, int *wd_sys) {
     }
 
     const char *p = buf;
-    while (p < buf + n) {
+    const char *end = buf + n;
+    while ((size_t)(end - p) >= sizeof(struct inotify_event)) {
       const struct inotify_event *ev = (const struct inotify_event *)p;
-      if (ev->len > 0) {
+      size_t remain = (size_t)(end - (p + sizeof(*ev)));
+      if ((size_t)ev->len > remain) break;
+
+      if ((ev->mask & IN_Q_OVERFLOW) != 0u) {
+        *lspd_dirty = true;
+        *mod_scope_dirty = true;
+        relevant = true;
+      } else if (ev->len > 0u) {
         if (*wd_lspd >= 0 && ev->wd == *wd_lspd) {
           if (strncmp(ev->name, "modules_config.db", 17) == 0) {
+            *lspd_dirty = true;
             relevant = true;
           }
         } else if (*wd_sys >= 0 && ev->wd == *wd_sys) {
           if (strncmp(ev->name, "packages.list", 13) == 0) {
+            *lspd_dirty = true;
+            relevant = true;
+          }
+        } else if (*wd_mod_scope >= 0 && ev->wd == *wd_mod_scope) {
+          if (strcmp(ev->name, MODULE_SCOPE_CONF_NAME) == 0) {
+            *mod_scope_dirty = true;
             relevant = true;
           }
         }
       }
-      if ((ev->mask & (IN_IGNORED | IN_DELETE_SELF)) != 0) {
+      if ((ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0u) {
         if (*wd_lspd >= 0 && ev->wd == *wd_lspd) {
           *wd_lspd = -1;
+          *lspd_dirty = true;
         }
         if (*wd_sys >= 0 && ev->wd == *wd_sys) {
           *wd_sys = -1;
+          *lspd_dirty = true;
+        }
+        if (*wd_mod_scope >= 0 && ev->wd == *wd_mod_scope) {
+          *wd_mod_scope = -1;
+          *mod_scope_dirty = true;
         }
         relevant = true;
       }
-      p += sizeof(*ev) + ev->len;
+      p += sizeof(*ev) + (size_t)ev->len;
     }
   }
 
@@ -647,25 +672,32 @@ static bool drain_inotify(int ifd, int *wd_lspd, int *wd_sys) {
 static void *bg_refresh_thread(void *arg) {
   (void)arg;
 
-  /* Initial load / warmup */
+  int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  int wd_lspd = -1;
+  int wd_sys = -1;
+  int wd_mod_scope = -1;
+  const uint32_t lspd_mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF;
+  const uint32_t mod_mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE |
+                            IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
+
+  if (ifd >= 0) {
+    wd_lspd = inotify_add_watch(ifd, LSPD_CONFIG_DIR, lspd_mask);
+    wd_sys = inotify_add_watch(ifd, SYSTEM_DIR, lspd_mask);
+    wd_mod_scope = inotify_add_watch(ifd, MODULE_SCOPE_DIR, mod_mask);
+  }
+
+  /* Initial load / warmup after watch registration so early edits aren't missed. */
   bg_refresh_once();
+  module_scope_refresh_once();
 
   pthread_mutex_lock(&g_warmup_lock);
   g_warmup_done = true;
   pthread_cond_broadcast(&g_warmup_cond);
   pthread_mutex_unlock(&g_warmup_lock);
 
-  int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-  int wd_lspd = -1;
-  int wd_sys = -1;
-  const uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF;
-
-  if (ifd >= 0) {
-    wd_lspd = inotify_add_watch(ifd, LSPD_CONFIG_DIR, mask);
-    wd_sys = inotify_add_watch(ifd, SYSTEM_DIR, mask);
-  }
-
   bool pending_refresh = false;
+  bool lspd_dirty = false;
+  bool mod_scope_dirty = false;
   while (!__atomic_load_n(&g_bg_stop, __ATOMIC_ACQUIRE)) {
     struct pollfd pfds[2];
     nfds_t nfds = 0;
@@ -701,7 +733,7 @@ static void *bg_refresh_thread(void *arg) {
     }
 
     if (inotify_idx >= 0 && (pfds[inotify_idx].revents & POLLIN) != 0) {
-      if (drain_inotify(ifd, &wd_lspd, &wd_sys)) {
+      if (drain_inotify(ifd, &wd_lspd, &wd_sys, &wd_mod_scope, &lspd_dirty, &mod_scope_dirty)) {
         pending_refresh = true;
       }
       continue;
@@ -709,12 +741,19 @@ static void *bg_refresh_thread(void *arg) {
 
     /* Timeout reached: either debounce expired or 30s fallback check */
     if (ifd >= 0) {
-      if (wd_lspd < 0) wd_lspd = inotify_add_watch(ifd, LSPD_CONFIG_DIR, mask);
-      if (wd_sys < 0) wd_sys = inotify_add_watch(ifd, SYSTEM_DIR, mask);
+      if (wd_lspd < 0) wd_lspd = inotify_add_watch(ifd, LSPD_CONFIG_DIR, lspd_mask);
+      if (wd_sys < 0) wd_sys = inotify_add_watch(ifd, SYSTEM_DIR, lspd_mask);
+      if (wd_mod_scope < 0) wd_mod_scope = inotify_add_watch(ifd, MODULE_SCOPE_DIR, mod_mask);
     }
 
+    bool do_lspd = !pending_refresh || lspd_dirty;
+    bool do_mod_scope = !pending_refresh || mod_scope_dirty;
     pending_refresh = false;
-    bg_refresh_once();
+    lspd_dirty = false;
+    mod_scope_dirty = false;
+
+    if (do_lspd) bg_refresh_once();
+    if (do_mod_scope) module_scope_refresh_once();
   }
 
   if (ifd >= 0) close(ifd);
@@ -782,6 +821,7 @@ void lsposed_scope_stop(void) {
   }
 
   snapshot_publish(NULL);
+  module_scope_clear();
 }
 
 static bool is_pkg_allowed(const struct scope_table *scope, const char *pkg, size_t pkg_len, uint32_t user_id) {

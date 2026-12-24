@@ -47,4 +47,15 @@ enum MountNamespaceState {
   Mounted
 };
 
+#define RZ_MOD_FLAG_HAS_SCOPE   (1u << 0)
+#define RZ_MOD_FLAG_SKIP_SERVER (1u << 1)
+
+struct rz_process_flags_resp {
+  uint32_t flags;
+  uint32_t first_claim_gen;
+  uint64_t scope_skip_mask;
+};
+
+typedef char rz_process_flags_resp_size_check[(sizeof(struct rz_process_flags_resp) == 16u) ? 1 : -1];
+
 #endif /* CONSTANTS_H */

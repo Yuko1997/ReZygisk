@@ -232,9 +232,15 @@ static bool rz_read_all_timeout(int fd, void *buf, size_t count, int64_t deadlin
   return true;
 }
 
-bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t *out_flags, uint32_t *out_first_claim_gen, int timeout_ms) {
+bool rezygiskd_get_process_flags(uid_t uid,
+                                 const char *const process,
+                                 uint32_t *out_flags,
+                                 uint32_t *out_first_claim_gen,
+                                 uint64_t *out_scope_skip_mask,
+                                 int timeout_ms) {
   if (!process || !out_flags) return false;
   if (out_first_claim_gen) *out_first_claim_gen = 0;
+  if (out_scope_skip_mask) *out_scope_skip_mask = 0;
   if (timeout_ms <= 0) timeout_ms = REZYGISKD_FLAGS_TIMEOUT_MS;
 
   int64_t now_ms = rz_now_ms();
@@ -270,8 +276,8 @@ bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t 
     return false;
   }
 
-  uint32_t resp[2] = { 0, 0 };
-  if (!rz_read_all_timeout(fd, resp, sizeof(resp), deadline_ms, timeout_ms)) {
+  struct rz_process_flags_resp resp = { 0 };
+  if (!rz_read_all_timeout(fd, &resp, sizeof(resp), deadline_ms, timeout_ms)) {
     LOGE("Failed to read process flags from ReZygiskd");
     close(fd);
     return false;
@@ -279,8 +285,9 @@ bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t 
 
   close(fd);
 
-  *out_flags = resp[0];
-  if (out_first_claim_gen) *out_first_claim_gen = resp[1];
+  *out_flags = resp.flags;
+  if (out_first_claim_gen) *out_first_claim_gen = resp.first_claim_gen;
+  if (out_scope_skip_mask) *out_scope_skip_mask = resp.scope_skip_mask;
   return true;
 }
 
@@ -414,10 +421,30 @@ bool rezygiskd_read_modules(struct zygisk_modules *modules) {
   size_t len = 0;
   safe_read(read_size_t(fd, &len), "modules count", return false);
 
+  modules->modules = NULL;
+  modules->module_flags = NULL;
+  modules->modules_count = 0;
+
+  if (len == 0) {
+    close(fd);
+    return true;
+  }
+
   modules->modules = malloc(len * sizeof(char *));
   if (!modules->modules) {
     PLOGE("allocating modules name memory");
 
+    close(fd);
+
+    return false;
+  }
+
+  modules->module_flags = calloc(len, sizeof(uint8_t));
+  if (!modules->module_flags) {
+    PLOGE("allocating modules flags memory");
+
+    free(modules->modules);
+    modules->modules = NULL;
     close(fd);
 
     return false;
@@ -437,7 +464,21 @@ bool rezygiskd_read_modules(struct zygisk_modules *modules) {
       return false;
     }
 
+    uint8_t mod_flags = 0;
+    if (read_uint8_t(fd, &mod_flags) != (ssize_t)sizeof(mod_flags)) {
+      PLOGE("reading module flags");
+
+      free(lib_path);
+      modules->modules_count = i;
+      free_modules(modules);
+
+      close(fd);
+
+      return false;
+    }
+
     modules->modules[i] = lib_path;
+    modules->module_flags[i] = mod_flags;
   }
 
   close(fd);
@@ -452,6 +493,8 @@ void free_modules(struct zygisk_modules *modules) {
 
   free(modules->modules);
   modules->modules = NULL;
+  free(modules->module_flags);
+  modules->module_flags = NULL;
   modules->modules_count = 0;
 }
 

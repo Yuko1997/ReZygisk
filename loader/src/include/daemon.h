@@ -2,6 +2,7 @@
 #define DAEMON_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include <unistd.h>
 
@@ -18,8 +19,21 @@ enum rezygiskd_actions {
   ConfirmFirstProcess
 };
 
+#define RZ_MOD_FLAG_HAS_SCOPE   (1u << 0)
+#define RZ_MOD_FLAG_SKIP_SERVER (1u << 1)
+
+struct rz_process_flags_resp {
+  uint32_t flags;
+  uint32_t first_claim_gen;
+  uint64_t scope_skip_mask;
+};
+
+_Static_assert(sizeof(struct rz_process_flags_resp) == 16u,
+               "rz_process_flags_resp must be 16 bytes");
+
 struct zygisk_modules {
   char **modules;
+  uint8_t *module_flags;
   size_t modules_count;
 };
 
@@ -50,7 +64,12 @@ static inline const char *rezygiskd_get_path() {
 
 bool rezygiskd_zygote_injected();
 
-bool rezygiskd_get_process_flags(uid_t uid, const char *const process, uint32_t *out_flags, uint32_t *out_first_claim_gen, int timeout_ms);
+bool rezygiskd_get_process_flags(uid_t uid,
+                                 const char *const process,
+                                 uint32_t *out_flags,
+                                 uint32_t *out_first_claim_gen,
+                                 uint64_t *out_scope_skip_mask,
+                                 int timeout_ms);
 
 void rezygiskd_get_info(struct rezygisk_info *info);
 
