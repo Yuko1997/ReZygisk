@@ -1015,7 +1015,7 @@ static int api_connect_companion(void *id) {
     return -1;
   }
 
-  return rezygiskd_connect_companion(DECODE_ID(id));
+  return rezygiskd_connect_companion(zygisk_modules[DECODE_ID(id)].daemon_index);
 }
 
 static void api_set_option(void *id, enum rezygisk_options opt) {
@@ -1051,7 +1051,7 @@ static int api_get_module_dir(void *id) {
     return -1;
   }
 
-  return rezygiskd_get_module_dir(DECODE_ID(id));
+  return rezygiskd_get_module_dir(zygisk_modules[DECODE_ID(id)].daemon_index);
 }
 
 static uint32_t api_get_flags(void) {
@@ -1436,6 +1436,35 @@ static void rz_scope_table_load(struct rz_scope_table *tbl) {
     }
     if (vlen == 0) continue;
 
+    bool merged = false;
+    for (size_t j = 0; j < tbl->count; j++) {
+      struct rz_scope_entry *e = &tbl->entries[j];
+      if (e->mod_id && strlen(e->mod_id) == key_len && memcmp(e->mod_id, p, key_len) == 0) {
+        size_t old_len = e->scope_pkgs ? strlen(e->scope_pkgs) : 0;
+        if (old_len == 0) {
+          char *dup = strdup(val);
+          if (dup) {
+            free(e->scope_pkgs);
+            e->scope_pkgs = dup;
+          }
+        } else if (old_len <= SIZE_MAX - vlen - 2) {
+          char *combined = malloc(old_len + 1 + vlen + 1);
+          if (combined) {
+            memcpy(combined, e->scope_pkgs, old_len);
+            combined[old_len] = ',';
+            memcpy(combined + old_len + 1, val, vlen + 1);
+            free(e->scope_pkgs);
+            e->scope_pkgs = combined;
+          } else {
+            LOGW("module_scope.conf: failed to merge duplicate scope entry");
+          }
+        }
+        merged = true;
+        break;
+      }
+    }
+    if (merged) continue;
+
     if (tbl->count == cap) {
       size_t new_cap = cap ? cap * 2 : 8;
       struct rz_scope_entry *ne = NULL;
@@ -1566,6 +1595,7 @@ static bool load_modules_only(void) {
   struct rz_scope_table scope_tbl;
   rz_scope_table_load(&scope_tbl);
 
+  size_t daemon_idx = 0;
   for (size_t i = 0; i < ms.modules_count; i++) {
     const char *lib_path = ms.modules[i];
     bool is_lsposed = (strstr(lib_path, "/zygisk_lsposed/") != NULL);
@@ -1574,7 +1604,10 @@ static bool load_modules_only(void) {
     struct stat st;
     if (stat(lib_path, &st) != 0) {
       PLOGE("Failed to stat module [%s]", lib_path);
-      rezygiskd_remove_module(zygisk_module_length);
+      if (!rezygiskd_remove_module(daemon_idx)) {
+        LOGW("Failed to remove module [%s] at daemon index %zu", lib_path, daemon_idx);
+        daemon_idx++;
+      }
       continue;
     }
 
@@ -1582,6 +1615,7 @@ static bool load_modules_only(void) {
     memset(m, 0, sizeof(*m));
     m->dev = st.st_dev;
     m->ino = st.st_ino;
+    m->daemon_index = daemon_idx;
     m->api.register_module = rezygisk_module_register;
     m->api.impl = ENCODE_ID((void *)zygisk_module_length);
     m->unload = false;
@@ -1596,7 +1630,10 @@ static bool load_modules_only(void) {
       if (!m->lazy_path) {
         LOGE("Failed to duplicate lazy path for [%s]", lib_path);
         free(scope_pkgs);
-        rezygiskd_remove_module(zygisk_module_length);
+        if (!rezygiskd_remove_module(daemon_idx)) {
+          LOGW("Failed to remove module [%s] at daemon index %zu", lib_path, daemon_idx);
+          daemon_idx++;
+        }
         continue;
       }
       m->scope_pkgs = scope_pkgs;
@@ -1607,13 +1644,17 @@ static bool load_modules_only(void) {
       } else {
         LOGD("Deferred module [%s] for lazy scoped load", lib_path);
       }
+      daemon_idx++;
       zygisk_module_length++;
       continue;
     }
 
     if (!csoloader_load(&m->lib, lib_path)) {
       LOGE("Failed to load module [%s]", lib_path);
-      rezygiskd_remove_module(zygisk_module_length);
+      if (!rezygiskd_remove_module(daemon_idx)) {
+        LOGW("Failed to remove module [%s] at daemon index %zu", lib_path, daemon_idx);
+        daemon_idx++;
+      }
       continue;
     }
 
@@ -1621,7 +1662,10 @@ static bool load_modules_only(void) {
     if (!entry) {
       LOGE("Failed to find entry point in module [%s]", lib_path);
       csoloader_unload(&m->lib);
-      rezygiskd_remove_module(zygisk_module_length);
+      if (!rezygiskd_remove_module(daemon_idx)) {
+        LOGW("Failed to remove module [%s] at daemon index %zu", lib_path, daemon_idx);
+        daemon_idx++;
+      }
       continue;
     }
 
@@ -1636,6 +1680,7 @@ static bool load_modules_only(void) {
     LOGD("Loaded module [%s]. Entry: %p", lib_path, entry);
     if (m->server_only)
       LOGD("Module [%s] marked server_only (packages/android)", lib_path);
+    daemon_idx++;
     zygisk_module_length++;
   }
 

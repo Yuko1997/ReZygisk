@@ -179,41 +179,69 @@ stage_hma() {
   find_hma_conf || return 1
 
   SEEN_CALLERS=""
-  # Extract top-level keys inside the JSON "scope": { ... } object (supports single-line & pretty JSON).
+  # Extract top-level keys inside the top-level JSON "scope": { ... } object.
+  # Uses a full JSON string/brace lexer so string values containing "scope":{...}
+  # are never mistaken for the real scope object, and supports hyphenated package names.
   CALLERS=$(awk '
     BEGIN { buf = "" }
     { buf = buf " " $0 }
     END {
-      if (!match(buf, /"scope"[[:space:]]*:[[:space:]]*\{/)) exit
-      pos = RSTART + RLENGTH
       len = length(buf)
-      depth = 1
+      i = 1
       in_str = 0
       esc = 0
-      key = ""
-      out = ""
-      for (i = pos; i <= len && depth > 0; i++) {
+      depth = 0
+      in_scope = 0
+      scope_depth = 0
+      str_buf = ""
+      while (i <= len) {
         c = substr(buf, i, 1)
         if (in_str) {
-          if (esc) { esc = 0 }
-          else if (c == "\\") { esc = 1 }
-          else if (c == "\"") {
+          if (esc) {
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
             in_str = 0
-            if (depth == 1) {
-              rest = substr(buf, i + 1)
-              if (rest ~ /^[[:space:]]*:[[:space:]]*\{/ && key ~ /^[A-Za-z0-9_.]+$/) {
-                print key
+            # Look ahead past whitespace to see if this string is an object key (followed by ":")
+            j = i + 1
+            while (j <= len && substr(buf, j, 1) ~ /[ \t\r\n]/) j++
+            if (j <= len && substr(buf, j, 1) == ":") {
+              k = j + 1
+              while (k <= len && substr(buf, k, 1) ~ /[ \t\r\n]/) k++
+              if (!in_scope && depth == 1 && str_buf == "scope" && k <= len && substr(buf, k, 1) == "{") {
+                in_scope = 1
+                depth++
+                scope_depth = depth
+                i = k + 1
+                str_buf = ""
+                continue
+              } else if (in_scope && depth == scope_depth && k <= len && substr(buf, k, 1) == "{") {
+                if (str_buf ~ /^[A-Za-z0-9_.-]+$/) {
+                  print str_buf
+                }
               }
             }
-            key = ""
-          } else if (depth == 1) {
-            key = key c
+            str_buf = ""
+          } else {
+            if ((!in_scope && depth == 1) || (in_scope && depth == scope_depth)) {
+              str_buf = str_buf c
+            }
           }
         } else {
-          if (c == "\"") { in_str = 1; key = "" }
-          else if (c == "{") { depth++ }
-          else if (c == "}") { depth-- }
+          if (c == "\"") {
+            in_str = 1
+            str_buf = ""
+          } else if (c == "{") {
+            depth++
+          } else if (c == "}") {
+            depth--
+            if (in_scope && depth < scope_depth) {
+              exit
+            }
+          }
         }
+        i++
       }
     }
   ' "$HMA_CONF")
