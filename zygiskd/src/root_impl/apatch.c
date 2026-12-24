@@ -41,7 +41,7 @@ void apatch_get_existence(struct root_impl_state *state) {
   char apatch_version[32];
   const char *const argv[] = { "apd", "-V", NULL };
 
-  if (!exec_command(apatch_version, sizeof(apatch_version), "/data/adb/apd", argv)) {
+  if (!exec_command(apatch_version, sizeof(apatch_version), "/data/adb/ap/bin/apd", argv)) {
     LOGE("Failed to execute apd binary: %s", strerror(errno));
 
     state->state = Inexistent;
@@ -49,7 +49,14 @@ void apatch_get_existence(struct root_impl_state *state) {
     return;
   }
 
-  int version = atoi(apatch_version + strlen("apd "));
+  const char prefix[] = "apd ";
+  if (strncmp(apatch_version, prefix, sizeof(prefix) - 1) != 0) {
+    state->state = Abnormal;
+
+    return;
+  }
+
+  int version = atoi(apatch_version + (sizeof(prefix) - 1));
 
   if (version == 0) state->state = Abnormal;
   else if (version >= MIN_APATCH_VERSION && version <= 999999) state->state = Supported;

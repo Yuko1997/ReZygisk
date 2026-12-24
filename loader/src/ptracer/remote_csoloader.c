@@ -69,7 +69,20 @@ static uintptr_t page_start(uintptr_t addr, size_t page_size) {
 }
 
 static uintptr_t page_end(uintptr_t addr, size_t page_size) {
-  return ALIGN_DOWN(addr + page_size - 1, page_size);
+  uintptr_t tmp;
+  if (__builtin_add_overflow(addr, page_size - 1, &tmp)) {
+    return ALIGN_DOWN(UINTPTR_MAX, page_size);
+  }
+  return ALIGN_DOWN(tmp, page_size);
+}
+
+static bool page_end_checked(uintptr_t addr, size_t page_size, uintptr_t *out) {
+  uintptr_t tmp;
+  if (__builtin_add_overflow(addr, page_size - 1, &tmp)) {
+    return false;
+  }
+  *out = ALIGN_DOWN(tmp, page_size);
+  return true;
 }
 
 static long remote_mmap_offset_arg(off_t file_offset, size_t page_size) {
@@ -99,6 +112,13 @@ static bool compute_load_layout(int fd, size_t page_size, ElfW(Ehdr) *eh,
     return false;
   }
 
+  if (eh->e_phnum == 0 || eh->e_phentsize != sizeof(ElfW(Phdr)) ||
+      (size_t)eh->e_phnum > SIZE_MAX / sizeof(ElfW(Phdr))) {
+    LOGE("Invalid ELF program header table");
+
+    return false;
+  }
+
   size_t phdr_sz = (size_t)eh->e_phnum * sizeof(ElfW(Phdr));
   ElfW(Phdr) *phdr = (ElfW(Phdr) *)malloc(phdr_sz);
   if (!phdr) {
@@ -123,7 +143,14 @@ static bool compute_load_layout(int fd, size_t page_size, ElfW(Ehdr) *eh,
     if (phdr[i].p_type != PT_LOAD) continue;
     if (phdr[i].p_vaddr < lo) lo = phdr[i].p_vaddr;
 
-    ElfW(Addr) end = phdr[i].p_vaddr + phdr[i].p_memsz;
+    ElfW(Addr) end;
+    if (__builtin_add_overflow(phdr[i].p_vaddr, phdr[i].p_memsz, &end)) {
+      LOGE("PT_LOAD segment vaddr + memsz overflow");
+
+      free(phdr);
+
+      return false;
+    }
     if (end > hi) hi = end;
   }
 
@@ -137,7 +164,15 @@ static bool compute_load_layout(int fd, size_t page_size, ElfW(Ehdr) *eh,
 
   /* INFO: Page-align the address range */
   lo = (ElfW(Addr))page_start((uintptr_t)lo, page_size);
-  hi = (ElfW(Addr))page_end((uintptr_t)hi, page_size);
+  uintptr_t hi_aligned = 0;
+  if (!page_end_checked((uintptr_t)hi, page_size, &hi_aligned) || hi_aligned <= (uintptr_t)lo) {
+    LOGE("PT_LOAD segment page alignment overflow");
+
+    free(phdr);
+
+    return false;
+  }
+  hi = (ElfW(Addr))hi_aligned;
 
   *out_min_vaddr = lo;
   *out_map_size = (size_t)(hi - lo);

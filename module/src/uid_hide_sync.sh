@@ -118,19 +118,44 @@ emit_rule_group() {
 flush_rules() {
   cur_c=""
   cur_ts=""
+  flush_err=0
   while read -r c t; do
     [ -n "$c" ] && [ -n "$t" ] || continue
     if [ "$c" = "$cur_c" ]; then
       cur_ts="$cur_ts,$t"
     else
-      emit_rule_group "$cur_c" "$cur_ts"
+      if [ -n "$cur_c" ] && ! emit_rule_group "$cur_c" "$cur_ts"; then
+        flush_err=1
+      fi
       cur_c="$c"
       cur_ts="$t"
     fi
   done <<EOF
 $CONF_RULES$CACHED
 EOF
-  emit_rule_group "$cur_c" "$cur_ts"
+  if [ -n "$cur_c" ] && ! emit_rule_group "$cur_c" "$cur_ts"; then
+    flush_err=1
+  fi
+  return $flush_err
+}
+
+apply_staged_rules() {
+  if ! kernel_cmd clear; then
+    log -p w -t ReZygisk "uid_hide_sync: kernel clear failed" 2>/dev/null || true
+    return 1
+  fi
+  sync_ok=1
+  if [ -n "$CONF_RULES$CACHED" ]; then
+    if ! flush_rules; then
+      log -p w -t ReZygisk "uid_hide_sync: one or more uid_hide rules failed to stage" 2>/dev/null || true
+      sync_ok=0
+    fi
+  fi
+  if ! kernel_cmd commit; then
+    log -p e -t ReZygisk "uid_hide_sync: kernel commit failed" 2>/dev/null || true
+    return 1
+  fi
+  [ "$sync_ok" = "1" ]
 }
 
 find_hma_conf() {
@@ -154,8 +179,44 @@ stage_hma() {
   find_hma_conf || return 1
 
   SEEN_CALLERS=""
-  # Extract scope package names from HMA config.json (flat string match).
-  CALLERS=$(sed -n 's/.*"scope":[[:space:]]*{\(.*\)}.*/\1/p' "$HMA_CONF" | tr ',' '\n' | sed -nE 's/^[[:space:]]*"([A-Za-z0-9_.]+)"[[:space:]]*:[[:space:]]*\{.*/\1/p')
+  # Extract top-level keys inside the JSON "scope": { ... } object (supports single-line & pretty JSON).
+  CALLERS=$(awk '
+    BEGIN { buf = "" }
+    { buf = buf " " $0 }
+    END {
+      if (!match(buf, /"scope"[[:space:]]*:[[:space:]]*\{/)) exit
+      pos = RSTART + RLENGTH
+      len = length(buf)
+      depth = 1
+      in_str = 0
+      esc = 0
+      key = ""
+      out = ""
+      for (i = pos; i <= len && depth > 0; i++) {
+        c = substr(buf, i, 1)
+        if (in_str) {
+          if (esc) { esc = 0 }
+          else if (c == "\\") { esc = 1 }
+          else if (c == "\"") {
+            in_str = 0
+            if (depth == 1) {
+              rest = substr(buf, i + 1)
+              if (rest ~ /^[[:space:]]*:[[:space:]]*\{/ && key ~ /^[A-Za-z0-9_.]+$/) {
+                print key
+              }
+            }
+            key = ""
+          } else if (depth == 1) {
+            key = key c
+          }
+        } else {
+          if (c == "\"") { in_str = 1; key = "" }
+          else if (c == "{") { depth++ }
+          else if (c == "}") { depth-- }
+        }
+      }
+    }
+  ' "$HMA_CONF")
   for cp in $CALLERS; do
     cu=$(pkg_to_uid "$cp")
     if [ -n "$cu" ] && [ "$cu" -ge 10000 ] 2>/dev/null; then
@@ -198,9 +259,7 @@ build_pm_map
 stage_rules_conf
 stage_cached
 if [ -n "$CONF_RULES$CACHED" ]; then
-  kernel_cmd clear || exit 0
-  flush_rules
-  kernel_cmd commit
+  apply_staged_rules || true
 fi
 
 # INFO: Refresh pass. The HMA config becomes readable only after the user unlocks, so resolve it
@@ -230,14 +289,10 @@ if [ "$hma_present" = "1" ]; then
   fi
 fi
 
-kernel_cmd clear || exit 0
-if [ -n "$CONF_RULES$CACHED" ]; then
-  flush_rules
-fi
-kernel_cmd commit
-
-if [ -n "$CACHED" ]; then
-  write_cache
-else
-  rm -f "$RULES_CACHE" "$RULES_CACHE.tmp"
+if apply_staged_rules; then
+  if [ -n "$CACHED" ]; then
+    write_cache
+  else
+    rm -f "$RULES_CACHE" "$RULES_CACHE.tmp"
+  fi
 fi

@@ -178,7 +178,7 @@ void monitor_events_loop() {
 
     for (int i = 0; i < nfds; i++) {
       if (events[i].events & (EPOLLERR | EPOLLHUP)) {
-        LOGE("Failed event on fd %d: %s", ((struct epoll_event *)&events[i])->data.fd, strerror(errno));
+        LOGE("Failed epoll event 0x%x for callback %p", events[i].events, events[i].data.ptr);
 
         monitor_events_running = false;
 
@@ -1293,6 +1293,17 @@ static bool update_status(const char *message) {
   return true;
 }
 
+static bool append_section(char *dst, size_t cap, size_t *len, const char *src) {
+  size_t add = strlen(src);
+  if (*len + add >= cap) {
+    LOGE("module.prop section buffer overflow (need %zu, cap %zu)", *len + add + 1, cap);
+    return false;
+  }
+  memcpy(dst + *len, src, add + 1);
+  *len += add;
+  return true;
+}
+
 static bool prepare_environment() {
   FILE *orig_prop = fopen("/data/adb/modules/rezygisk/module.prop", "r");
   if (orig_prop == NULL) {
@@ -1301,25 +1312,42 @@ static bool prepare_environment() {
     return false;
   }
 
+  pre_section[0] = '\0';
+  post_section[0] = '\0';
+  size_t pre_len = 0;
+  size_t post_len = 0;
   bool after_description = false;
+  bool ok = true;
 
   char line[1024];
   while (fgets(line, sizeof(line), orig_prop) != NULL) {
     if (strncmp(line, "description=", strlen("description=")) == 0) {
-      strcat(pre_section, "description=");
-      strcat(post_section, line + strlen("description="));
+      if (!append_section(pre_section, sizeof(pre_section), &pre_len, "description=") ||
+          !append_section(post_section, sizeof(post_section), &post_len, line + strlen("description="))) {
+        ok = false;
+        break;
+      }
       after_description = true;
 
       continue;
     }
 
-    if (after_description) strcat(post_section, line);
-    else strcat(pre_section, line);
+    if (after_description) {
+      if (!append_section(post_section, sizeof(post_section), &post_len, line)) {
+        ok = false;
+        break;
+      }
+    } else {
+      if (!append_section(pre_section, sizeof(pre_section), &pre_len, line)) {
+        ok = false;
+        break;
+      }
+    }
   }
 
   fclose(orig_prop);
 
-  return true;
+  return ok;
 }
 
 void init_monitor() {

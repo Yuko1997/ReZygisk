@@ -139,7 +139,11 @@ bool magisk_uid_granted_root(uid_t uid) {
 bool magisk_uid_should_umount(const char *const process) {
   time_t now_sec = magisk_now_sec();
 
-  if (process != NULL && process[0] != '\0') {
+  if (process == NULL || process[0] == '\0') {
+    return false;
+  }
+
+  {
     pthread_mutex_lock(&g_magisk_cache_lock);
     for (size_t i = 0; i < MAGISK_PROC_CACHE_CAP; i++) {
       if (g_proc_cache[i].valid &&
@@ -154,21 +158,34 @@ bool magisk_uid_should_umount(const char *const process) {
     pthread_mutex_unlock(&g_magisk_cache_lock);
   }
 
-  /* INFO: PROCESS_NAME_MAX_LEN already has a +1 for NULL */
-  char sqlite_cmd[59 + PROCESS_NAME_MAX_LEN];
+  /* Escape single quotes for SQL string literal (' -> ''). */
+  char escaped_process[PROCESS_NAME_MAX_LEN * 2];
+  size_t out_idx = 0;
+  for (size_t i = 0; process[i] != '\0' && out_idx + 2 < sizeof(escaped_process); i++) {
+    if (process[i] == '\'') {
+      escaped_process[out_idx++] = '\'';
+      escaped_process[out_idx++] = '\'';
+    } else {
+      escaped_process[out_idx++] = process[i];
+    }
+  }
+  escaped_process[out_idx] = '\0';
+
+  char sqlite_cmd[64 + sizeof(escaped_process)];
   /* INFO: Find if process string starts with any data in "process" column */
-  snprintf(sqlite_cmd, sizeof(sqlite_cmd), "SELECT 1 FROM denylist WHERE \"%s\" LIKE process || '%%' LIMIT 1", process);
+  snprintf(sqlite_cmd, sizeof(sqlite_cmd), "SELECT 1 FROM denylist WHERE '%s' LIKE process || '%%' LIMIT 1", escaped_process);
 
   const char *const argv[] = { "magisk", "--sqlite", sqlite_cmd, NULL };
 
-  char result[sizeof("1=1")];
+  char result[16];
   if (!exec_command(result, sizeof(result), (const char *)path_to_magisk, argv)) {
     LOGE("Failed to execute magisk binary: %s", strerror(errno));
 
     return false;
   }
 
-  bool val = (result[0] != '\0');
+  bool val = (strncmp(result, "1=1", 3) == 0 &&
+              (result[3] == '\0' || result[3] == '\n' || result[3] == '\r'));
 
   if (process != NULL && process[0] != '\0') {
     pthread_mutex_lock(&g_magisk_cache_lock);
@@ -216,8 +233,12 @@ bool magisk_uid_is_manager(uid_t uid) {
   }
 
   char pkg[NAME_MAX + 1] = "com.topjohnwu.magisk";
-  if (output[0] != '\0')
-    snprintf(pkg, sizeof(pkg), "%s", output + strlen("value="));
+  const char value_prefix[] = "value=";
+  if (strncmp(output, value_prefix, sizeof(value_prefix) - 1) == 0 &&
+      output[sizeof(value_prefix) - 1] != '\0') {
+    snprintf(pkg, sizeof(pkg), "%s", output + (sizeof(value_prefix) - 1));
+    pkg[strcspn(pkg, "\r\n")] = '\0';
+  }
 
   uid_t manager_uid = uid_from_pkg(pkg);
   if (!manager_uid) {

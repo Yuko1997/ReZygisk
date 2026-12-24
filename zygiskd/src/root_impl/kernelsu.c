@@ -136,6 +136,8 @@ void ksu_get_existence(struct root_impl_state *state) {
   if (access("/data/adb/ksu/bin/ksud", F_OK) == -1) {
     LOGW("KernelSU (ioctl) detected, but ksud not found.");
 
+    close(ksu_fd);
+    ksu_fd = -1;
     state->state = Inexistent;
 
     return;
