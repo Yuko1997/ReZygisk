@@ -8,8 +8,11 @@
 #include "rezygisk_ctl_uapi.h"
 
 int rz_ctl_acquire_fd(void);
+int rz_ctl_acquire_master_fd(uint64_t tok0, uint64_t tok1);
 void rz_ctl_close_fd(void);
 int rz_ctl_get_fd(void);
+int rz_ctl_dup_restricted(uint32_t perm_mask);
+void rz_ctl_publish_env_fd(int specific_fd);
 void rz_ctl_publish_env(void);
 
 bool rz_ctl_ping(uint32_t *caps_out);

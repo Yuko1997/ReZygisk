@@ -70,6 +70,22 @@ read_kconf_bool() {
   echo "$default_val"
 }
 
+gen_nonzero_hex64() {
+  for _try in 1 2 3 4; do
+    _val=$(od -An -tx8 -N8 /dev/urandom 2>/dev/null | tr -d ' \t\r\n' || true)
+    case "$_val" in
+      ''|0|0000000000000000) continue ;;
+      *) echo "$_val"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+TOK0=""
+TOK1=""
+EXE_INO=""
+EXE_DEV=""
+
 if [[ "$CPU_ABIS" == *"arm64-v8a"* ]]; then
   KREL=$(uname -r)
   KMI=$(echo "$KREL" | sed -nE 's/^([0-9]+\.[0-9]+)\.[0-9]+-(android[0-9]+-[0-9]+).*/\1-\2/p')
@@ -91,23 +107,44 @@ if [[ "$CPU_ABIS" == *"arm64-v8a"* ]]; then
       elif command -v magisk >/dev/null 2>&1; then
         P_RM="root_manager=magisk"
       fi
-      if [ -n "$P_RM" ]; then
-        insmod "$KO_PATH" "lifecycle=$P_LIFE" "mnt_guard=$P_MNT" "fd_hide=$P_FD" "inject=$P_INJ" "hide_module=$P_HIDE" "hide_cacerts=$P_CACERTS" "uid_hide=$P_UIDHIDE" "$P_RM" \
-          || log -p e -t ReZygisk "insmod failed for $KO_PATH" 2>/dev/null || true
-      else
-        insmod "$KO_PATH" "lifecycle=$P_LIFE" "mnt_guard=$P_MNT" "fd_hide=$P_FD" "inject=$P_INJ" "hide_module=$P_HIDE" "hide_cacerts=$P_CACERTS" "uid_hide=$P_UIDHIDE" \
-          || log -p e -t ReZygisk "insmod failed for $KO_PATH" 2>/dev/null || true
+
+      TOK0=$(gen_nonzero_hex64 || true)
+      TOK1=$(gen_nonzero_hex64 || true)
+      EXE_META=$(stat -c '%i %D' ./bin/zygisk-ptrace64 2>/dev/null || true)
+      if [ -n "$EXE_META" ]; then
+        set -- $EXE_META
+        EXE_INO="${1:-}"
+        EXE_DEV="${2:-}"
       fi
+
+      set -- "lifecycle=$P_LIFE" "mnt_guard=$P_MNT" "fd_hide=$P_FD" "inject=$P_INJ" "hide_module=$P_HIDE" "hide_cacerts=$P_CACERTS" "uid_hide=$P_UIDHIDE"
+      if [ -n "$P_RM" ]; then
+        set -- "$@" "$P_RM"
+      fi
+      if [ -n "$TOK0" ] && [ -n "$TOK1" ]; then
+        set -- "$@" "ctl_tok0=0x$TOK0" "ctl_tok1=0x$TOK1"
+      fi
+      if [ -n "$EXE_INO" ] && [ -n "$EXE_DEV" ]; then
+        set -- "$@" "ctl_ino=$EXE_INO" "ctl_dev=0x$EXE_DEV"
+      fi
+
+      insmod "$KO_PATH" "$@" \
+        || log -p e -t ReZygisk "insmod failed for $KO_PATH" 2>/dev/null || true
     fi
   fi
 fi
 
 if [[ "$CPU_ABIS" == *"arm64-v8a"* || "$CPU_ABIS" == *"x86_64"* ]]; then
-  ./bin/zygisk-ptrace64 monitor &
+  if [ -n "$TOK0" ] && [ -n "$TOK1" ]; then
+    printf '%s %s\n' "$TOK0" "$TOK1" | ./bin/zygisk-ptrace64 monitor --token-fd 0 &
+  else
+    ./bin/zygisk-ptrace64 monitor &
+  fi
 else
   # INFO: Device is 32-bit only
 
   ./bin/zygisk-ptrace32 monitor &
 fi
+unset TOK0 TOK1 EXE_INO EXE_DEV EXE_META
 
 exit 0

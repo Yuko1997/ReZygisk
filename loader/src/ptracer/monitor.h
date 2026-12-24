@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 void init_monitor();
+void init_monitor_ex(bool has_token, uint64_t tok0, uint64_t tok1);
 
 bool trace_zygote(int pid, bool is_tango, uint64_t expected_boottime);
 bool trace_zygote_ex(int pid, bool is_tango, uint64_t expected_boottime, bool post_exec);

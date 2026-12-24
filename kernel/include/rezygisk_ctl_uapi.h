@@ -25,10 +25,23 @@
 #define RZ_CTL_PRCTL_OPTION  0x525A4354  /* 'RZCT' */
 #define RZ_CTL_PRCTL_MAGIC   0x525A5F31u /* "RZ_1" */
 #define RZ_CTL_MAGIC         0x525A5F43544C5F31ULL /* "RZ_CTL_1" */
-#define RZ_CTL_ABI_VERSION   1u
+#define RZ_CTL_ABI_VERSION   2u
 #define RZ_CTL_UNHANDLED     (-0x525A)
 
 #define RZ_CTL_SOCK_NAME     "rz_ctl.sock"
+
+/* Per-FD capability mask stored directly in file->private_data (zero kmalloc). */
+#define RZ_PERM_PING       (1u << 0)
+#define RZ_PERM_STATUS     (1u << 1)
+#define RZ_PERM_LIFECYCLE  (1u << 2)
+#define RZ_PERM_INJECT     (1u << 3)
+#define RZ_PERM_LOCKDOWN   (1u << 4)
+#define RZ_PERM_CMD_MNT    (1u << 5)
+#define RZ_PERM_CMD_FD     (1u << 6)
+#define RZ_PERM_CMD_UID    (1u << 7)
+#define RZ_PERM_CMD_OTHER  (1u << 8)
+#define RZ_PERM_DUP        (1u << 9)
+#define RZ_PERM_ALL        0x3FFu
 
 enum rz_ctl_cmd {
     RZ_CTL_CMD_PING           = 0,
@@ -39,6 +52,7 @@ enum rz_ctl_cmd {
     RZ_CTL_CMD_P2_READ        = 5,
     RZ_CTL_CMD_LOCKDOWN       = 6,
     RZ_CTL_CMD_INJECT_UNMAP   = 7,
+    RZ_CTL_CMD_DUP_RESTRICTED = 8,
 };
 
 enum rz_ctl_target {
@@ -133,6 +147,7 @@ struct rz_ctl_handshake {
     int32_t status;
     int32_t fd;
     uint32_t caps;
+    uint64_t token[2];
 };
 
 struct rz_ctl_req {
@@ -147,7 +162,7 @@ struct rz_ctl_req {
     uint32_t out_len;
 };
 
-#define RZ_CTL_HANDSHAKE_SIZE 24u
+#define RZ_CTL_HANDSHAKE_SIZE 40u
 #define RZ_CTL_REQ_SIZE       48u
 #define RZ_INJECT_SEG_SIZE    40u
 #define RZ_INJECT_RELOC_SIZE  24u
@@ -179,5 +194,6 @@ RZ_STATIC_ASSERT(sizeof(struct rz_inject_unmap_req) == RZ_INJECT_UNMAP_REQ_SIZE,
 #define RZ_CTL_IOCTL_P2_READ        _IOWR(RZ_CTL_IOCTL_MAGIC, 5, struct rz_ctl_req)
 #define RZ_CTL_IOCTL_LOCKDOWN       _IO(RZ_CTL_IOCTL_MAGIC, 6)
 #define RZ_CTL_IOCTL_INJECT_UNMAP   _IOWR(RZ_CTL_IOCTL_MAGIC, 7, struct rz_ctl_req)
+#define RZ_CTL_IOCTL_DUP_RESTRICTED _IOWR(RZ_CTL_IOCTL_MAGIC, 8, struct rz_ctl_req)
 
 #endif /* _REZYGISK_CTL_UAPI_H */

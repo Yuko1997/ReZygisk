@@ -496,19 +496,20 @@ int rz_uid_hide_handle_cmd(char *cmd) {
 		return 0;
 	}
 	if (!strncmp(cmd, "add ", 4) || !strncmp(cmd, "add_multi ", 10)) {
-		char *p = cmd + (cmd[3] == ' ' ? 4 : 10), *sp = strchr(p, ' '), *tok;
+		bool multi = (cmd[3] != ' ');
+		char *p = cmd + (multi ? 10 : 4), *sp = strchr(p, ' '), *tok;
 		unsigned int c = 0, old_cnt;
 
-		if (!sp) return -EINVAL;
+		if (!sp || !*p) return -EINVAL;
 		*sp++ = '\0';
+		if (!*sp || (!multi && strchr(sp, ','))) return -EINVAL;
 		if (kstrtouint(p, 10, &c)) return -EINVAL;
 		mutex_lock(&rz_uid_lock);
 		old_cnt = rz_rules_count;
 		while ((tok = strsep(&sp, ","))) {
 			unsigned int t = 0;
 
-			if (!*tok) continue;
-			if (kstrtouint(tok, 10, &t) || (err = uid_add_locked((uid_t)c, (uid_t)t))) {
+			if (!*tok || kstrtouint(tok, 10, &t) || (err = uid_add_locked((uid_t)c, (uid_t)t))) {
 				err = err ?: -EINVAL; break;
 			}
 		}

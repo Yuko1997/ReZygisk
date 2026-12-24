@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <sys/epoll.h>
+#include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -81,6 +82,17 @@ static bool kernel_init_skipped = false;
 static uint32_t kernel_caps = 0;
 static int kernel_lifecycle_fd = -1;
 static int kernel_ctl_sock_fd = -1;
+static int g_ctl_fd_daemon = -1;
+static int g_ctl_fd_tracer = -1;
+static int g_ctl_fd_cli = -1;
+static struct stat g_self_exe_st;
+static bool g_self_exe_valid = false;
+
+static void close_restricted_ctl_fds(void) {
+  if (g_ctl_fd_daemon >= 0) { close(g_ctl_fd_daemon); g_ctl_fd_daemon = -1; }
+  if (g_ctl_fd_tracer >= 0) { close(g_ctl_fd_tracer); g_ctl_fd_tracer = -1; }
+  if (g_ctl_fd_cli >= 0) { close(g_ctl_fd_cli); g_ctl_fd_cli = -1; }
+}
 
 pid_t *sigchld_process = NULL;
 size_t sigchld_process_count = 0;
@@ -519,7 +531,7 @@ static bool ensure_daemon_created(bool is_64bit) {
   }
 
   if (pid == 0) {
-    rz_ctl_publish_env();
+    rz_ctl_publish_env_fd(g_ctl_fd_daemon);
     char daemon_name[PATH_MAX] = "./bin/zygiskd";
     strcat(daemon_name, is_64bit ? "64" : "32");
 
@@ -568,7 +580,7 @@ static void spawn_zygote_tracer(pid_t pid, const char *program, bool is_64,
 
   int p = fork_dont_care();
   if (p == 0) {
-    rz_ctl_publish_env();
+    rz_ctl_publish_env_fd(g_ctl_fd_tracer);
 
     char pid_str[32];
     char boot_str[32];
@@ -652,8 +664,15 @@ static void rz_ctl_sock_callback(void) {
     struct ucred cred;
     socklen_t cred_len = sizeof(cred);
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0 &&
-        cred.uid == 0 && rz_ctl_get_fd() >= 0) {
-      write_fd(client, rz_ctl_get_fd());
+        cred.uid == 0 && cred.pid > 0 && g_self_exe_valid && g_ctl_fd_cli >= 0) {
+      char exe_path[64];
+      snprintf(exe_path, sizeof(exe_path), "/proc/%d/exe", (int)cred.pid);
+      struct stat peer_st;
+      if (stat(exe_path, &peer_st) == 0 &&
+          peer_st.st_dev == g_self_exe_st.st_dev &&
+          peer_st.st_ino == g_self_exe_st.st_ino) {
+        write_fd(client, g_ctl_fd_cli);
+      }
     }
     close(client);
   }
@@ -1078,7 +1097,7 @@ void sigchld_listener_callback() {
                 int p = fork_dont_care();
 
                 if (p == 0) {
-                  rz_ctl_publish_env();
+                  rz_ctl_publish_env_fd(g_ctl_fd_tracer);
                   char pid_str[32];
                   sprintf(pid_str, "%d", pid);
 
@@ -1350,20 +1369,47 @@ static bool prepare_environment() {
   return ok;
 }
 
-void init_monitor() {
+void init_monitor_ex(bool has_token, uint64_t tok0, uint64_t tok1) {
   LOGI("ReZygisk %s", ZKSU_VERSION);
 
   struct sigaction sa = { .sa_handler = SIG_IGN };
   sigaction(SIGPIPE, &sa, NULL);
 
+  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+  if (stat("/proc/self/exe", &g_self_exe_st) == 0) {
+    g_self_exe_valid = true;
+  } else {
+    PLOGE("stat /proc/self/exe");
+  }
+
   if (!prepare_environment()) exit(1);
 
-  if (rz_ctl_acquire_fd() >= 0 && rz_ctl_ping(&kernel_caps)) {
+  int ctl_fd = has_token ? rz_ctl_acquire_master_fd(tok0, tok1) : rz_ctl_acquire_fd();
+  {
+    volatile uint64_t *vt0 = &tok0;
+    volatile uint64_t *vt1 = &tok1;
+    *vt0 = 0;
+    *vt1 = 0;
+  }
+
+  if (ctl_fd >= 0 && rz_ctl_ping(&kernel_caps)) {
     LOGI("Kernel module active (caps=0x%x)", kernel_caps);
     if (rz_ctl_lockdown()) {
       LOGI("Kernel prctl handshake kprobe locked down");
     }
-    rz_ctl_sock_init();
+    g_ctl_fd_daemon = rz_ctl_dup_restricted(
+      RZ_PERM_PING | RZ_PERM_STATUS | RZ_PERM_CMD_MNT | RZ_PERM_CMD_FD);
+    g_ctl_fd_tracer = rz_ctl_dup_restricted(
+      RZ_PERM_PING | RZ_PERM_INJECT);
+    g_ctl_fd_cli = rz_ctl_dup_restricted(
+      RZ_PERM_PING | RZ_PERM_STATUS | RZ_PERM_CMD_UID);
+    if (g_ctl_fd_daemon < 0 || g_ctl_fd_tracer < 0 || g_ctl_fd_cli < 0) {
+      LOGE("Failed to pre-create restricted control FDs (daemon=%d tracer=%d cli=%d)",
+           g_ctl_fd_daemon, g_ctl_fd_tracer, g_ctl_fd_cli);
+    }
+    if (g_ctl_fd_cli >= 0) {
+      rz_ctl_sock_init();
+    }
     if (kernel_caps & RZ_CTL_CAP_LIFECYCLE) {
       kernel_lifecycle_fd = rz_ctl_open_lifecycle();
       if (kernel_lifecycle_fd >= 0) {
@@ -1413,6 +1459,9 @@ void init_monitor() {
   monitor_events_register_event(sigchld_listener_callback, sigchld_signal_fd, EPOLLIN | EPOLLET);
 
   monitor_fd_hide_cmd("add", rz_ctl_get_fd());
+  monitor_fd_hide_cmd("add", g_ctl_fd_daemon);
+  monitor_fd_hide_cmd("add", g_ctl_fd_tracer);
+  monitor_fd_hide_cmd("add", g_ctl_fd_cli);
   monitor_fd_hide_cmd("add", kernel_ctl_sock_fd);
   monitor_fd_hide_cmd("add", kernel_lifecycle_fd);
   monitor_fd_hide_cmd("add", monitor_sock_fd);
@@ -1428,6 +1477,7 @@ void init_monitor() {
   rezygiskd_listener_stop();
   lifecycle_listener_stop();
   rz_ctl_sock_stop();
+  close_restricted_ctl_fds();
   rz_ctl_close_fd();
   sigchld_listener_stop();
 
@@ -1453,6 +1503,10 @@ void init_monitor() {
   }
 
   LOGI("Terminating ReZygisk monitor");
+}
+
+void init_monitor() {
+  init_monitor_ex(false, 0, 0);
 }
 
 int send_control_command(enum rezygiskd_command cmd) {

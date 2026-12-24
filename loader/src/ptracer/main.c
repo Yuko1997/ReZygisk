@@ -1,18 +1,87 @@
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "daemon.h"
 #include "kernel_ctl.h"
 #include "monitor.h"
 #include "utils.h"
 
+static bool read_token_fd(int fd, uint64_t *tok0_out, uint64_t *tok1_out) {
+  char buf[128];
+  size_t off = 0;
+  bool ok = false;
+
+  memset(buf, 0, sizeof(buf));
+  while (off < sizeof(buf) - 1) {
+    ssize_t n = read(fd, buf + off, sizeof(buf) - 1 - off);
+    if (n > 0) {
+      off += (size_t)n;
+      continue;
+    }
+    if (n == -1 && errno == EINTR) continue;
+    break;
+  }
+  close(fd);
+  if (fd == STDIN_FILENO) {
+    int devnull = open("/dev/null", O_RDONLY);
+    if (devnull >= 0 && devnull != STDIN_FILENO) {
+      dup2(devnull, STDIN_FILENO);
+      close(devnull);
+    }
+  }
+
+  buf[off] = '\0';
+  if (off > 0) {
+    char *end1 = NULL;
+    char *end2 = NULL;
+    errno = 0;
+    unsigned long long v0 = strtoull(buf, &end1, 16);
+    if (errno == 0 && end1 && end1 != buf) {
+      errno = 0;
+      unsigned long long v1 = strtoull(end1, &end2, 16);
+      if (errno == 0 && end2 && end2 != end1 && (v0 | v1) != 0) {
+        *tok0_out = (uint64_t)v0;
+        *tok1_out = (uint64_t)v1;
+        ok = true;
+      }
+    }
+  }
+
+  volatile char *p = buf;
+  for (size_t i = 0; i < sizeof(buf); i++) p[i] = 0;
+  return ok;
+}
+
 int main(int argc, char **argv) {
   printf("The ReZygisk Tracer %s\n\n", ZKSU_VERSION);
 
   if (argc >= 2 && strcmp(argv[1], "monitor") == 0) {
-    init_monitor();
+    bool has_token = false;
+    uint64_t tok0 = 0;
+    uint64_t tok1 = 0;
+
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "--token-fd") == 0 && i + 1 < argc) {
+        char *end = NULL;
+        long fd_val = strtol(argv[++i], &end, 10);
+        if (end && *end == '\0' && fd_val >= 0 && fd_val <= 65535) {
+          has_token = read_token_fd((int)fd_val, &tok0, &tok1);
+        }
+      }
+    }
+
+    init_monitor_ex(has_token, tok0, tok1);
+    {
+      volatile uint64_t *vt0 = &tok0;
+      volatile uint64_t *vt1 = &tok1;
+      *vt0 = 0;
+      *vt1 = 0;
+    }
 
     return 0;
   } else if (argc >= 3 && strcmp(argv[1], "trace") == 0) {

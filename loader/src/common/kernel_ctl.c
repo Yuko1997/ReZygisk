@@ -17,6 +17,11 @@
 
 static int g_rz_ctl_fd = -1;
 
+static void rz_ctl_wipe_mem(void *ptr, size_t len) {
+  volatile uint8_t *p = (volatile uint8_t *)ptr;
+  while (len-- > 0) *p++ = 0;
+}
+
 static int rz_ctl_connect_sock(void) {
   int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
@@ -41,7 +46,7 @@ static int rz_ctl_connect_sock(void) {
   return ctl_fd;
 }
 
-static int rz_ctl_handshake_prctl(void) {
+static int rz_ctl_handshake_prctl(uint64_t tok0, uint64_t tok1) {
   struct rz_ctl_handshake hs;
   memset(&hs, 0, sizeof(hs));
   hs.magic = RZ_CTL_MAGIC;
@@ -49,9 +54,12 @@ static int rz_ctl_handshake_prctl(void) {
   hs.status = RZ_CTL_UNHANDLED;
   hs.fd = -1;
   hs.caps = 0;
+  hs.token[0] = tok0;
+  hs.token[1] = tok1;
 
   prctl(RZ_CTL_PRCTL_OPTION, (unsigned long)RZ_CTL_PRCTL_MAGIC,
         (unsigned long)&hs, 0UL, 0UL);
+  rz_ctl_wipe_mem(hs.token, sizeof(hs.token));
 
   if (hs.status == RZ_CTL_UNHANDLED) {
     errno = ENODEV;
@@ -69,6 +77,14 @@ static int rz_ctl_handshake_prctl(void) {
   return hs.fd;
 }
 
+int rz_ctl_acquire_master_fd(uint64_t tok0, uint64_t tok1) {
+  if (g_rz_ctl_fd >= 0) return g_rz_ctl_fd;
+
+  int fd_new = rz_ctl_handshake_prctl(tok0, tok1);
+  if (fd_new >= 0) g_rz_ctl_fd = fd_new;
+  return g_rz_ctl_fd;
+}
+
 int rz_ctl_acquire_fd(void) {
   if (g_rz_ctl_fd >= 0) return g_rz_ctl_fd;
 
@@ -76,7 +92,9 @@ int rz_ctl_acquire_fd(void) {
   if (env_fd && *env_fd) {
     char *end = NULL;
     long val = strtol(env_fd, &end, 10);
-    if (end && *end == '\0' && val >= 0 && val <= 65535) {
+    bool valid_num = (end && *end == '\0' && val >= 0 && val <= 65535);
+    unsetenv("RZ_CTL_FD");
+    if (valid_num) {
       int fd = (int)val;
       if (fcntl(fd, F_GETFD) != -1) {
         fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -87,7 +105,7 @@ int rz_ctl_acquire_fd(void) {
   }
 
   int fd_new = rz_ctl_connect_sock();
-  if (fd_new < 0) fd_new = rz_ctl_handshake_prctl();
+  if (fd_new < 0) fd_new = rz_ctl_handshake_prctl(0, 0);
   if (fd_new >= 0) g_rz_ctl_fd = fd_new;
   return g_rz_ctl_fd;
 }
@@ -103,16 +121,20 @@ int rz_ctl_get_fd(void) {
   return g_rz_ctl_fd;
 }
 
-void rz_ctl_publish_env(void) {
-  if (g_rz_ctl_fd < 0) return;
+void rz_ctl_publish_env_fd(int specific_fd) {
+  if (specific_fd < 0) return;
 
-  int dup_fd = dup(g_rz_ctl_fd);
+  int dup_fd = dup(specific_fd);
   if (dup_fd < 0) return;
   fcntl(dup_fd, F_SETFD, 0);
 
   char buf[32];
   snprintf(buf, sizeof(buf), "%d", dup_fd);
   setenv("RZ_CTL_FD", buf, 1);
+}
+
+void rz_ctl_publish_env(void) {
+  rz_ctl_publish_env_fd(g_rz_ctl_fd);
 }
 
 static int rz_ctl_ioctl_req(unsigned long ioctl_cmd, uint32_t uapi_cmd,
@@ -139,6 +161,16 @@ static int rz_ctl_ioctl_req(unsigned long ioctl_cmd, uint32_t uapi_cmd,
   }
   if (out_req) *out_req = req;
   return 0;
+}
+
+int rz_ctl_dup_restricted(uint32_t perm_mask) {
+  struct rz_ctl_req req;
+  if (rz_ctl_ioctl_req(RZ_CTL_IOCTL_DUP_RESTRICTED, RZ_CTL_CMD_DUP_RESTRICTED,
+                       perm_mask, NULL, 0, &req) != 0)
+    return -1;
+  int fd = (int)req.result;
+  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fd;
 }
 
 bool rz_ctl_ping(uint32_t *caps_out) {
