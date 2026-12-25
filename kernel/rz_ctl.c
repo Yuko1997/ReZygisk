@@ -440,7 +440,7 @@ static void handshake_tw(struct callback_head *w) {
 	}
 	if (copy_to_user(tw->uhs, &hs, sizeof(hs)) && fd >= 0) {
 		rz_compat_close_fd(fd);
-		if (claimed && !READ_ONCE(rz_ctl_stopping))
+		if (claimed && !READ_ONCE(rz_ctl_stopping) && !atomic_read(&rz_ctl_open_fds))
 			atomic_set(&rz_ctl_claimed, 0);
 	}
 silent_out:

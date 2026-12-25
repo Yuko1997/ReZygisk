@@ -30,7 +30,7 @@
 
 #define RZ_CTL_SOCK_NAME     "rz_ctl.sock"
 
-/* Per-FD capability mask stored directly in file->private_data (zero kmalloc). */
+/* Per-FD capability mask enforced via rz_ctl_ctx in file->private_data. */
 #define RZ_PERM_PING       (1u << 0)
 #define RZ_PERM_STATUS     (1u << 1)
 #define RZ_PERM_LIFECYCLE  (1u << 2)

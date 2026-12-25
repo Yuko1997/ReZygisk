@@ -1402,7 +1402,7 @@ void init_monitor_ex(bool has_token, uint64_t tok0, uint64_t tok1) {
     g_ctl_fd_tracer = rz_ctl_dup_restricted(
       RZ_PERM_PING | RZ_PERM_INJECT);
     g_ctl_fd_cli = rz_ctl_dup_restricted(
-      RZ_PERM_PING | RZ_PERM_STATUS | RZ_PERM_CMD_UID);
+      RZ_PERM_PING | RZ_PERM_STATUS | RZ_PERM_CMD_MNT | RZ_PERM_CMD_UID);
     if (g_ctl_fd_daemon < 0 || g_ctl_fd_tracer < 0 || g_ctl_fd_cli < 0) {
       LOGE("Failed to pre-create restricted control FDs (daemon=%d tracer=%d cli=%d)",
            g_ctl_fd_daemon, g_ctl_fd_tracer, g_ctl_fd_cli);

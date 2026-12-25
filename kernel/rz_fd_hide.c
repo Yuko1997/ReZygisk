@@ -20,6 +20,7 @@
 #include <linux/version.h>
 #include <linux/workqueue.h>
 #include <net/sock.h>
+#include <proc/internal.h>
 
 #include "rz_arm64_hook.h"
 #include "rz_kernel.h"
@@ -361,10 +362,13 @@ static noinline int __nocfi rz_fd_readfd_common_inline(struct file *file,
 		return ret;
 	}
 
-	rcu_read_lock();
-	if ((p = pid_task(find_vpid(lookup_pid), PIDTYPE_PID)))
-		get_task_struct(p);
-	rcu_read_unlock();
+	p = get_proc_task(file_inode(file));
+	if (!p) {
+		rcu_read_lock();
+		if ((p = pid_task(find_vpid(lookup_pid), PIDTYPE_PID)))
+			get_task_struct(p);
+		rcu_read_unlock();
+	}
 	if (!p) {
 		rz_inflight_dec(rz_fd_inflight);
 		return -ENOENT;

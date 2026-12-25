@@ -1174,8 +1174,11 @@ static int do_inject(int fd) {
     if (waitpid(kid2, &st, WNOHANG) == kid2)
         say("live arm target died: %s %d\n", WIFSIGNALED(st) ? "signal" : "exit",
             WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
-    else
+    else {
         anomaly("live arm did not hijack the target");
+        kill(kid2, SIGKILL);
+        waitpid(kid2, NULL, 0);
+    }
 
     /* request buffer made read-only: copy_from_user works, copy_to_user fails */
     kid2 = fork();
@@ -1409,7 +1412,10 @@ static int do_inject_leak(int fd) {
             hit = 1;
             break;
         }
-        if (!hit) break;
+        if (!hit) {
+            fclose(f);
+            break;
+        }
         struct rz_inject_unmap_req ur = { .pid = kid, .len = 8192,
                                           .remote_va = va };
         req_init(&r, RZ_CTL_TARGET_INJECT, RZ_CTL_CMD_INJECT_UNMAP, &ur, sizeof(ur));
@@ -1503,6 +1509,7 @@ static void usage(void) {
         "  perms     report permission bits of the acquired fd\n"
         "  steal     list control fds stolen from --pid and their perms\n"
         "  fuzz      ABI fuzz the acquired fd\n"
+        "  fuzzrand  randomized ABI fuzz (20000 iters)\n"
         "  dupmat    duplication/permission escalation matrix\n"
         "  stress    concurrent dup/status/lifecycle/write\n"
         "  life      lifecycle stream tests\n"
@@ -1510,6 +1517,7 @@ static void usage(void) {
         "  mnt       mnt_guard command parser tests\n"
         "  uid       uid_hide command parser tests\n"
         "  inject    injection validation + live hijack of own child\n"
+        "  injectleak INJECT_ARM fault-path leak/reclaim tests\n"
         "  hs        prctl handshake storm + malformed pointers\n"
         "  lockdown  disarm handshake probe (destructive, run last)\n");
 }
@@ -1540,6 +1548,10 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "hs")) return do_handshake(8, 500);
 
     if (!strcmp(cmd, "steal")) {
+        if (pid <= 0) {
+            say("steal requires --pid N\n");
+            return 1;
+        }
         struct stolen s[16];
         int n = steal_from(pid, s, 16);
 

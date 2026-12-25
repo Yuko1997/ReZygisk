@@ -81,6 +81,37 @@ gen_nonzero_hex64() {
   return 1
 }
 
+load_kernel_module() {
+  _ko_path="$1"
+  _p_life="$2"
+  _p_mnt="$3"
+  _p_fd="$4"
+  _p_inj="$5"
+  _p_hide="$6"
+  _p_cacerts="$7"
+  _p_uidhide="$8"
+  _p_rm="$9"
+  shift 9
+  _tok0="$1"
+  _tok1="$2"
+  _exe_ino="$3"
+  _exe_dev="$4"
+
+  set -- "lifecycle=$_p_life" "mnt_guard=$_p_mnt" "fd_hide=$_p_fd" "inject=$_p_inj" "hide_module=$_p_hide" "hide_cacerts=$_p_cacerts" "uid_hide=$_p_uidhide"
+  if [ -n "$_p_rm" ]; then
+    set -- "$@" "$_p_rm"
+  fi
+  if [ -n "$_tok0" ] && [ -n "$_tok1" ]; then
+    set -- "$@" "ctl_tok0=0x$_tok0" "ctl_tok1=0x$_tok1"
+  fi
+  if [ -n "$_exe_ino" ] && [ -n "$_exe_dev" ]; then
+    set -- "$@" "ctl_ino=$_exe_ino" "ctl_dev=0x$_exe_dev"
+  fi
+
+  insmod "$_ko_path" "$@" \
+    || log -p e -t ReZygisk "insmod failed for $_ko_path" 2>/dev/null || true
+}
+
 TOK0=""
 TOK1=""
 EXE_INO=""
@@ -110,26 +141,18 @@ if [[ "$CPU_ABIS" == *"arm64-v8a"* ]]; then
 
       TOK0=$(gen_nonzero_hex64 || true)
       TOK1=$(gen_nonzero_hex64 || true)
-      EXE_META=$(stat -c '%i %D' ./bin/zygisk-ptrace64 2>/dev/null || true)
+      EXE_META=$(stat -L -c '%i %D' ./bin/zygisk-ptrace64 2>/dev/null || true)
       if [ -n "$EXE_META" ]; then
-        set -- $EXE_META
-        EXE_INO="${1:-}"
-        EXE_DEV="${2:-}"
+        _ino=${EXE_META%% *}
+        _dev=${EXE_META#* }
+        if [ -n "$_ino" ] && [ -n "$_dev" ] && [ "$_ino" != "$_dev" ]; then
+          EXE_INO="$_ino"
+          EXE_DEV="$_dev"
+        fi
+        unset _ino _dev
       fi
 
-      set -- "lifecycle=$P_LIFE" "mnt_guard=$P_MNT" "fd_hide=$P_FD" "inject=$P_INJ" "hide_module=$P_HIDE" "hide_cacerts=$P_CACERTS" "uid_hide=$P_UIDHIDE"
-      if [ -n "$P_RM" ]; then
-        set -- "$@" "$P_RM"
-      fi
-      if [ -n "$TOK0" ] && [ -n "$TOK1" ]; then
-        set -- "$@" "ctl_tok0=0x$TOK0" "ctl_tok1=0x$TOK1"
-      fi
-      if [ -n "$EXE_INO" ] && [ -n "$EXE_DEV" ]; then
-        set -- "$@" "ctl_ino=$EXE_INO" "ctl_dev=0x$EXE_DEV"
-      fi
-
-      insmod "$KO_PATH" "$@" \
-        || log -p e -t ReZygisk "insmod failed for $KO_PATH" 2>/dev/null || true
+      load_kernel_module "$KO_PATH" "$P_LIFE" "$P_MNT" "$P_FD" "$P_INJ" "$P_HIDE" "$P_CACERTS" "$P_UIDHIDE" "$P_RM" "$TOK0" "$TOK1" "$EXE_INO" "$EXE_DEV"
     fi
   fi
 fi
